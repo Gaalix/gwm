@@ -1,0 +1,117 @@
+/* gwm Mission Control Waybar stylesheet (HDMI-A-1 IPS)
+ * Visual tokens:
+ *   Elevated surface : #0D0D10
+ *   Border / divider : #1E1E2E
+ *   UI typography    : Inter
+ *   Telemetry mono   : JetBrains Mono
+ */
+
+* {
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+  font-family: "Inter", sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window#waybar {
+  background-color: #0d0d10;
+  color: #e4e4ef;
+  border-bottom: 1px solid #1e1e2e;
+}
+
+tooltip {
+  background-color: #0d0d10;
+  border: 1px solid #1e1e2e;
+  border-radius: 6px;
+}
+
+tooltip label {
+  color: #e4e4ef;
+  font-family: "Inter", sans-serif;
+  padding: 4px 8px;
+}
+
+#custom-gwm,
+#mpris,
+#cpu,
+#memory,
+#pulseaudio,
+#network,
+#tray,
+#clock {
+  padding: 0 10px;
+  margin: 4px 2px;
+  border-radius: 4px;
+  background-color: transparent;
+}
+
+#custom-gwm {
+  margin-left: 8px;
+  color: #e4e4ef;
+  background-color: #14141b;
+  border: 1px solid #1e1e2e;
+}
+
+#custom-gwm.maximized {
+  border-color: #7aa2f7;
+}
+
+#custom-gwm.fullscreen {
+  border-color: #bb9af7;
+}
+
+#custom-gwm.snapped {
+  border-color: #9ece6a;
+}
+
+#custom-gwm.floating {
+  border-color: #1e1e2e;
+}
+
+#custom-gwm.empty {
+  color: #8b8fa3;
+}
+
+#mpris {
+  color: #c8ccd4;
+}
+
+#mpris.paused {
+  color: #8b8fa3;
+}
+
+#cpu,
+#memory,
+#pulseaudio,
+#network,
+#clock {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: #c8ccd4;
+}
+
+#pulseaudio.muted,
+#network.disconnected {
+  color: #f7768e;
+}
+
+#tray {
+  padding: 0 6px;
+}
+
+#tray > .passive {
+  -gtk-icon-effect: dim;
+}
+
+#tray > .needs-attention {
+  -gtk-icon-effect: highlight;
+  background-color: #291d26;
+}
+
+#clock {
+  margin-right: 8px;
+  color: #e4e4ef;
+  font-weight: 600;
+}

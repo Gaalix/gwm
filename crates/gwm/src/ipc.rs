@@ -1,0 +1,586 @@
+//! Non-blocking Unix domain socket NDJSON IPC server and push-event broadcaster.
+
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use gwm_core::{IpcEvent, IpcRequest, IpcResponse, decode_ndjson_line, encode_ndjson_line};
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use tracing::{debug, info, warn};
+
+use crate::error::CompositorError;
+use crate::state::CompositorState;
+
+/// Maximum buffered incoming bytes per client connection before dropping the connection.
+const MAX_REQUEST_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum queued outgoing bytes per push-event subscriber before dropping slow clients.
+const MAX_SUBSCRIBER_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Computes the canonical IPC socket path `$XDG_RUNTIME_DIR/gwm/<WAYLAND_DISPLAY>.sock`.
+pub(crate) fn socket_path_for_display(wayland_display: &str) -> PathBuf {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(env::temp_dir, PathBuf::from);
+    base.join("gwm").join(format!("{wayland_display}.sock"))
+}
+
+/// Removes the IPC socket file on clean compositor shutdown (best-effort).
+pub(crate) fn remove_socket_file(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => debug!(path = %path.display(), "unlinked IPC socket"),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => warn!(path = %path.display(), %err, "failed to unlink IPC socket"),
+    }
+}
+
+/// Binds a non-blocking [`UnixListener`] at `path`, cleaning any stale socket left by a crash.
+pub(crate) fn bind_ipc_listener(path: &Path) -> Result<UnixListener, CompositorError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            CompositorError::Ipc(format!(
+                "failed to create IPC socket directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(CompositorError::Ipc(format!(
+                "IPC socket {} is already in use by another process",
+                path.display()
+            )));
+        }
+        warn!(path = %path.display(), "removing stale IPC socket file");
+        fs::remove_file(path).map_err(|err| {
+            CompositorError::Ipc(format!(
+                "failed to remove stale IPC socket {}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+
+    let listener = UnixListener::bind(path).map_err(|err| {
+        CompositorError::Ipc(format!(
+            "failed to bind IPC socket {}: {err}",
+            path.display()
+        ))
+    })?;
+    listener.set_nonblocking(true).map_err(|err| {
+        let _ = fs::remove_file(path);
+        CompositorError::Ipc(format!("failed to set IPC listener non-blocking: {err}"))
+    })?;
+
+    info!(path = %path.display(), "bound gwm IPC Unix socket");
+    Ok(listener)
+}
+
+struct SubscriberClient {
+    stream: UnixStream,
+    pending: VecDeque<u8>,
+}
+
+impl SubscriberClient {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Enqueues `bytes` and attempts a non-blocking flush. Returns `false` if the subscriber
+    /// disconnected or exceeded the backpressure buffer cap and must be dropped.
+    fn push_and_flush(&mut self, bytes: &[u8]) -> bool {
+        if self.pending.len().saturating_add(bytes.len()) > MAX_SUBSCRIBER_BUFFER_BYTES {
+            debug!("dropping slow IPC subscriber (backpressure cap exceeded)");
+            return false;
+        }
+        self.pending.extend(bytes);
+        self.flush()
+    }
+
+    /// Attempts to drain queued bytes without blocking. Returns `false` if the peer is gone.
+    fn flush(&mut self) -> bool {
+        while !self.pending.is_empty() {
+            let (front, _) = self.pending.as_slices();
+            if front.is_empty() {
+                self.pending.make_contiguous();
+                continue;
+            }
+            match self.stream.write(front) {
+                Ok(0) => return false,
+                Ok(written) => {
+                    self.pending.drain(..written);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    return true;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => {
+                    debug!(%err, "dropping disconnected IPC subscriber");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Non-blocking broadcast hub for subscribed IPC clients stored on [`CompositorState`].
+#[derive(Default)]
+pub(crate) struct IpcBroadcaster {
+    subscribers: Vec<SubscriberClient>,
+}
+
+impl IpcBroadcaster {
+    /// Registers a newly subscribed client stream and writes the initial `Subscribed` snapshot.
+    pub(crate) fn add_subscriber(&mut self, stream: UnixStream, initial_response: &IpcResponse) {
+        if let Err(err) = stream.set_nonblocking(true) {
+            warn!(%err, "failed to set IPC subscriber non-blocking");
+            return;
+        }
+        let Ok(encoded) = encode_ndjson_line(initial_response) else {
+            warn!("failed to encode initial IPC Subscribed response");
+            return;
+        };
+
+        let mut client = SubscriberClient::new(stream);
+        if client.push_and_flush(encoded.as_bytes()) {
+            self.subscribers.push(client);
+            debug!(
+                subscribers = self.subscribers.len(),
+                "registered IPC event subscriber"
+            );
+        }
+    }
+
+    /// Broadcasts `event` as a single NDJSON line to all active subscribers.
+    ///
+    /// Performs zero allocations when no subscribers are connected.
+    pub(crate) fn broadcast(&mut self, event: &IpcEvent) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let Ok(encoded) = encode_ndjson_line(event) else {
+            warn!(?event, "failed to encode IPC event");
+            return;
+        };
+        let bytes = encoded.as_bytes();
+        self.subscribers
+            .retain_mut(|client| client.push_and_flush(bytes));
+    }
+
+    /// Drains any buffered subscriber output without blocking and prunes dead subscribers.
+    pub(crate) fn flush_subscribers(&mut self) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        self.subscribers.retain_mut(SubscriberClient::flush);
+    }
+
+    /// Returns the number of currently connected subscribers.
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscribers.len()
+    }
+}
+
+/// Registers the IPC [`UnixListener`] and dynamic per-client `calloop` sources.
+///
+/// Generic over event loop data `D` so both `winit`, future `udev`, and headless unit tests
+/// share the exact same non-blocking NDJSON server loop.
+pub(crate) fn register_ipc_sources<D, F, M>(
+    loop_handle: &LoopHandle<'static, D>,
+    socket_path: &Path,
+    get_state: F,
+    on_mutation: M,
+) -> Result<(), CompositorError>
+where
+    D: 'static,
+    F: Fn(&mut D) -> &mut CompositorState + Clone + 'static,
+    M: Fn(&mut D) + Clone + 'static,
+{
+    let listener = bind_ipc_listener(socket_path)?;
+    let handle_for_clients = loop_handle.clone();
+
+    loop_handle
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            move |_, listener_fd, data| {
+                loop {
+                    match listener_fd.accept() {
+                        Ok((stream, _addr)) => {
+                            if let Err(err) = stream.set_nonblocking(true) {
+                                warn!(%err, "failed to set accepted IPC client non-blocking");
+                                continue;
+                            }
+                            if let Err(err) = insert_client_source(
+                                &handle_for_clients,
+                                stream,
+                                get_state.clone(),
+                                on_mutation.clone(),
+                            ) {
+                                warn!(%err, "failed to register IPC client source in calloop");
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            warn!(%err, "IPC listener accept error");
+                            break;
+                        }
+                    }
+                }
+                let _ = data;
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| CompositorError::Ipc(format!("failed to register IPC listener: {err}")))?;
+
+    Ok(())
+}
+
+fn insert_client_source<D, F, M>(
+    loop_handle: &LoopHandle<'static, D>,
+    stream: UnixStream,
+    get_state: F,
+    on_mutation: M,
+) -> Result<(), CompositorError>
+where
+    D: 'static,
+    F: Fn(&mut D) -> &mut CompositorState + 'static,
+    M: Fn(&mut D) + 'static,
+{
+    let mut read_buf: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+
+    loop_handle
+        .insert_source(
+            Generic::new(stream, Interest::READ, Mode::Level),
+            move |_, stream_fd, data| {
+                let mut eof = false;
+                loop {
+                    match (&**stream_fd).read(&mut chunk) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if read_buf.len().saturating_add(n) > MAX_REQUEST_BUFFER_BYTES {
+                                warn!("dropping IPC client exceeding request buffer limit");
+                                return Ok(PostAction::Remove);
+                            }
+                            read_buf.extend_from_slice(&chunk[..n]);
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            debug!(%err, "IPC client read error; closing connection");
+                            return Ok(PostAction::Remove);
+                        }
+                    }
+                }
+
+                while let Some(newline_pos) = read_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = read_buf.drain(..=newline_pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+
+                    let request = match decode_ndjson_line::<IpcRequest>(trimmed) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            let resp = IpcResponse::Error {
+                                message: format!("invalid IPC request: {err}"),
+                            };
+                            if !write_response_nonblocking(stream_fd, &resp) {
+                                return Ok(PostAction::Remove);
+                            }
+                            continue;
+                        }
+                    };
+
+                    if matches!(request, IpcRequest::Subscribe) {
+                        let state = get_state(data);
+                        let initial = IpcResponse::Subscribed {
+                            snapshot: state.state_snapshot(),
+                        };
+                        match stream_fd.try_clone() {
+                            Ok(sub_stream) => {
+                                state.ipc.add_subscriber(sub_stream, &initial);
+                            }
+                            Err(err) => {
+                                warn!(%err, "failed to clone UnixStream for IPC subscriber");
+                            }
+                        }
+                        // Ownership of this connection transfers to `IpcBroadcaster`.
+                        return Ok(PostAction::Remove);
+                    }
+
+                    let (response, mutated) = {
+                        let state = get_state(data);
+                        state.handle_ipc_request(request)
+                    };
+
+                    if mutated {
+                        on_mutation(data);
+                    }
+                    if !write_response_nonblocking(stream_fd, &response) {
+                        return Ok(PostAction::Remove);
+                    }
+                }
+
+                if eof {
+                    Ok(PostAction::Remove)
+                } else {
+                    Ok(PostAction::Continue)
+                }
+            },
+        )
+        .map_err(|err| CompositorError::Ipc(format!("failed to register IPC client: {err}")))?;
+
+    Ok(())
+}
+
+fn write_response_nonblocking(stream: &UnixStream, response: &IpcResponse) -> bool {
+    let Ok(encoded) = encode_ndjson_line(response) else {
+        warn!("failed to encode IPC response");
+        return false;
+    };
+
+    let bytes = encoded.as_bytes();
+    let mut offset = 0;
+    let mut attempts = 0_u8;
+
+    while offset < bytes.len() {
+        match (&*stream).write(&bytes[offset..]) {
+            Ok(0) => return false,
+            Ok(written) => {
+                offset += written;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                attempts = attempts.saturating_add(1);
+                if attempts > 8 {
+                    debug!("IPC client write blocked; dropping slow response consumer");
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            Err(err) => {
+                debug!(%err, "IPC client write error");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+mod tests {
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use gwm_core::{MonitorRole, Topology};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    use super::*;
+    use crate::config::RuntimeOptions;
+
+    struct TestLoopData {
+        state: CompositorState,
+        mutations: usize,
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "gwm-ipc-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_headless_state(dir: &Path) -> (CompositorState, Display<CompositorState>) {
+        let display = Display::<CompositorState>::new().unwrap();
+        let display_handle = display.handle();
+        let options = RuntimeOptions {
+            config_path: Some(dir.join("config.toml")),
+            state_file: Some(dir.join("window_memory.dev.json")),
+            autostart: false,
+            dev_mode: true,
+            xwayland: false,
+        };
+        let mut state = CompositorState::new(
+            display_handle,
+            Topology::nested_dev(),
+            OsString::from("wayland-ipc-test"),
+            &options,
+        )
+        .unwrap();
+        state.ipc_socket_path = dir.join("gwm.sock");
+        (state, display)
+    }
+
+    fn dispatch_rounds(event_loop: &mut EventLoop<'static, TestLoopData>, data: &mut TestLoopData) {
+        for _ in 0..4 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), data)
+                .unwrap();
+        }
+    }
+
+    fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
+        let stream = UnixStream::connect(sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        (stream, reader)
+    }
+
+    fn send_request(
+        stream: &mut UnixStream,
+        req: &IpcRequest,
+        event_loop: &mut EventLoop<'static, TestLoopData>,
+        data: &mut TestLoopData,
+    ) {
+        stream
+            .write_all(encode_ndjson_line(req).unwrap().as_bytes())
+            .unwrap();
+        dispatch_rounds(event_loop, data);
+    }
+
+    fn read_next_json<T: serde::de::DeserializeOwned>(reader: &mut BufReader<UnixStream>) -> T {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        decode_ndjson_line(&line).unwrap()
+    }
+
+    #[test]
+    fn ipc_unix_socket_request_response_and_subscribe_streaming() {
+        let dir = unique_temp_dir("roundtrip");
+        let (state, _display) = make_headless_state(&dir);
+        let sock_path = state.ipc_socket_path.clone();
+
+        let mut event_loop: EventLoop<'static, TestLoopData> = EventLoop::try_new().unwrap();
+        register_ipc_sources(
+            &event_loop.handle(),
+            &sock_path,
+            |data: &mut TestLoopData| &mut data.state,
+            |data: &mut TestLoopData| {
+                data.mutations += 1;
+            },
+        )
+        .unwrap();
+
+        let mut loop_data = TestLoopData {
+            state,
+            mutations: 0,
+        };
+
+        // 1. Query outputs and verify invalid JSON returns IpcResponse::Error.
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+        send_request(
+            &mut req_stream,
+            &IpcRequest::GetOutputs,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcResponse>(&mut req_reader) {
+            IpcResponse::Outputs { outputs } => {
+                assert_eq!(outputs.len(), 2);
+                assert!(outputs.iter().any(|o| o.role == MonitorRole::Primary));
+                assert!(outputs.iter().any(|o| o.role == MonitorRole::Secondary));
+            }
+            other => panic!("expected Outputs response, got {other:?}"),
+        }
+
+        req_stream.write_all(b"{broken json\n").unwrap();
+        dispatch_rounds(&mut event_loop, &mut loop_data);
+        assert!(matches!(
+            read_next_json::<IpcResponse>(&mut req_reader),
+            IpcResponse::Error { .. }
+        ));
+
+        // 2. Subscribe and verify initial snapshot + SwapOutputs -> OutputsSwapped + WindowChanged.
+        let (mut sub_stream, mut sub_reader) = connect_client(&sock_path);
+        send_request(
+            &mut sub_stream,
+            &IpcRequest::Subscribe,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcResponse>(&mut sub_reader),
+            IpcResponse::Subscribed { .. }
+        ));
+        assert_eq!(loop_data.state.ipc.subscriber_count(), 1);
+
+        let dp_id = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .unwrap()
+            .0;
+        let dp_rect = gwm_core::LogicalRect::new(100, 100, 640, 360);
+        let win_id = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
+            app_id: Some(String::from("foot")),
+            title: Some(String::from("Shell")),
+            output: dp_id,
+            mode: gwm_core::WindowMode::Floating(dp_rect),
+            floating_rect: dp_rect,
+            is_dialog: false,
+        });
+
+        send_request(
+            &mut req_stream,
+            &IpcRequest::SwapOutputs,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert_eq!(
+            read_next_json::<IpcResponse>(&mut req_reader),
+            IpcResponse::Ok
+        );
+        assert!(loop_data.mutations >= 1);
+        assert_eq!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::OutputsSwapped
+        );
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_id.to_raw());
+                assert_eq!(window.output_connector, "HDMI-A-1");
+            }
+            other => panic!("expected WindowChanged after OutputsSwapped, got {other:?}"),
+        }
+
+        // 3. Drop subscriber -> next broadcast prunes it cleanly without blocking.
+        drop(sub_reader);
+        drop(sub_stream);
+        loop_data.state.emit_ipc_event(&IpcEvent::ConfigReloaded);
+        loop_data.state.emit_ipc_event(&IpcEvent::ConfigReloaded);
+        assert_eq!(loop_data.state.ipc.subscriber_count(), 0);
+
+        loop_data.state.shutdown();
+        assert!(!sock_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

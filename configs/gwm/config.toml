@@ -1,0 +1,175 @@
+# Reference gwm configuration (in-repo bring-up config — never touches ~/.config/).
+# Nested dev : gwm --winit --config configs/gwm/config.toml
+# Native TTY3: ./configs/scripts/tty3-session.sh
+
+# Background shell services launched when --autostart is enabled (or in native TTY sessions).
+autostart = [
+  "waybar -c configs/waybar/config.jsonc -s configs/waybar/style.css",
+  "mako -c configs/mako/config",
+]
+
+[commands]
+launcher = "fuzzel --config configs/fuzzel/fuzzel.ini"
+palette = "configs/scripts/gwm-palette.sh"
+terminal = "foot"
+
+# ---------------------------------------------------------------------------
+# Input (libinput pointer & XKB keyboard — live-reloadable via Super+Shift+R)
+# ---------------------------------------------------------------------------
+# [input]
+# accel_profile = "flat"        # "flat" (default, raw 1:1) or "adaptive"
+# pointer_speed = 0.0           # libinput pointer speed in [-1.0, 1.0] (default: 0.0)
+# natural_scroll = false        # invert scroll axis direction (default: false)
+# xkb_layout = ""               # XKB layout(s), e.g. "us" or "us,il" (default: system)
+# xkb_variant = ""              # optional XKB layout variant, e.g. "intl" (default: "")
+# xkb_options = "caps:escape"   # optional comma-separated XKB options (default: unset)
+# repeat_delay = 200            # key repeat delay in milliseconds (default: 200)
+# repeat_rate = 25              # key repeat rate in keys/second (default: 25)
+
+# ---------------------------------------------------------------------------
+# Idle Power Management (DPMS — wakes on any input, inhibited by fullscreen)
+# ---------------------------------------------------------------------------
+# [idle]
+# dpms_timeout_secs = 600       # seconds of inactivity before DPMS sleep (default: unset/off)
+
+# ---------------------------------------------------------------------------
+# Keybindings (matches GwmConfig::default() out-of-the-box)
+# ---------------------------------------------------------------------------
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Space"
+action = "spawn_launcher"
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "Space"
+action = "spawn_palette"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Return"
+action = "spawn_terminal"
+
+[[keybindings]]
+modifiers = ["alt"]
+key = "Tab"
+action = "focus_next"
+
+[[keybindings]]
+modifiers = ["alt", "shift"]
+key = "Tab"
+action = "focus_prev"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "s"
+action = "swap_outputs"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Tab"
+action = "swap_outputs"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "o"
+action = "move_to_other_output"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "m"
+action = "toggle_maximize"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "f"
+action = "toggle_fullscreen"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "1"
+action = { snap = "dev_split_left" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "2"
+action = { snap = "dev_split_right" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "3"
+action = { snap = "half_left" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "4"
+action = { snap = "half_right" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "q"
+action = "close_focused"
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "q"
+action = "quit"
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "r"
+action = "reload_config"
+
+# Optional manual DPMS sleep/wake toggle:
+# [[keybindings]]
+# modifiers = ["super", "shift"]
+# key = "p"
+# action = "dpms_toggle"
+
+# ---------------------------------------------------------------------------
+# Static Window Rules (asymmetric dual-monitor defaults)
+#   remember = false (default) : rule always overrides window_memory.json
+#   remember = true            : initial seed only; subsequent edits persist
+# ---------------------------------------------------------------------------
+
+# Always-on Mission Control comms pinned to secondary IPS (HDMI-A-1)
+[[window_rules]]
+app_id = "discord"
+output = "HDMI-A-1"
+mode = "maximized"
+remember = false
+
+[[window_rules]]
+app_id = "Slack"
+output = "HDMI-A-1"
+mode = "maximized"
+remember = false
+
+[[window_rules]]
+app_id = "Spotify"
+output = "HDMI-A-1"
+mode = "maximized"
+remember = false
+
+# Picture-in-Picture floats on HDMI-A-1 without cluttering DP-1
+[[window_rules]]
+app_id = "firefox"
+title_contains = "Picture-in-Picture"
+output = "HDMI-A-1"
+mode = "floating"
+rect = { x_pct = 0.62, y_pct = 0.62, w_pct = 0.36, h_pct = 0.34 }
+remember = false
+
+# Primary OLED focus canvas seeds (user moves/resizes are remembered afterward)
+[[window_rules]]
+app_id = "code"
+output = "DP-1"
+mode = "maximized"
+remember = true
+
+[[window_rules]]
+app_id = "firefox"
+output = "DP-1"
+mode = "maximized"
+remember = true

@@ -1,0 +1,433 @@
+//! Nested `winit` backend simulating the dual-monitor `gwm` topology with full
+//! layer-shell planes, `xdg_popup` rendering, 1px borders, themed GLES cursor,
+//! IPC calloop integration, and clean shutdown memory flushing.
+
+use std::time::Duration;
+
+use gwm_core::{LogicalSize, Topology};
+use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
+use smithay::desktop::layer_map_for_output;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::winit::dpi::LogicalSize as WinitLogicalSize;
+use smithay::reexports::winit::window::WindowAttributes;
+use smithay::utils::{Physical, Scale, Size, Transform};
+use smithay::wayland::socket::ListeningSocketSource;
+use tracing::{error, info, warn};
+
+use crate::config::RuntimeOptions;
+use crate::error::CompositorError;
+use crate::input;
+use crate::ipc;
+use crate::protocols::{layer_shell, pointer_constraints, xwayland};
+use crate::render::{self, DEAD_SPACE_CLEAR, GwmRenderElement, RenderCache};
+use crate::state::CompositorState;
+
+/// Fallback throttle for `wl_surface::frame` callbacks on undamaged/empty frames so clients
+/// polling frame callbacks without attaching damage cannot spin in a tight redraw loop.
+const EMPTY_FRAME_CALLBACK_THROTTLE: Duration = Duration::from_millis(16);
+
+/// Calloop loop data pairing the nested winit graphics backend with [`CompositorState`].
+struct WinitLoopData {
+    state: CompositorState,
+    display: Display<CompositorState>,
+    backend: WinitGraphicsBackend<GlesRenderer>,
+    loop_handle: LoopHandle<'static, Self>,
+    damage_tracker: OutputDamageTracker,
+    render_cache: RenderCache,
+    /// Reusable frame render-element buffer to avoid per-frame top-level Vec reallocations.
+    elements_buf: Vec<GwmRenderElement>,
+    /// Tracks whether `backend`'s `EGLSurface` is currently bound as the active draw surface.
+    ///
+    /// Required on NVIDIA's strict EGL 1.5 implementation where `eglQuerySurface(EGL_BUFFER_AGE_EXT)`
+    /// fails with `EGL_BAD_SURFACE` if the surface is not bound as current.
+    surface_current: bool,
+    last_window_size: Size<i32, Physical>,
+    last_render_scale: Scale<f64>,
+}
+
+xwayland::delegate_xwm_backend!(WinitLoopData, state, |data: &mut Self| {
+    data.backend.window().request_redraw();
+});
+
+/// Computes the uniform physical-per-logical scale shared by both `OutputDamageTracker`
+/// rendering and `WinitMouseMovedEvent` coordinate conversion.
+///
+/// Uses the host `scale_factor` 1:1 when the winit window fits the entire topology canvas,
+/// and uniformly fits the canvas inside smaller/constrained host windows so rendered surfaces
+/// and host mouse cursor coordinates never diverge.
+fn effective_render_scale(
+    window_size: Size<i32, Physical>,
+    scale_factor: f64,
+    canvas_size: LogicalSize,
+) -> Scale<f64> {
+    let base = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    if window_size.w <= 0 || window_size.h <= 0 || canvas_size.w <= 0 || canvas_size.h <= 0 {
+        return Scale::from(base);
+    }
+    let fit_x = f64::from(window_size.w) / f64::from(canvas_size.w);
+    let fit_y = f64::from(window_size.h) / f64::from(canvas_size.h);
+    Scale::from(base.min(fit_x).min(fit_y))
+}
+
+/// Runs the nested `winit` compositor until exit.
+pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
+    let topology = Topology::nested_dev();
+    let total_size = topology.total_bounding_size();
+
+    let window_attrs = WindowAttributes::default()
+        .with_title("gwm — Dual-Monitor Nested Dev (DP-1 OLED + HDMI-A-1 IPS)")
+        .with_inner_size(WinitLogicalSize::new(total_size.w, total_size.h))
+        .with_resizable(false);
+
+    let (backend, winit_event_loop) = winit::init_from_attributes::<GlesRenderer>(window_attrs)
+        .map_err(|err| CompositorError::Winit(format!("{err:?}")))?;
+    // Hide the host window cursor so only gwm's real GLES cursor is visible inside the canvas.
+    backend.window().set_cursor_visible(false);
+
+    let mut display = Display::<CompositorState>::new()
+        .map_err(|err| CompositorError::Wayland(err.to_string()))?;
+    let display_handle = display.handle();
+    let wayland_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .map_err(|err| CompositorError::Wayland(err.to_string()))?;
+
+    let socket = ListeningSocketSource::new_auto()
+        .map_err(|err| CompositorError::Wayland(err.to_string()))?;
+    let socket_name = socket.socket_name().to_os_string();
+
+    let state = CompositorState::new(display_handle, topology, socket_name, options)?;
+    let ipc_socket_path = state.ipc_socket_path.clone();
+
+    let mut event_loop: EventLoop<'static, WinitLoopData> =
+        EventLoop::try_new().map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+    let loop_signal = event_loop.get_signal();
+    let loop_handle = event_loop.handle();
+    register_event_sources(
+        &loop_handle,
+        socket,
+        wayland_fd,
+        &ipc_socket_path,
+        winit_event_loop,
+    )?;
+    maybe_start_xwayland(options, &state.display_handle, &loop_handle);
+
+    let last_window_size = backend.window_size();
+    let last_render_scale =
+        effective_render_scale(last_window_size, backend.scale_factor(), total_size);
+    let damage_tracker = new_damage_tracker(last_window_size, last_render_scale);
+    let mut loop_data = WinitLoopData {
+        state,
+        display,
+        backend,
+        loop_handle,
+        damage_tracker,
+        render_cache: RenderCache::new(),
+        elements_buf: Vec::with_capacity(64),
+        surface_current: false,
+        last_window_size,
+        last_render_scale,
+    };
+
+    let display_name = loop_data.state.socket_name.to_string_lossy().into_owned();
+    info!(
+        wayland_display = %display_name,
+        gwm_socket = %loop_data.state.ipc_socket_path.display(),
+        canvas_w = total_size.w,
+        canvas_h = total_size.h,
+        "gwm nested winit compositor ready — launch apps with WAYLAND_DISPLAY={display_name}"
+    );
+
+    loop_data.state.run_autostart();
+    loop_data.backend.window().request_redraw();
+
+    let run_result = event_loop
+        .run(Some(Duration::from_millis(16)), &mut loop_data, |data| {
+            data.state.cleanup_dead_windows();
+            layer_shell::cleanup_dead_layers(&mut data.state);
+            data.render_cache.prune(&data.state);
+
+            if data.state.cursor.is_animated() {
+                data.backend.window().request_redraw();
+            }
+
+            if let Err(err) = data.display.dispatch_clients(&mut data.state) {
+                error!(?err, "failed to dispatch wayland clients");
+            }
+            drain_xwayland_selection_sends(data);
+            if let Err(err) = data.display.flush_clients() {
+                error!(?err, "failed to flush wayland clients");
+            }
+            if !data.state.running {
+                loop_signal.stop();
+            }
+        })
+        .map_err(|err| CompositorError::EventLoop(err.to_string()));
+
+    // Always flush debounced window memory synchronously and unlink IPC socket on exit.
+    loop_data.state.shutdown();
+    run_result?;
+
+    info!("gwm nested winit compositor shut down cleanly");
+    Ok(())
+}
+
+/// Starts `XWayland` in nested `--winit` mode when explicitly enabled via `--xwayland`.
+fn maybe_start_xwayland(
+    options: &RuntimeOptions,
+    display_handle: &DisplayHandle,
+    loop_handle: &LoopHandle<'static, WinitLoopData>,
+) {
+    if !options.xwayland {
+        return;
+    }
+    if let Err(err) = xwayland::start_xwayland(
+        display_handle,
+        loop_handle,
+        |data: &mut WinitLoopData| &mut data.state,
+        |data: &mut WinitLoopData| {
+            data.backend.window().request_redraw();
+        },
+    ) {
+        warn!(%err, "failed to start XWayland in nested winit backend; continuing without X11 support");
+    }
+}
+
+/// Drains queued X11 -> Wayland selection transfers right after `Display::dispatch_clients()`.
+fn drain_xwayland_selection_sends(data: &mut WinitLoopData) {
+    if data.state.protocols.xwayland.has_pending_selection_sends() {
+        let loop_handle = data.loop_handle.clone();
+        xwayland::drain_pending_selection_sends(
+            data,
+            &loop_handle,
+            |loop_data: &mut WinitLoopData| &mut loop_data.state,
+        );
+    }
+}
+
+fn register_event_sources(
+    loop_handle: &LoopHandle<'static, WinitLoopData>,
+    socket: ListeningSocketSource,
+    wayland_fd: std::os::fd::OwnedFd,
+    ipc_socket_path: &std::path::Path,
+    winit_event_loop: winit::WinitEventLoop,
+) -> Result<(), CompositorError> {
+    // 1. Accept incoming Wayland clients on WAYLAND_DISPLAY.
+    loop_handle
+        .insert_source(socket, |client_stream, (), data| {
+            data.state.accept_client(client_stream);
+            data.backend.window().request_redraw();
+        })
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    // 2. Dispatch Wayland client messages whenever the display fd becomes readable.
+    loop_handle
+        .insert_source(
+            Generic::new(wayland_fd, Interest::READ, Mode::Level),
+            |_, _, data| {
+                if let Err(err) = data.display.dispatch_clients(&mut data.state) {
+                    error!(?err, "failed to dispatch wayland client requests");
+                }
+                drain_xwayland_selection_sends(data);
+                data.backend.window().request_redraw();
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    // 3. Bind non-blocking Unix domain socket IPC server (`GWM_SOCKET`) into calloop.
+    ipc::register_ipc_sources(
+        loop_handle,
+        ipc_socket_path,
+        |data: &mut WinitLoopData| &mut data.state,
+        |data: &mut WinitLoopData| {
+            data.backend.window().request_redraw();
+        },
+    )?;
+
+    // 4. Process nested winit input, focus, resize, close, and redraw events.
+    loop_handle
+        .insert_source(winit_event_loop, |event, (), data| {
+            handle_winit_event(data, event);
+        })
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    Ok(())
+}
+
+fn new_damage_tracker(size: Size<i32, Physical>, scale: Scale<f64>) -> OutputDamageTracker {
+    OutputDamageTracker::new(size, scale, Transform::Flipped180)
+}
+
+fn current_render_scale(data: &WinitLoopData) -> Scale<f64> {
+    effective_render_scale(
+        data.backend.window_size(),
+        data.backend.scale_factor(),
+        data.state.core.topology.total_bounding_size(),
+    )
+}
+
+fn handle_winit_event(data: &mut WinitLoopData, event: WinitEvent) {
+    match event {
+        WinitEvent::Resized { size, scale_factor } => {
+            let scale = effective_render_scale(
+                size,
+                scale_factor,
+                data.state.core.topology.total_bounding_size(),
+            );
+            data.damage_tracker = new_damage_tracker(size, scale);
+            data.last_window_size = size;
+            data.last_render_scale = scale;
+            data.surface_current = false;
+            data.backend.window().request_redraw();
+        }
+        WinitEvent::Focus(focused) => {
+            if !focused {
+                data.state.last_raw_pointer = None;
+                pointer_constraints::deactivate_active_constraint(&mut data.state);
+            }
+        }
+        WinitEvent::Input(input_event) => {
+            let scale = current_render_scale(data);
+            input::process_input_event_with_scale(&mut data.state, input_event, Some(scale.x));
+            data.backend.window().request_redraw();
+        }
+        WinitEvent::CloseRequested => {
+            info!("host winit window close requested");
+            data.state.running = false;
+        }
+        WinitEvent::Redraw => {
+            render_frame(data);
+        }
+    }
+}
+
+fn render_frame(data: &mut WinitLoopData) {
+    let window_size = data.backend.window_size();
+    let scale = effective_render_scale(
+        window_size,
+        data.backend.scale_factor(),
+        data.state.core.topology.total_bounding_size(),
+    );
+    if window_size != data.last_window_size || scale != data.last_render_scale {
+        data.last_window_size = window_size;
+        data.last_render_scale = scale;
+        data.damage_tracker = new_damage_tracker(window_size, scale);
+        data.surface_current = false;
+    }
+
+    // Query buffer age only while the EGLSurface is known to be bound as current.
+    // On NVIDIA EGL 1.5, calling `eglQuerySurface(EGL_BUFFER_AGE_EXT)` before a
+    // `GlesRenderer::render()` pass binds the surface emits `EGL_BAD_SURFACE`.
+    let age = if data.surface_current {
+        data.backend.buffer_age().unwrap_or(0)
+    } else {
+        0
+    };
+
+    let damage = {
+        let Ok((renderer, mut framebuffer)) = data.backend.bind() else {
+            warn!("failed to bind winit EGL framebuffer");
+            data.surface_current = false;
+            return;
+        };
+        render::build_combined_canvas_elements(
+            renderer,
+            &mut data.state,
+            &mut data.render_cache,
+            scale,
+            &mut data.elements_buf,
+        );
+
+        match data.damage_tracker.render_output(
+            renderer,
+            &mut framebuffer,
+            age,
+            &data.elements_buf,
+            Color32F::from(DEAD_SPACE_CLEAR),
+        ) {
+            Ok(result) => result.damage.cloned(),
+            Err(err) => {
+                warn!(?err, "failed to render nested dual-monitor frame");
+                data.surface_current = false;
+                return;
+            }
+        }
+    };
+
+    // Only submit when `OutputDamageTracker` actually rendered into the backbuffer.
+    // Calling `submit()` when rendering was skipped (`damage == None`) would invoke
+    // `eglSwapBuffers` without `make_current_with_surface`, causing NVIDIA `EGL_BAD_SURFACE`
+    // and repeated EGLSurface recreation until `EGL_BAD_ALLOC`.
+    let mut presented = false;
+    if let Some(damage_rects) = damage.filter(|rects| !rects.is_empty()) {
+        match data.backend.submit(Some(&damage_rects)) {
+            Ok(()) => {
+                data.surface_current = true;
+                presented = true;
+            }
+            Err(err) => {
+                warn!(?err, "failed to submit winit swapbuffers");
+                data.surface_current = false;
+            }
+        }
+    } else if !data.state.desktop.windows.is_empty() || has_mapped_layers(&data.state) {
+        // An occluded Wayland surface may have uploaded an SHM buffer (which calls
+        // `egl.make_current()` surfaceless) while `render_output` skipped rendering.
+        data.surface_current = false;
+    }
+
+    let now = data.state.clock.now();
+    let frame_throttle = if presented {
+        Some(Duration::ZERO)
+    } else {
+        Some(EMPTY_FRAME_CALLBACK_THROTTLE)
+    };
+    render::send_all_output_frame_callbacks(&data.state, now, frame_throttle);
+}
+
+fn has_mapped_layers(state: &CompositorState) -> bool {
+    state
+        .desktop
+        .outputs
+        .values()
+        .any(|output| layer_map_for_output(output).len() > 0)
+}
+
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::float_cmp))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_render_scale_matches_native_and_constrained_host_windows() {
+        let canvas = Topology::nested_dev().total_bounding_size();
+
+        // Full 1:1 2240x720 window at scale 1.0 stays 1.0.
+        assert_eq!(
+            effective_render_scale(Size::new(2240, 720), 1.0, canvas),
+            Scale::from(1.0)
+        );
+
+        // Full HiDPI 2.0x window stays 2.0.
+        assert_eq!(
+            effective_render_scale(Size::new(4480, 1440), 2.0, canvas),
+            Scale::from(2.0)
+        );
+
+        // Host WM clamping width to 1920px uniformly fits the 2240px canvas so pointer & render match.
+        let constrained = effective_render_scale(Size::new(1920, 720), 1.0, canvas);
+        assert!((constrained.x - (1920.0 / 2240.0)).abs() < 1e-9);
+        assert_eq!(constrained.x, constrained.y);
+    }
+}

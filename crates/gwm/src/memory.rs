@@ -1,0 +1,434 @@
+//! Debounced, atomic persistence for `window_memory.json` on a dedicated worker thread.
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gwm_core::WindowMemoryStore;
+use tracing::{debug, info, warn};
+
+use crate::error::CompositorError;
+
+/// Debounce window collapsing rapid drag/resize updates into a single atomic disk write.
+pub(crate) const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
+
+/// Resolves the default window memory path (`$XDG_STATE_HOME/gwm/window_memory[.dev].json`
+/// or `$HOME/.local/state/gwm/window_memory[.dev].json`).
+pub(crate) fn default_state_path(dev_mode: bool) -> PathBuf {
+    let filename = if dev_mode {
+        "window_memory.dev.json"
+    } else {
+        "window_memory.json"
+    };
+
+    if let Some(xdg_state) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg_state).join("gwm").join(filename);
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("gwm")
+            .join(filename);
+    }
+    PathBuf::from(filename)
+}
+
+/// Resolves the effective window memory file path from CLI options.
+pub(crate) fn resolve_state_path(explicit_path: Option<&Path>, dev_mode: bool) -> PathBuf {
+    explicit_path.map_or_else(|| default_state_path(dev_mode), Path::to_path_buf)
+}
+
+/// Loads `window_memory.json` from `path`.
+///
+/// Missing files yield an empty [`WindowMemoryStore`]. Corrupt or unreadable files emit a
+/// `tracing::warn!`, back up the corrupt file beside the original, and fall back cleanly
+/// without ever panicking.
+pub(crate) fn load_memory_store(path: &Path) -> WindowMemoryStore {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            debug!(path = %path.display(), "window memory file does not exist yet; starting empty");
+            return WindowMemoryStore::new();
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to read window memory file; starting with empty store"
+            );
+            backup_corrupt_file(path);
+            return WindowMemoryStore::new();
+        }
+    };
+
+    match WindowMemoryStore::from_json_str(&raw) {
+        Ok(store) => {
+            info!(
+                path = %path.display(),
+                entries = store.len(),
+                "loaded window memory store"
+            );
+            store
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "corrupt window memory file; backing up and starting with empty store"
+            );
+            backup_corrupt_file(path);
+            WindowMemoryStore::new()
+        }
+    }
+}
+
+fn backup_corrupt_file(path: &Path) {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let file_name = path.file_name().map_or_else(
+        || String::from("window_memory.json"),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let backup_name = format!("{file_name}.corrupt.{stamp}.bak");
+    let backup_path = path.with_file_name(backup_name);
+
+    match fs::rename(path, &backup_path) {
+        Ok(()) => {
+            warn!(
+                original = %path.display(),
+                backup = %backup_path.display(),
+                "backed up corrupt window memory file"
+            );
+        }
+        Err(rename_err) => {
+            if let Err(copy_err) = fs::copy(path, &backup_path) {
+                warn!(
+                    original = %path.display(),
+                    backup = %backup_path.display(),
+                    %rename_err,
+                    %copy_err,
+                    "failed to back up corrupt window memory file"
+                );
+            } else {
+                warn!(
+                    original = %path.display(),
+                    backup = %backup_path.display(),
+                    "copied corrupt window memory file to backup"
+                );
+            }
+        }
+    }
+}
+
+/// Atomically writes `store` to `path` via sibling `.tmp` -> `sync_all` -> `rename`.
+pub(crate) fn write_atomic(path: &Path, store: &WindowMemoryStore) -> Result<(), CompositorError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            CompositorError::Memory(format!(
+                "failed to create state directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let payload = store.to_json_pretty().map_err(|err| {
+        CompositorError::Memory(format!("failed to serialize memory store: {err}"))
+    })?;
+
+    let file_name = path.file_name().map_or_else(
+        || String::from("window_memory.json"),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(payload.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CompositorError::Memory(format!(
+            "failed to write temporary memory file {}: {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CompositorError::Memory(format!(
+            "failed to rename {} to {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+
+    debug!(
+        path = %path.display(),
+        entries = store.len(),
+        "atomically persisted window memory store"
+    );
+    Ok(())
+}
+
+enum MemoryCommand {
+    Schedule(WindowMemoryStore),
+    Flush(WindowMemoryStore, SyncSender<Result<(), CompositorError>>),
+    Shutdown(
+        Option<WindowMemoryStore>,
+        SyncSender<Result<(), CompositorError>>,
+    ),
+}
+
+/// Handle to the single dedicated background writer thread for `window_memory.json`.
+pub(crate) struct MemoryWriter {
+    path: PathBuf,
+    tx: Option<Sender<MemoryCommand>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MemoryWriter {
+    /// Spawns the dedicated background persistence thread targeting `path` with the canonical
+    /// 300 ms debounce duration.
+    pub(crate) fn new(path: PathBuf) -> Result<Self, CompositorError> {
+        Self::with_debounce(path, DEBOUNCE_DURATION)
+    }
+
+    /// Spawns the background persistence thread with a custom debounce interval (used in tests).
+    pub(crate) fn with_debounce(
+        path: PathBuf,
+        debounce: Duration,
+    ) -> Result<Self, CompositorError> {
+        let (tx, rx) = mpsc::channel::<MemoryCommand>();
+        let worker_path = path.clone();
+
+        let worker = thread::Builder::new()
+            .name(String::from("gwm-memory-writer"))
+            .spawn(move || run_worker_loop(&worker_path, debounce, &rx))
+            .map_err(|err| {
+                CompositorError::Memory(format!("failed to spawn memory writer thread: {err}"))
+            })?;
+
+        Ok(Self {
+            path,
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    /// Schedules a debounced background save of `store` (non-blocking).
+    pub(crate) fn schedule_save(&self, store: &WindowMemoryStore) {
+        if let Some(tx) = &self.tx
+            && let Err(err) = tx.send(MemoryCommand::Schedule(store.clone()))
+        {
+            warn!(%err, "memory writer channel closed; dropping debounced save");
+        }
+    }
+
+    /// Flushes `store` synchronously to disk immediately on the worker thread.
+    pub(crate) fn flush(&self, store: &WindowMemoryStore) -> Result<(), CompositorError> {
+        let Some(tx) = &self.tx else {
+            return write_atomic(&self.path, store);
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(MemoryCommand::Flush(store.clone(), ack_tx))
+            .map_err(|err| CompositorError::Memory(format!("memory writer stopped: {err}")))?;
+        ack_rx
+            .recv()
+            .map_err(|err| CompositorError::Memory(format!("memory flush ack failed: {err}")))?
+    }
+
+    /// Synchronously flushes any pending or provided state and joins the background thread.
+    pub(crate) fn shutdown(
+        &mut self,
+        final_store: Option<&WindowMemoryStore>,
+    ) -> Result<(), CompositorError> {
+        let mut flush_result = if let Some(store) = final_store {
+            self.flush(store)
+        } else {
+            Ok(())
+        };
+        if let Some(tx) = self.tx.take() {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(MemoryCommand::Shutdown(None, ack_tx)).is_ok()
+                && let Ok(res) = ack_rx.recv()
+                && flush_result.is_ok()
+            {
+                flush_result = res;
+            }
+        }
+        if let Some(handle) = self.worker.take()
+            && handle.join().is_err()
+        {
+            warn!("memory writer thread panicked during shutdown");
+        }
+        flush_result
+    }
+}
+
+impl Drop for MemoryWriter {
+    fn drop(&mut self) {
+        let _ = self.shutdown(None);
+    }
+}
+
+fn run_worker_loop(path: &Path, debounce: Duration, rx: &mpsc::Receiver<MemoryCommand>) {
+    let mut pending: Option<WindowMemoryStore> = None;
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        let recv_result = match deadline {
+            Some(target) => {
+                let remaining = target.saturating_duration_since(Instant::now());
+                rx.recv_timeout(remaining)
+            }
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+
+        match recv_result {
+            Ok(MemoryCommand::Schedule(store)) => {
+                pending = Some(store);
+                deadline = Some(Instant::now() + debounce);
+            }
+            Ok(MemoryCommand::Flush(store, ack)) => {
+                pending = None;
+                deadline = None;
+                let res = write_atomic(path, &store);
+                let _ = ack.send(res);
+            }
+            Ok(MemoryCommand::Shutdown(final_store, ack)) => {
+                let to_write = final_store.or_else(|| pending.take());
+                let res = match to_write {
+                    Some(store) => write_atomic(path, &store),
+                    None => Ok(()),
+                };
+                let _ = ack.send(res);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                deadline = None;
+                if let Some(store) = pending.take()
+                    && let Err(err) = write_atomic(path, &store)
+                {
+                    warn!(path = %path.display(), %err, "debounced window memory write failed");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(store) = pending.take()
+                    && let Err(err) = write_atomic(path, &store)
+                {
+                    warn!(path = %path.display(), %err, "final window memory write failed");
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+mod tests {
+    use gwm_core::{NormalizedRect, PersistedMode, WindowMemoryEntry};
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "gwm-memory-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn debounced_writer_collapses_rapid_updates_and_persists_atomically() {
+        let dir = unique_temp_dir("debounce");
+        let path = dir.join("window_memory.dev.json");
+        let mut writer =
+            MemoryWriter::with_debounce(path.clone(), Duration::from_millis(60)).unwrap();
+
+        let mut store = WindowMemoryStore::new();
+        for i in 0..5 {
+            store.upsert(
+                "foot",
+                WindowMemoryEntry {
+                    output_edid: String::from("GSM5C7C"),
+                    mode: PersistedMode::Floating,
+                    floating: NormalizedRect::new(0.1 + f64::from(i) * 0.01, 0.1, 0.5, 0.5),
+                },
+            );
+            writer.schedule_save(&store);
+        }
+
+        // Wait past the debounce interval and confirm the latest update landed cleanly.
+        thread::sleep(Duration::from_millis(160));
+        let loaded = load_memory_store(&path);
+        assert_eq!(loaded, store);
+
+        // Synchronous flush persists immediately without waiting for debounce.
+        store.upsert(
+            "discord",
+            WindowMemoryEntry {
+                output_edid: String::from("9987"),
+                mode: PersistedMode::Maximized,
+                floating: NormalizedRect::DEFAULT_FLOATING,
+            },
+        );
+        writer.flush(&store).unwrap();
+        let loaded_after_flush = load_memory_store(&path);
+        assert_eq!(loaded_after_flush, store);
+
+        writer.shutdown(Some(&store)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_memory_file_is_backed_up_and_returns_empty_store() {
+        let dir = unique_temp_dir("corrupt");
+        let path = dir.join("window_memory.json");
+        let garbage = "{ not valid json !!!";
+        fs::write(&path, garbage).unwrap();
+
+        let loaded = load_memory_store(&path);
+        assert!(loaded.is_empty());
+
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(".corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), garbage);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_memory_file_returns_empty_store() {
+        let dir = unique_temp_dir("missing");
+        let path = dir.join("nonexistent.json");
+        let loaded = load_memory_store(&path);
+        assert!(loaded.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

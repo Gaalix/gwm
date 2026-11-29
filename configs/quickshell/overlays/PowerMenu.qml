@@ -1,0 +1,271 @@
+import Quickshell
+import Quickshell.Wayland
+import QtQuick
+import QtQuick.Layouts
+
+import "../theme"
+import "../services"
+
+PanelWindow {
+    id: root
+
+    property bool open: false
+    signal closeRequested()
+
+    visible: root.open
+    color: "transparent"
+
+    anchors {
+        top: true
+        bottom: true
+        left: true
+        right: true
+    }
+
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: root.open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.namespace: "gwm:power-menu"
+    exclusionMode: ExclusionMode.Ignore
+
+    property int selectedIndex: 0
+
+    readonly property var actions: [
+        {
+            id: "display_off",
+            label: "Display Off",
+            svgIcon: "monitor",
+            danger: false
+        },
+        {
+            id: "suspend",
+            label: "Suspend",
+            svgIcon: "suspend",
+            danger: false
+        },
+        {
+            id: "reboot",
+            label: "Reboot",
+            svgIcon: "reboot",
+            danger: false
+        },
+        {
+            id: "poweroff",
+            label: "Power Off",
+            svgIcon: "power",
+            danger: true
+        },
+        {
+            id: "reload",
+            label: "Reload",
+            svgIcon: "reload",
+            danger: false
+        },
+        {
+            id: "quit",
+            label: "Quit",
+            svgIcon: "logout",
+            danger: false
+        }
+    ]
+
+    function triggerAction(actionId) {
+        root.closeRequested();
+        switch (actionId) {
+        case "display_off":
+            // Omit target (Option<MonitorTarget>::None) to sleep all displays cleanly.
+            GwmIpc.dpmsSleep("");
+            break;
+        case "suspend":
+            Quickshell.execDetached(["systemctl", "suspend"]);
+            break;
+        case "reboot":
+            Quickshell.execDetached(["systemctl", "reboot"]);
+            break;
+        case "poweroff":
+            Quickshell.execDetached(["systemctl", "poweroff"]);
+            break;
+        case "reload":
+            GwmIpc.reloadConfig();
+            break;
+        case "quit":
+            GwmIpc.quitCompositor();
+            break;
+        default:
+            break;
+        }
+    }
+
+    function moveSelection(delta) {
+        const count = actions.length;
+        selectedIndex = (selectedIndex + delta + count) % count;
+    }
+
+    onOpenChanged: {
+        if (open) {
+            selectedIndex = 0;
+            focusTimer.restart();
+        }
+    }
+
+    Timer {
+        id: focusTimer
+        interval: 10
+        repeat: false
+        onTriggered: {
+            if (root.open) {
+                keyHandler.forceActiveFocus();
+            }
+        }
+    }
+
+    // Backdrop Scrim — click outside to dismiss
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.bgScrim
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.closeRequested()
+        }
+    }
+
+    FocusScope {
+        id: keyHandler
+        anchors.fill: parent
+        focus: root.open
+
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_Escape) {
+                root.closeRequested();
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Backtab) {
+                root.moveSelection(-1);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Right || event.key === Qt.Key_Tab) {
+                root.moveSelection(1);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                if (root.selectedIndex >= 0 && root.selectedIndex < root.actions.length) {
+                    root.triggerAction(root.actions[root.selectedIndex].id);
+                }
+                event.accepted = true;
+            } else if (event.key === Qt.Key_D) {
+                root.triggerAction("display_off");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_S) {
+                root.triggerAction("suspend");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_R) {
+                root.triggerAction("reboot");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_P) {
+                root.triggerAction("poweroff");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_L) {
+                root.triggerAction("reload");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Q) {
+                root.triggerAction("quit");
+                event.accepted = true;
+            }
+        }
+
+        // Sleek Floating Minimal Row of 6 Squircle Icon Buttons
+        Rectangle {
+            id: container
+            anchors.centerIn: parent
+            width: tileRow.implicitWidth + 24
+            height: tileRow.implicitHeight + 24
+            radius: Theme.radiusXl
+            color: Theme.bgSurface
+            border.width: Theme.borderWidth
+            border.color: Theme.borderDefault
+
+            MouseArea {
+                anchors.fill: parent
+            }
+
+            Row {
+                id: tileRow
+                anchors.centerIn: parent
+                spacing: 8
+
+                Repeater {
+                    model: root.actions
+
+                    delegate: Rectangle {
+                        id: tile
+
+                        required property var modelData
+                        required property int index
+
+                        readonly property bool isSelected: index === root.selectedIndex
+                        readonly property bool isHovered: tileMouse.containsMouse
+                        readonly property bool isActive: isSelected || isHovered
+                        readonly property color activeTone: modelData.danger ? Theme.danger : Theme.accent
+                        readonly property color activeFill: modelData.danger ? Theme.dangerSoft : Theme.accentSoft
+
+                        width: 92
+                        height: 86
+                        radius: Theme.radiusLg
+                        color: isActive ? activeFill : "transparent"
+                        border.width: isSelected ? 1 : 0
+                        border.color: isSelected
+                            ? (modelData.danger ? Theme.withAlpha(Theme.danger, 0.45) : Theme.accentMuted)
+                            : "transparent"
+                        scale: isSelected ? 1.02 : 1.0
+
+                        Behavior on color {
+                            ColorAnimation {
+                                duration: Theme.animSwitcher
+                                easing.type: Easing.OutCubic
+                            }
+                        }
+                        Behavior on scale {
+                            NumberAnimation {
+                                duration: Theme.animSwitcher
+                                easing.type: Easing.OutCubic
+                            }
+                        }
+
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 10
+
+                            Image {
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.preferredWidth: 24
+                                Layout.preferredHeight: 24
+                                source: Theme.svgIcon(
+                                    tile.modelData.svgIcon,
+                                    tile.isActive ? tile.activeTone : Theme.textSecondary,
+                                    1.8
+                                )
+                                sourceSize: Qt.size(48, 48)
+                                smooth: true
+                            }
+
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: tile.modelData.label
+                                font.family: Theme.fontSans
+                                font.pixelSize: Theme.fontSizeSm
+                                font.weight: tile.isActive ? Font.Medium : Font.Normal
+                                color: tile.isActive ? Theme.textPrimary : Theme.textSecondary
+                            }
+                        }
+
+                        MouseArea {
+                            id: tileMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: root.selectedIndex = tile.index
+                            onClicked: root.triggerAction(tile.modelData.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

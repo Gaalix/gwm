@@ -3,12 +3,15 @@
 mod backend;
 mod config;
 mod cursor;
+mod decorations;
 mod error;
 mod input;
 mod ipc;
 mod memory;
 mod protocols;
 mod render;
+mod rt;
+mod shaders;
 mod state;
 mod window_ops;
 
@@ -110,6 +113,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let kind = cli.backend.kind();
     let options = cli.runtime_options();
+    if let Ok((cfg, _)) = config::load_config(options.config_path.as_deref()) {
+        rt::apply_runtime_hardening(&cfg.runtime, matches!(kind, BackendKind::Udev));
+    }
     backend::run(kind, options)?;
     Ok(())
 }

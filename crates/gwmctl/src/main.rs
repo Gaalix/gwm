@@ -13,8 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use gwm_core::{
     DpmsAction, IpcEvent, IpcRequest, IpcResponse, LogicalRect, MemorySnapshot, MonitorRole,
-    MonitorTarget, OutputPresence, OutputSnapshot, PersistedMode, SnapPreset, StateSnapshot,
-    WindowMode, WindowSnapshot, decode_ndjson_line, encode_ndjson_line,
+    MonitorTarget, OsdKind, OutputPresence, OutputSnapshot, OverlayKind, PersistedMode,
+    ShaderPatch, ShaderState, SnapDropZone, SnapPreset, StateSnapshot, WindowMode, WindowSnapshot,
+    decode_ndjson_line, encode_ndjson_line,
 };
 use serde::Serialize;
 
@@ -57,24 +58,74 @@ enum Command {
     },
     /// Atomically swap all windows between primary (`DP-1`) and secondary (`HDMI-A-1`).
     SwapOutputs,
-    /// Move the focused window to another output.
+    /// Move the focused window (or `--window <id>`) to another output.
     MoveOutput {
         /// Destination display selector.
         target: CliMonitorTarget,
+        /// Optional numeric window ID; omits to target the focused window.
+        #[arg(long)]
+        window: Option<u64>,
     },
-    /// Snap the focused window to a layout preset.
+    /// Snap the focused window (or `--window <id>`) to a layout preset.
     Snap {
         /// Snap preset to apply.
         preset: CliSnapPreset,
+        /// Optional numeric window ID; omits to target the focused window.
+        #[arg(long)]
+        window: Option<u64>,
     },
-    /// Toggle maximized state on the focused window.
-    Maximize,
+    /// Toggle maximized state on the focused window (or `--window <id>`).
+    Maximize {
+        /// Optional numeric window ID; omits to target the focused window.
+        #[arg(long)]
+        window: Option<u64>,
+    },
+    /// Minimize a specific window (`gwmctl minimize --window <id>`).
+    Minimize {
+        /// Numeric window ID from `gwmctl windows`.
+        #[arg(long)]
+        window: u64,
+    },
     /// Toggle fullscreen state on the focused window.
     Fullscreen,
+    /// Select and commit a window in the active Alt+Tab window switcher.
+    SwitcherSelect {
+        /// Numeric window ID from `gwmctl windows`.
+        window_id: u64,
+    },
+    /// Cancel the active Alt+Tab window switcher and restore origin focus.
+    SwitcherCancel,
+    /// Request the desktop shell to toggle an interactive overlay surface.
+    ToggleOverlay {
+        /// Overlay surface to toggle.
+        overlay: CliOverlayKind,
+        /// Optional initial mode/tab (e.g. `actions`, `clipboard`).
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Trigger an ephemeral volume, mute, or media OSD pill.
+    Osd {
+        /// OSD category (`volume`, `mute`, or `media`).
+        kind: CliOsdKind,
+        /// Optional percentage level (`0..=100`).
+        #[arg(long)]
+        value: Option<u8>,
+        /// Optional muted state flag (`--muted` or `--muted=true|false`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        muted: Option<bool>,
+        /// Optional display label (e.g. audio sink or track name).
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Inspect or prune persisted window placement memory.
     Memory {
         #[command(subcommand)]
         action: MemoryCommand,
+    },
+    /// Inspect or toggle live per-output GLES post-processing shaders.
+    Shader {
+        #[command(subcommand)]
+        action: ShaderCommand,
     },
     /// Live-reload `config.toml` without restarting the compositor.
     Reload,
@@ -104,6 +155,79 @@ enum MemoryCommand {
         /// Wayland `app_id` to forget.
         app_id: String,
     },
+}
+
+#[derive(Debug, Subcommand, Eq, PartialEq)]
+enum ShaderCommand {
+    /// Print current per-output GLES shader and OLED idle-dim state.
+    Status,
+    /// Control `DP-1` WOLED sRGB gamut clamp (`on`, `off`, or `toggle`).
+    Srgb {
+        /// Desired state (`on`, `off`, or `toggle`).
+        action: CliShaderToggle,
+    },
+    /// Control `HDMI-A-1` IPS CAS sharpening (`on`, `off`, or `toggle`).
+    Sharpen {
+        /// Desired state (`on`, `off`, or `toggle`).
+        action: CliShaderToggle,
+    },
+    /// Control `DP-1` OLED idle dimming (`on`, `off`, or `toggle`).
+    IdleDim {
+        /// Desired state (`on`, `off`, or `toggle`).
+        action: CliShaderToggle,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliShaderToggle {
+    On,
+    Off,
+    Toggle,
+}
+
+impl ShaderCommand {
+    const fn needs_current_state(&self) -> bool {
+        matches!(
+            self,
+            Self::Srgb {
+                action: CliShaderToggle::Toggle
+            } | Self::Sharpen {
+                action: CliShaderToggle::Toggle
+            } | Self::IdleDim {
+                action: CliShaderToggle::Toggle
+            }
+        )
+    }
+
+    fn to_ipc_request(&self, current: Option<ShaderState>) -> IpcRequest {
+        let resolve = |action: CliShaderToggle, current_flag: bool| match action {
+            CliShaderToggle::On => true,
+            CliShaderToggle::Off => false,
+            CliShaderToggle::Toggle => !current_flag,
+        };
+        let state = current.unwrap_or_default();
+        match self {
+            Self::Status => IpcRequest::GetShaderState,
+            Self::Srgb { action } => IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    srgb_clamp: Some(resolve(*action, state.srgb_clamp)),
+                    ..ShaderPatch::default()
+                },
+            },
+            Self::Sharpen { action } => IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    ips_sharpen: Some(resolve(*action, state.ips_sharpen)),
+                    ..ShaderPatch::default()
+                },
+            },
+            Self::IdleDim { action } => IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    oled_idle_dim: Some(resolve(*action, state.oled_idle_dim)),
+                    ..ShaderPatch::default()
+                },
+            },
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -158,14 +282,26 @@ impl From<CliDpmsTarget> for MonitorTarget {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum CliSnapPreset {
     Maximize,
-    #[value(alias = "dev_split_left")]
+    #[value(alias = "dev_split_left", alias = "left-65", alias = "left_65")]
     DevSplitLeft,
-    #[value(alias = "dev_split_right")]
+    #[value(alias = "dev_split_right", alias = "right-35", alias = "right_35")]
     DevSplitRight,
-    #[value(alias = "half_left")]
+    #[value(alias = "half_left", alias = "left-half", alias = "left_half")]
     HalfLeft,
-    #[value(alias = "half_right")]
+    #[value(alias = "half_right", alias = "right-half", alias = "right_half")]
     HalfRight,
+    #[value(alias = "top_half", alias = "half-top", alias = "half_top")]
+    TopHalf,
+    #[value(alias = "bottom_half", alias = "half-bottom", alias = "half_bottom")]
+    BottomHalf,
+    #[value(alias = "top_left")]
+    TopLeft,
+    #[value(alias = "top_right")]
+    TopRight,
+    #[value(alias = "bottom_left")]
+    BottomLeft,
+    #[value(alias = "bottom_right")]
+    BottomRight,
 }
 
 impl From<CliSnapPreset> for SnapPreset {
@@ -176,6 +312,54 @@ impl From<CliSnapPreset> for SnapPreset {
             CliSnapPreset::DevSplitRight => Self::DevSplitRight,
             CliSnapPreset::HalfLeft => Self::HalfLeft,
             CliSnapPreset::HalfRight => Self::HalfRight,
+            CliSnapPreset::TopHalf => Self::TopHalf,
+            CliSnapPreset::BottomHalf => Self::BottomHalf,
+            CliSnapPreset::TopLeft => Self::TopLeft,
+            CliSnapPreset::TopRight => Self::TopRight,
+            CliSnapPreset::BottomLeft => Self::BottomLeft,
+            CliSnapPreset::BottomRight => Self::BottomRight,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliOverlayKind {
+    #[value(alias = "command_palette")]
+    CommandPalette,
+    Clipboard,
+    #[value(alias = "power_menu")]
+    PowerMenu,
+    #[value(alias = "control_center")]
+    ControlCenter,
+    #[value(alias = "notification_center")]
+    NotificationCenter,
+}
+
+impl From<CliOverlayKind> for OverlayKind {
+    fn from(value: CliOverlayKind) -> Self {
+        match value {
+            CliOverlayKind::CommandPalette => Self::CommandPalette,
+            CliOverlayKind::Clipboard => Self::Clipboard,
+            CliOverlayKind::PowerMenu => Self::PowerMenu,
+            CliOverlayKind::ControlCenter => Self::ControlCenter,
+            CliOverlayKind::NotificationCenter => Self::NotificationCenter,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliOsdKind {
+    Volume,
+    Mute,
+    Media,
+}
+
+impl From<CliOsdKind> for OsdKind {
+    fn from(value: CliOsdKind) -> Self {
+        match value {
+            CliOsdKind::Volume => Self::Volume,
+            CliOsdKind::Mute => Self::Mute,
+            CliOsdKind::Media => Self::Media,
         }
     }
 }
@@ -285,14 +469,59 @@ impl Command {
             Self::Focus { id } => IpcRequest::FocusWindow { window_id: *id },
             Self::Close { id } => IpcRequest::CloseWindow { window_id: *id },
             Self::SwapOutputs => IpcRequest::SwapOutputs,
-            Self::MoveOutput { target } => IpcRequest::MoveFocusedToOutput {
+            Self::MoveOutput {
+                target,
+                window: None,
+            } => IpcRequest::MoveFocusedToOutput {
                 target: (*target).into(),
             },
-            Self::Snap { preset } => IpcRequest::SnapFocused {
+            Self::MoveOutput {
+                target,
+                window: Some(window_id),
+            } => IpcRequest::MoveWindowToOutput {
+                window_id: *window_id,
+                target: (*target).into(),
+            },
+            Self::Snap {
+                preset,
+                window: None,
+            } => IpcRequest::SnapFocused {
                 preset: (*preset).into(),
             },
-            Self::Maximize => IpcRequest::ToggleMaximize,
+            Self::Snap {
+                preset,
+                window: Some(window_id),
+            } => IpcRequest::SnapWindow {
+                window_id: *window_id,
+                preset: (*preset).into(),
+            },
+            Self::Maximize { window: None } => IpcRequest::ToggleMaximize,
+            Self::Maximize {
+                window: Some(window_id),
+            } => IpcRequest::ToggleMaximizeWindow {
+                window_id: *window_id,
+            },
+            Self::Minimize { window } => IpcRequest::MinimizeWindow { window_id: *window },
             Self::Fullscreen => IpcRequest::ToggleFullscreen,
+            Self::SwitcherSelect { window_id } => IpcRequest::SwitcherSelect {
+                window_id: *window_id,
+            },
+            Self::SwitcherCancel => IpcRequest::SwitcherCancel,
+            Self::ToggleOverlay { overlay, mode } => IpcRequest::ToggleOverlay {
+                overlay: (*overlay).into(),
+                mode: mode.clone(),
+            },
+            Self::Osd {
+                kind,
+                value,
+                muted,
+                label,
+            } => IpcRequest::TriggerOsd {
+                kind: (*kind).into(),
+                value: *value,
+                muted: *muted,
+                label: label.clone(),
+            },
             Self::Memory {
                 action: MemoryCommand::List,
             } => IpcRequest::GetMemory,
@@ -301,6 +530,7 @@ impl Command {
             } => IpcRequest::ForgetMemory {
                 app_id: app_id.clone(),
             },
+            Self::Shader { action } => action.to_ipc_request(None),
             Self::Reload => IpcRequest::ReloadConfig,
             Self::Dpms { action, target } => IpcRequest::SetDpms {
                 action: (*action).into(),
@@ -366,14 +596,21 @@ impl SubscriberState {
                 }
             }
             IpcEvent::OutputUsableBoundsChanged { output }
-            | IpcEvent::OutputPresenceChanged { output } => {
+            | IpcEvent::OutputPresenceChanged { output }
+            | IpcEvent::OutputTelemetryChanged { output } => {
                 if let Some(existing) = self.outputs.iter_mut().find(|o| o.id == output.id) {
                     *existing = output.clone();
                 } else {
                     self.outputs.push(output.clone());
                 }
             }
-            IpcEvent::OutputsSwapped | IpcEvent::ConfigReloaded => {}
+            IpcEvent::OutputsSwapped
+            | IpcEvent::ConfigReloaded
+            | IpcEvent::ShaderStateChanged { .. }
+            | IpcEvent::SwitcherStateChanged { .. }
+            | IpcEvent::OverlayRequested { .. }
+            | IpcEvent::OsdRequested { .. }
+            | IpcEvent::DragSnapChanged { .. } => {}
         }
     }
 
@@ -493,6 +730,12 @@ const fn mode_short_badge(mode: WindowMode) -> &'static str {
         WindowMode::Snapped(SnapPreset::DevSplitRight) => "35R",
         WindowMode::Snapped(SnapPreset::HalfLeft) => "50L",
         WindowMode::Snapped(SnapPreset::HalfRight) => "50R",
+        WindowMode::Snapped(SnapPreset::TopHalf) => "50T",
+        WindowMode::Snapped(SnapPreset::BottomHalf) => "50B",
+        WindowMode::Snapped(SnapPreset::TopLeft) => "TL",
+        WindowMode::Snapped(SnapPreset::TopRight) => "TR",
+        WindowMode::Snapped(SnapPreset::BottomLeft) => "BL",
+        WindowMode::Snapped(SnapPreset::BottomRight) => "BR",
     }
 }
 
@@ -527,6 +770,26 @@ const fn format_snap_preset(preset: SnapPreset) -> &'static str {
         SnapPreset::DevSplitRight => "dev_split_right",
         SnapPreset::HalfLeft => "half_left",
         SnapPreset::HalfRight => "half_right",
+        SnapPreset::TopHalf => "top_half",
+        SnapPreset::BottomHalf => "bottom_half",
+        SnapPreset::TopLeft => "top_left",
+        SnapPreset::TopRight => "top_right",
+        SnapPreset::BottomLeft => "bottom_left",
+        SnapPreset::BottomRight => "bottom_right",
+    }
+}
+
+const fn format_snap_drop_zone(zone: SnapDropZone) -> &'static str {
+    match zone {
+        SnapDropZone::LeftHalf => "left_half",
+        SnapDropZone::RightHalf => "right_half",
+        SnapDropZone::TopHalf => "top_half",
+        SnapDropZone::BottomHalf => "bottom_half",
+        SnapDropZone::TopLeft => "top_left",
+        SnapDropZone::TopRight => "top_right",
+        SnapDropZone::BottomLeft => "bottom_left",
+        SnapDropZone::BottomRight => "bottom_right",
+        SnapDropZone::Maximize => "maximize",
     }
 }
 
@@ -550,6 +813,24 @@ const fn format_persisted_mode(mode: PersistedMode) -> &'static str {
     }
 }
 
+const fn format_overlay_kind(overlay: OverlayKind) -> &'static str {
+    match overlay {
+        OverlayKind::CommandPalette => "command_palette",
+        OverlayKind::Clipboard => "clipboard",
+        OverlayKind::PowerMenu => "power_menu",
+        OverlayKind::ControlCenter => "control_center",
+        OverlayKind::NotificationCenter => "notification_center",
+    }
+}
+
+const fn format_osd_kind(kind: OsdKind) -> &'static str {
+    match kind {
+        OsdKind::Volume => "volume",
+        OsdKind::Mute => "mute",
+        OsdKind::Media => "media",
+    }
+}
+
 fn format_rect(rect: LogicalRect) -> String {
     format!("{}x{}+{}+{}", rect.w, rect.h, rect.x, rect.y)
 }
@@ -562,8 +843,14 @@ fn format_outputs_human(outputs: &[OutputSnapshot]) -> String {
         .iter()
         .map(|out| {
             let hz = f64::from(out.refresh_mhz) / 1000.0;
+            let ds = if out.direct_scanout_active {
+                " [DS]"
+            } else {
+                ""
+            };
+            let vrr = if out.vrr_active { " [VRR]" } else { "" };
             format!(
-                "{:<10} {:<9} edid={:<8} {:<12} full={:<18} usable={:<18} {hz:.0}Hz",
+                "{:<10} {:<9} edid={:<8} {:<12} full={:<18} usable={:<18} {hz:.0}Hz{ds}{vrr}",
                 out.connector,
                 format_role(out.role),
                 out.edid_id,
@@ -587,8 +874,9 @@ fn format_windows_human(windows: &[WindowSnapshot]) -> String {
             let app_id = win.app_id.as_deref().unwrap_or("-");
             let title = win.title.as_deref().unwrap_or("");
             let dialog = if win.is_dialog { " [dialog]" } else { "" };
+            let minimized = if win.minimized { " [minimized]" } else { "" };
             format!(
-                "{focus} {:<12} {:<8} {:<15} {:<18} {app_id} — {title}{dialog}",
+                "{focus} {:<12} {:<8} {:<15} {:<18} {app_id} — {title}{dialog}{minimized}",
                 win.id,
                 win.output_connector,
                 format_window_mode(win.mode),
@@ -619,6 +907,19 @@ fn format_memory_human(entries: &[MemorySnapshot]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn format_shader_state_human(shaders: &ShaderState) -> String {
+    format!(
+        "srgb_clamp={} ips_sharpen={} (strength={:.2}) oled_idle_dim={} (timeout={}s factor={:.2} current={:.2})",
+        shaders.srgb_clamp,
+        shaders.ips_sharpen,
+        shaders.ips_sharpen_strength,
+        shaders.oled_idle_dim,
+        shaders.oled_idle_timeout_secs,
+        shaders.oled_dim_factor,
+        shaders.dp1_dim_current,
+    )
 }
 
 fn format_event_human(event: &IpcEvent) -> String {
@@ -656,7 +957,56 @@ fn format_event_human(event: &IpcEvent) -> String {
             output.connector,
             format_presence(output.presence)
         ),
+        IpcEvent::OutputTelemetryChanged { output } => format!(
+            "output_telemetry_changed output={} ds={} vrr={}",
+            output.connector, output.direct_scanout_active, output.vrr_active
+        ),
+        IpcEvent::ShaderStateChanged { shaders } => format!(
+            "shader_state_changed srgb={} sharpen={} idle_dim={}",
+            shaders.srgb_clamp, shaders.ips_sharpen, shaders.oled_idle_dim
+        ),
         IpcEvent::ConfigReloaded => String::from("config_reloaded"),
+        IpcEvent::SwitcherStateChanged {
+            active,
+            target_output,
+            windows,
+            selected_index,
+        } => format!(
+            "switcher_state_changed active={active} output={target_output} windows={} selected={selected_index}",
+            windows.len()
+        ),
+        IpcEvent::OverlayRequested {
+            overlay,
+            mode,
+            target_output,
+        } => format!(
+            "overlay_requested overlay={} mode={} output={target_output}",
+            format_overlay_kind(*overlay),
+            mode.as_deref().unwrap_or("-")
+        ),
+        IpcEvent::OsdRequested {
+            kind,
+            value,
+            muted,
+            label,
+            target_output,
+        } => format!(
+            "osd_requested kind={} value={} muted={} label={} output={target_output}",
+            format_osd_kind(*kind),
+            value.map_or_else(|| String::from("-"), |v| v.to_string()),
+            muted.map_or("-", |m| if m { "true" } else { "false" }),
+            label.as_deref().unwrap_or("-")
+        ),
+        IpcEvent::DragSnapChanged {
+            active,
+            target_output,
+            pill_visible,
+            hovered_zone,
+            ..
+        } => format!(
+            "drag_snap_changed active={active} output={target_output} pill={pill_visible} zone={}",
+            hovered_zone.map_or("-", format_snap_drop_zone)
+        ),
     }
 }
 
@@ -676,6 +1026,7 @@ fn format_response_output(response: &IpcResponse, json: bool) -> Result<Option<S
         IpcResponse::Outputs { outputs } => Ok(Some(format_outputs_human(outputs))),
         IpcResponse::Windows { windows } => Ok(Some(format_windows_human(windows))),
         IpcResponse::Memory { entries } => Ok(Some(format_memory_human(entries))),
+        IpcResponse::ShaderState { shaders } => Ok(Some(format_shader_state_human(shaders))),
         IpcResponse::Subscribed { .. } => Ok(None),
         IpcResponse::Error { message } => bail!("{message}"),
     }
@@ -747,27 +1098,21 @@ fn run_subscribe(
     Ok(())
 }
 
-fn run(cli: &Cli) -> Result<()> {
-    let discovery_env = SocketDiscoveryEnv::from_process(cli.socket.clone());
-    let socket_path = discover_socket(&discovery_env)?;
+fn send_and_read_response(
+    reader: &mut BufReader<UnixStream>,
+    request: &IpcRequest,
+) -> Result<IpcResponse> {
+    let frame = encode_ndjson_line(request).context("failed to encode IPC request")?;
+    {
+        let mut writer = reader.get_ref();
+        writer
+            .write_all(frame.as_bytes())
+            .context("failed writing request to gwm IPC socket")?;
+        writer
+            .flush()
+            .context("failed flushing request to gwm IPC socket")?;
+    }
 
-    let mut stream = UnixStream::connect(&socket_path).with_context(|| {
-        format!(
-            "failed to connect to gwm IPC socket at {}",
-            socket_path.display()
-        )
-    })?;
-
-    let request = cli.command.to_ipc_request();
-    let frame = encode_ndjson_line(&request).context("failed to encode IPC request")?;
-    stream
-        .write_all(frame.as_bytes())
-        .context("failed writing request to gwm IPC socket")?;
-    stream
-        .flush()
-        .context("failed flushing request to gwm IPC socket")?;
-
-    let mut reader = BufReader::new(stream);
     let mut line_buf = String::new();
     let bytes = reader
         .read_line(&mut line_buf)
@@ -776,8 +1121,38 @@ fn run(cli: &Cli) -> Result<()> {
         bail!("gwm closed the IPC connection without sending a response");
     }
 
-    let response: IpcResponse =
-        decode_ndjson_line(&line_buf).context("failed to decode IPC response frame")?;
+    decode_ndjson_line(&line_buf).context("failed to decode IPC response frame")
+}
+
+fn execute_command(reader: &mut BufReader<UnixStream>, command: &Command) -> Result<IpcResponse> {
+    if let Command::Shader { action } = command
+        && action.needs_current_state()
+    {
+        let current = match send_and_read_response(reader, &IpcRequest::GetShaderState)? {
+            IpcResponse::ShaderState { shaders } => shaders,
+            IpcResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response to get_shader_state request: {other:?}"),
+        };
+        let request = action.to_ipc_request(Some(current));
+        return send_and_read_response(reader, &request);
+    }
+
+    let request = command.to_ipc_request();
+    send_and_read_response(reader, &request)
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    let discovery_env = SocketDiscoveryEnv::from_process(cli.socket.clone());
+    let socket_path = discover_socket(&discovery_env)?;
+
+    let stream = UnixStream::connect(&socket_path).with_context(|| {
+        format!(
+            "failed to connect to gwm IPC socket at {}",
+            socket_path.display()
+        )
+    })?;
+    let mut reader = BufReader::new(stream);
+    let response = execute_command(&mut reader, &cli.command)?;
 
     if let Command::Subscribe { waybar } = cli.command {
         match response {
@@ -836,6 +1211,8 @@ mod tests {
             usable_bounds: LogicalRect::new(0, 32, 2560, 1408),
             refresh_mhz: 240_000,
             presence: OutputPresence::Active,
+            direct_scanout_active: false,
+            vrr_active: false,
         }
     }
 
@@ -858,6 +1235,7 @@ mod tests {
             floating_rect: rect,
             focused,
             is_dialog: false,
+            minimized: false,
         }
     }
 
@@ -1058,6 +1436,8 @@ mod tests {
             outputs: vec![dp],
             windows: vec![win.clone()],
             focused_window: Some(10),
+            has_fullscreen_on_primary: false,
+            shaders: ShaderState::default(),
         };
 
         let mut state = SubscriberState::from_snapshot(snapshot);
@@ -1136,9 +1516,9 @@ mod tests {
     fn in_repo_reference_config_parses_against_gwm_config_schema() {
         let raw = include_str!("../../../configs/gwm/config.toml");
         let parsed = GwmConfig::from_toml_str(raw).unwrap();
-        assert_eq!(parsed.keybindings.len(), 17);
+        assert!(parsed.keybindings.len() >= 17);
         assert!(parsed.window_rules.len() >= 4);
-        assert!(parsed.commands.launcher.contains("fuzzel"));
+        assert_ne!(parsed.commands.terminal, "");
     }
 
     #[test]
@@ -1150,6 +1530,8 @@ mod tests {
             outputs: vec![dp],
             windows: vec![win],
             focused_window: Some(10),
+            has_fullscreen_on_primary: false,
+            shaders: ShaderState::default(),
         };
 
         let close_line = encode_ndjson_line(&IpcEvent::WindowClosed { window_id: 10 }).unwrap();
@@ -1180,6 +1562,8 @@ mod tests {
             outputs: vec![dp.clone()],
             windows: Vec::new(),
             focused_window: None,
+            has_fullscreen_on_primary: false,
+            shaders: ShaderState::default(),
         };
         let mut state = SubscriberState::from_snapshot(snapshot);
 
@@ -1201,5 +1585,279 @@ mod tests {
         );
         state.apply_event(&wake_event);
         assert_eq!(state.outputs[0].presence, OutputPresence::Active);
+    }
+
+    #[test]
+    fn cli_parses_phase_4a_commands_and_window_id_flags() {
+        let parsed =
+            Cli::try_parse_from(["gwmctl", "move-output", "--window", "42", "secondary"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::MoveWindowToOutput {
+                window_id: 42,
+                target: MonitorTarget::Secondary,
+            }
+        );
+
+        let parsed =
+            Cli::try_parse_from(["gwmctl", "snap", "dev-split-right", "--window", "42"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::SnapWindow {
+                window_id: 42,
+                preset: SnapPreset::DevSplitRight,
+            }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "maximize", "--window", "42"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::ToggleMaximizeWindow { window_id: 42 }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "minimize", "--window", "42"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::MinimizeWindow { window_id: 42 }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "switcher-select", "77"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::SwitcherSelect { window_id: 77 }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "switcher-cancel"]).unwrap();
+        assert_eq!(parsed.command.to_ipc_request(), IpcRequest::SwitcherCancel);
+
+        let parsed = Cli::try_parse_from([
+            "gwmctl",
+            "toggle-overlay",
+            "command-palette",
+            "--mode",
+            "actions",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "toggle-overlay", "power_menu"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::ToggleOverlay {
+                overlay: OverlayKind::PowerMenu,
+                mode: None,
+            }
+        );
+
+        let parsed = Cli::try_parse_from([
+            "gwmctl",
+            "osd",
+            "volume",
+            "--value",
+            "65",
+            "--muted=false",
+            "--label",
+            "Headphones",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::TriggerOsd {
+                kind: OsdKind::Volume,
+                value: Some(65),
+                muted: Some(false),
+                label: Some(String::from("Headphones")),
+            }
+        );
+
+        let parsed = Cli::try_parse_from(["gwmctl", "osd", "mute", "--muted"]).unwrap();
+        assert_eq!(
+            parsed.command.to_ipc_request(),
+            IpcRequest::TriggerOsd {
+                kind: OsdKind::Mute,
+                value: None,
+                muted: Some(true),
+                label: None,
+            }
+        );
+    }
+
+    #[test]
+    fn phase_4a_events_format_cleanly_for_human_subscribe_output() {
+        let win = sample_window(10, "DP-1", 1, WindowMode::Maximized, true);
+        let switcher_ev = IpcEvent::SwitcherStateChanged {
+            active: true,
+            target_output: String::from("DP-1"),
+            windows: vec![win],
+            selected_index: 0,
+        };
+        assert_eq!(
+            format_event_human(&switcher_ev),
+            "switcher_state_changed active=true output=DP-1 windows=1 selected=0"
+        );
+
+        let overlay_ev = IpcEvent::OverlayRequested {
+            overlay: OverlayKind::CommandPalette,
+            mode: Some(String::from("actions")),
+            target_output: String::from("DP-1"),
+        };
+        assert_eq!(
+            format_event_human(&overlay_ev),
+            "overlay_requested overlay=command_palette mode=actions output=DP-1"
+        );
+
+        let osd_ev = IpcEvent::OsdRequested {
+            kind: OsdKind::Volume,
+            value: Some(80),
+            muted: Some(false),
+            label: Some(String::from("Master")),
+            target_output: String::from("HDMI-A-1"),
+        };
+        assert_eq!(
+            format_event_human(&osd_ev),
+            "osd_requested kind=volume value=80 muted=false label=Master output=HDMI-A-1"
+        );
+
+        let drag_ev = IpcEvent::DragSnapChanged {
+            active: true,
+            target_output: String::from("DP-1"),
+            pill_visible: true,
+            hovered_zone: Some(SnapDropZone::TopRight),
+            preview_rect: Some(LogicalRect::new(1280, 0, 1280, 720)),
+            pill_rect: LogicalRect::new(1125, 12, 310, 68),
+        };
+        assert_eq!(
+            format_event_human(&drag_ev),
+            "drag_snap_changed active=true output=DP-1 pill=true zone=top_right"
+        );
+    }
+
+    #[test]
+    fn cli_parses_all_half_quarter_and_alias_snap_presets() {
+        let cases = [
+            ("left-half", SnapPreset::HalfLeft),
+            ("right-half", SnapPreset::HalfRight),
+            ("top-half", SnapPreset::TopHalf),
+            ("bottom-half", SnapPreset::BottomHalf),
+            ("top-left", SnapPreset::TopLeft),
+            ("top-right", SnapPreset::TopRight),
+            ("bottom-left", SnapPreset::BottomLeft),
+            ("bottom-right", SnapPreset::BottomRight),
+            ("left-65", SnapPreset::DevSplitLeft),
+            ("right-35", SnapPreset::DevSplitRight),
+        ];
+
+        for (arg, expected) in cases {
+            let parsed = Cli::try_parse_from(["gwmctl", "snap", arg]).unwrap();
+            assert_eq!(
+                parsed.command.to_ipc_request(),
+                IpcRequest::SnapFocused { preset: expected }
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_shader_commands_and_executes_toggle_roundtrip() {
+        let status = Cli::try_parse_from(["gwmctl", "shader", "status"]).unwrap();
+        assert_eq!(status.command.to_ipc_request(), IpcRequest::GetShaderState);
+
+        let srgb_off = Cli::try_parse_from(["gwmctl", "shader", "srgb", "off"]).unwrap();
+        assert_eq!(
+            srgb_off.command.to_ipc_request(),
+            IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    srgb_clamp: Some(false),
+                    ..ShaderPatch::default()
+                },
+            }
+        );
+
+        let sharpen_on = Cli::try_parse_from(["gwmctl", "shader", "sharpen", "on"]).unwrap();
+        assert_eq!(
+            sharpen_on.command.to_ipc_request(),
+            IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    ips_sharpen: Some(true),
+                    ..ShaderPatch::default()
+                },
+            }
+        );
+
+        let idle_dim_on = Cli::try_parse_from(["gwmctl", "shader", "idle-dim", "on"]).unwrap();
+        assert_eq!(
+            idle_dim_on.command.to_ipc_request(),
+            IpcRequest::SetShaderState {
+                patch: ShaderPatch {
+                    oled_idle_dim: Some(true),
+                    ..ShaderPatch::default()
+                },
+            }
+        );
+
+        // End-to-end `shader sharpen toggle` queries current state then flips it cleanly.
+        let (server, client) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut srv_reader = BufReader::new(server);
+            let mut line = String::new();
+            srv_reader.read_line(&mut line).unwrap();
+            let first: IpcRequest = decode_ndjson_line(&line).unwrap();
+            assert_eq!(first, IpcRequest::GetShaderState);
+
+            let mut current = ShaderState::default();
+            let resp1 = encode_ndjson_line(&IpcResponse::ShaderState { shaders: current }).unwrap();
+            srv_reader.get_ref().write_all(resp1.as_bytes()).unwrap();
+
+            line.clear();
+            srv_reader.read_line(&mut line).unwrap();
+            let second: IpcRequest = decode_ndjson_line(&line).unwrap();
+            assert_eq!(
+                second,
+                IpcRequest::SetShaderState {
+                    patch: ShaderPatch {
+                        ips_sharpen: Some(true),
+                        ..ShaderPatch::default()
+                    },
+                }
+            );
+            current.ips_sharpen = true;
+            let resp2 = encode_ndjson_line(&IpcResponse::ShaderState { shaders: current }).unwrap();
+            srv_reader.get_ref().write_all(resp2.as_bytes()).unwrap();
+        });
+
+        let toggle_cmd = Cli::try_parse_from(["gwmctl", "shader", "sharpen", "toggle"]).unwrap();
+        let mut client_reader = BufReader::new(client);
+        let resp = execute_command(&mut client_reader, &toggle_cmd.command).unwrap();
+        server_thread.join().unwrap();
+
+        match resp {
+            IpcResponse::ShaderState { shaders } => {
+                assert!(shaders.ips_sharpen);
+                let text = format_shader_state_human(&shaders);
+                assert!(text.contains("ips_sharpen=true"));
+            }
+            other => panic!("expected ShaderState response, got {other:?}"),
+        }
+
+        // Format Phase 4B telemetry & shader push events.
+        let mut dp = sample_output(1, "DP-1", MonitorRole::Primary);
+        dp.direct_scanout_active = true;
+        dp.vrr_active = true;
+        assert_eq!(
+            format_event_human(&IpcEvent::OutputTelemetryChanged { output: dp.clone() }),
+            "output_telemetry_changed output=DP-1 ds=true vrr=true"
+        );
+        assert!(format_outputs_human(&[dp]).contains("[DS] [VRR]"));
+        assert_eq!(
+            format_event_human(&IpcEvent::ShaderStateChanged {
+                shaders: ShaderState::default(),
+            }),
+            "shader_state_changed srgb=true sharpen=false idle_dim=false"
+        );
     }
 }

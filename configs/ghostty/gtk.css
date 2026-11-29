@@ -1,0 +1,326 @@
+/* Ghostty — Crisp Obsidian OLED GTK4/libadwaita CSS (in-repo, loaded via gtk-custom-css)
+ * Matches gwm's exact 10px rounded frame, #0D0D10 headerbar, flat Obsidian window controls,
+ * and clean auto-appearing tab bar on >=2 tabs.
+ */
+
+/* Match gwm's exact 10px GPU corner clip with zero inner double-rounding and zero black strip above headerbar */
+window,
+window.csd,
+window.background {
+    border-radius: 10px;
+    background-color: #0D0D10;
+    color: #F2F2F7;
+    margin: 0;
+    padding: 0;
+    border: none;
+    outline: none;
+    box-shadow: none;
+}
+
+window:backdrop,
+window.csd:backdrop,
+window.background:backdrop {
+    background-color: #09090C;
+}
+
+window.csd.maximized,
+window.csd.fullscreen,
+window.csd.tiled {
+    border-radius: 0px;
+}
+
+toolbarview {
+    border-radius: 0px;
+    background-color: #0D0D10;
+    margin: 0;
+    padding: 0;
+    border: none;
+    box-shadow: none;
+}
+
+toolbarview:backdrop {
+    background-color: #09090C;
+}
+
+toolbarview > .top-bar,
+toolbarview > revealer.top-bar {
+    background-color: #0D0D10;
+    margin: 0;
+    padding: 0;
+    border: none;
+    box-shadow: none;
+}
+
+toolbarview:backdrop > .top-bar,
+toolbarview:backdrop > revealer.top-bar {
+    background-color: #09090C;
+}
+
+/* Terminal canvas stays pure #000000 OLED black */
+tabview,
+tabview > stack,
+paned {
+    border-radius: 0px;
+    background-color: #000000;
+    margin: 0;
+    padding: 0;
+    border: none;
+    box-shadow: none;
+}
+
+/* Compact Obsidian Headerbar (+ new tab, tab overview, menu, title) — flush to top edge */
+headerbar {
+    min-height: 36px;
+    margin: 0;
+    padding: 0 6px;
+    border: none;
+    background-color: #0D0D10;
+    background-image: none;
+    color: #F2F2F7;
+    box-shadow: inset 0 -1px rgba(255, 255, 255, 0.06);
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+}
+
+headerbar > windowhandle,
+headerbar > windowhandle > box {
+    margin: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border: none;
+}
+
+window.csd.maximized headerbar,
+window.csd.fullscreen headerbar,
+window.csd.tiled headerbar {
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+}
+
+headerbar:backdrop {
+    background-color: #09090C;
+    color: #9A9AAA;
+    box-shadow: inset 0 -1px rgba(255, 255, 255, 0.05);
+}
+
+headerbar .title {
+    font-family: "Inter";
+    font-size: 12px;
+    font-weight: 500;
+    color: #F2F2F7;
+}
+
+headerbar:backdrop .title {
+    color: #9A9AAA;
+}
+
+/* Headerbar action buttons (+, tab overview, hamburger menu) — zero GNOME grey pills */
+headerbar button,
+headerbar menubutton > button,
+headerbar splitbutton > button {
+    min-width: 28px;
+    min-height: 24px;
+    padding: 0 6px;
+    margin: 0 1px;
+    border-radius: 6px;
+    border: none;
+    box-shadow: none;
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    color: #9A9AAA;
+}
+
+headerbar button:hover,
+headerbar menubutton > button:hover,
+headerbar splitbutton > button:hover {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #F2F2F7;
+}
+
+headerbar button:active,
+headerbar button:checked,
+headerbar menubutton > button:checked {
+    background-color: rgba(94, 158, 255, 0.16);
+    color: #5E9EFF;
+}
+
+/* Flat Obsidian Window Controls (exact match to gwm SSD: 28x24, 6px radius, no grey circles) */
+windowcontrols > button,
+windowcontrols > button.minimize,
+windowcontrols > button.maximize,
+windowcontrols > button.close {
+    min-width: 28px;
+    min-height: 24px;
+    padding: 0;
+    margin: 0 2px;
+    border-radius: 6px;
+    border: none;
+    box-shadow: none;
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    color: #9A9AAA;
+}
+
+windowcontrols > button > image,
+windowcontrols > button.minimize > image,
+windowcontrols > button.maximize > image,
+windowcontrols > button.close > image {
+    min-width: 28px;
+    min-height: 24px;
+    padding: 0;
+    margin: 0;
+    border-radius: 6px;
+    border: none;
+    box-shadow: none;
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    color: inherit;
+}
+
+windowcontrols > button:backdrop,
+windowcontrols > button:backdrop > image {
+    background: transparent;
+    background-color: transparent;
+    box-shadow: none;
+    color: #636374;
+}
+
+windowcontrols > button:hover,
+windowcontrols > button:hover > image {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #F2F2F7;
+}
+
+windowcontrols > button:active,
+windowcontrols > button:active > image {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #F2F2F7;
+}
+
+windowcontrols > button.close:hover,
+windowcontrols > button.close:hover > image {
+    background-color: rgba(255, 95, 109, 0.22);
+    color: #FF5F6D;
+}
+
+windowcontrols > button.close:active,
+windowcontrols > button.close:active > image {
+    background-color: rgba(255, 95, 109, 0.32);
+    color: #FF5F6D;
+}
+
+/* Auto-Appearing Obsidian Tab Bar (collapses to 0px on 1 tab, 30px Obsidian strip on >=2 tabs) */
+tabbar {
+    background-color: transparent;
+    min-height: 0px;
+    border: none;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+tabbar .box {
+    background-color: #0D0D10;
+    color: #9A9AAA;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 0px;
+    box-shadow: none;
+    min-height: 30px;
+}
+
+tabbar tabbox,
+tabbar tabboxchild {
+    background-color: #0D0D10;
+    color: #9A9AAA;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+tabbar tabbox {
+    padding: 3px 6px;
+}
+
+tabbar tab {
+    background-color: transparent;
+    color: #9A9AAA;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    margin: 0 2px;
+    padding: 0 8px;
+    min-height: 24px;
+    font-family: "Inter";
+    font-size: 12px;
+}
+
+tabbar tab:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #F2F2F7;
+}
+
+tabbar tab:checked {
+    background-color: #14141A;
+    color: #F2F2F7;
+    border-color: rgba(94, 158, 255, 0.30);
+    box-shadow: inset 0 -2px 0 0 #5E9EFF;
+}
+
+tabbar button,
+tabbar .tab-close-button {
+    background-color: transparent;
+    color: #9A9AAA;
+    border-radius: 6px;
+    border: none;
+    box-shadow: none;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+}
+
+tabbar button:hover,
+tabbar .tab-close-button:hover {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #F2F2F7;
+}
+
+/* Popover menus: outer popover MUST stay transparent; ONLY popover > contents gets the frame */
+popover {
+    background: transparent;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+popover > contents {
+    background-color: #0D0D10;
+    color: #F2F2F7;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+popover > arrow {
+    background-color: #0D0D10;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+popover > contents stack,
+popover > contents scrolledwindow,
+popover > contents viewport,
+popover > contents box {
+    background: transparent;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+popover.menu modelbutton {
+    border-radius: 6px;
+    color: #F2F2F7;
+}
+
+popover.menu modelbutton:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #F2F2F7;
+}

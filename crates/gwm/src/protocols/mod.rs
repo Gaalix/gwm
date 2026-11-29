@@ -1,11 +1,14 @@
 //! Smithay `0.7` Wayland protocol handler implementations and delegate wiring.
 
 pub(crate) mod companion;
+pub(crate) mod data_control;
 pub(crate) mod decoration;
 pub(crate) mod dmabuf;
 pub(crate) mod drm_syncobj;
 pub(crate) mod layer_shell;
 pub(crate) mod pointer_constraints;
+pub(crate) mod screencopy;
+pub(crate) mod tearing_control;
 pub(crate) mod xwayland;
 
 use std::os::fd::OwnedFd;
@@ -25,25 +28,27 @@ use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     BufferAssignment, CompositorClientState, CompositorHandler,
-    CompositorState as WlCompositorState, SurfaceAttributes, TraversalAction, is_sync_subsurface,
-    with_surface_tree_downward,
+    CompositorState as WlCompositorState, Damage, SurfaceAttributes, TraversalAction,
+    add_pre_commit_hook, is_sync_subsurface, with_states, with_surface_tree_downward,
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
+use smithay::wayland::shell::wlr_layer::{LayerSurfaceCachedState, LayerSurfaceData};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::{
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_idle_inhibit, delegate_layer_shell, delegate_output,
-    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
-    delegate_seat, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
-    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
+    delegate_dmabuf, delegate_drm_syncobj, delegate_idle_inhibit, delegate_layer_shell,
+    delegate_output, delegate_pointer_constraints, delegate_primary_selection,
+    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xwayland_shell,
 };
 use tracing::{debug, warn};
 
@@ -93,6 +98,15 @@ pub(crate) const fn classify_surface_commit(signals: CommitSignals) -> CommitVis
     }
 }
 
+/// Returns `true` when at least one damage rectangle has strictly positive area (`w > 0 && h > 0`).
+#[must_use]
+pub(crate) fn has_non_empty_damage(damage: &[Damage]) -> bool {
+    damage.iter().any(|entry| match entry {
+        Damage::Buffer(rect) => rect.size.w > 0 && rect.size.h > 0,
+        Damage::Surface(rect) => rect.size.w > 0 && rect.size.h > 0,
+    })
+}
+
 /// Inspects pending `SurfaceAttributes` across `surface` and its child subsurfaces BEFORE
 /// `on_commit_buffer_handler` consumes `buffer` and `damage`.
 fn inspect_commit_surface_tree(surface: &WlSurface) -> CommitVisualImpact {
@@ -110,10 +124,13 @@ fn inspect_commit_surface_tree(surface: &WlSurface) -> CommitVisualImpact {
                 signals.insert(CommitSignals::BUFFER);
             }
             if !attrs.damage.is_empty() {
-                signals.insert(CommitSignals::DAMAGE);
+                if has_non_empty_damage(&attrs.damage) {
+                    signals.insert(CommitSignals::DAMAGE);
+                }
                 // Smithay's `RendererSurfaceState::update_buffer` only drains `attrs.damage`
                 // when `attrs.buffer` is `Some(BufferAssignment::NewBuffer(_))`. Clear stale
-                // damage otherwise so subsequent bare `wl_surface::frame` commits never loop.
+                // damage (including zero-area rects) otherwise so subsequent bare
+                // `wl_surface::frame` commits never accumulate or loop.
                 if !is_new_buffer {
                     attrs.damage.clear();
                 }
@@ -130,6 +147,43 @@ fn inspect_commit_surface_tree(surface: &WlSurface) -> CommitVisualImpact {
     );
 
     classify_surface_commit(signals)
+}
+
+/// Sanitizes a destroyed `zwlr_layer_surface_v1`'s reset pending state so Smithay `0.7`'s
+/// retained `pre_commit_hook` does not post a spurious `InvalidSize` protocol error when
+/// Qt6/Quickshell commits a `nil` buffer immediately after `zwlr_layer_surface_v1::destroy`.
+fn sanitize_destroyed_layer_pending_state(pending: &mut LayerSurfaceCachedState) {
+    if pending.size.w == 0 && !pending.anchor.anchored_horizontally() {
+        pending.size.w = 1;
+    }
+    if pending.size.h == 0 && !pending.anchor.anchored_vertically() {
+        pending.size.h = 1;
+    }
+}
+
+/// Registers an early `pre_commit_hook` on every new `wl_surface` (before `get_layer_surface`
+/// appends Smithay's `wlr_layer` validation hook) to guard destroyed layer surfaces against
+/// Smithay `0.7`'s stale-hook `InvalidSize` bug while preserving strict validation on live layers.
+fn attach_destroyed_layer_surface_guard(surface: &WlSurface) {
+    add_pre_commit_hook::<CompositorState, _>(surface, |state, _dh, wl_surface| {
+        let has_layer_data = with_states(wl_surface, |states| {
+            states.data_map.get::<LayerSurfaceData>().is_some()
+        });
+        if !has_layer_data {
+            return;
+        }
+        let is_live_layer = state
+            .protocols
+            .layer_shell
+            .layer_surfaces()
+            .any(|layer| layer.wl_surface() == wl_surface);
+        if !is_live_layer {
+            with_states(wl_surface, |states| {
+                let mut guard = states.cached_state.get::<LayerSurfaceCachedState>();
+                sanitize_destroyed_layer_pending_state(guard.pending());
+            });
+        }
+    });
 }
 
 impl CompositorHandler for CompositorState {
@@ -151,6 +205,7 @@ impl CompositorHandler for CompositorState {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         drm_syncobj::attach_surface_commit_hook(surface);
+        attach_destroyed_layer_surface_guard(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -230,7 +285,7 @@ impl XdgShellHandler for CompositorState {
         positioner: PositionerState,
         token: u32,
     ) {
-        let geometry = constrain_window_popup(self, &surface, positioner);
+        let geometry = constrain_popup(self, &surface, positioner);
         surface.with_pending_state(|state| {
             state.geometry = geometry;
             state.positioner = positioner;
@@ -285,30 +340,19 @@ impl XdgShellHandler for CompositorState {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
-        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
-            return;
-        };
-        let popup = PopupKind::Xdg(surface);
-        let Ok(root) = find_popup_root_surface(&popup) else {
-            warn!("ignoring popup grab: root surface is dead");
-            return;
-        };
-
-        let grab = match self.protocols.popups.grab_popup(root, popup, &seat, serial) {
-            Ok(grab) => grab,
-            Err(err) => {
-                debug!(?err, "denied xdg popup grab request");
-                return;
+        if !install_popup_grab(self, surface.clone(), &seat, serial) {
+            // Qt6 Wayland sends `xdg_popup::grab` before `zwlr_layer_surface_v1::get_popup`
+            // attaches the parent layer surface; retain alive popups briefly so `new_popup` can
+            // complete the grab as soon as parentage is attached.
+            self.desktop
+                .pending_popup_grabs
+                .retain(|(p, _, _)| p.alive() && p.wl_surface() != surface.wl_surface());
+            if surface.alive() {
+                self.desktop
+                    .pending_popup_grabs
+                    .push((surface, seat, serial));
             }
-        };
-
-        if let Some(keyboard) = seat.get_keyboard() {
-            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
-        if let Some(pointer) = seat.get_pointer() {
-            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
-        }
-        self.active_popup_grab = Some(grab);
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -331,6 +375,69 @@ impl XdgShellHandler for CompositorState {
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         self.set_fullscreen_for_surface(&surface, false, None);
     }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window_id) = self.window_id_for_surface(surface.wl_surface()) {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            self.minimize_window(window_id, serial);
+        }
+    }
+}
+
+/// Installs a Wayland `xdg_popup` grab once the popup's root surface (`xdg_toplevel` or
+/// `zwlr_layer_surface_v1`) is attached. Returns `false` if the popup currently has no parent
+/// root yet so layer-shell popups can defer until `WlrLayerShellHandler::new_popup`.
+pub(crate) fn install_popup_grab(
+    state: &mut CompositorState,
+    surface: PopupSurface,
+    seat: &WlSeat,
+    serial: Serial,
+) -> bool {
+    let Some(seat) = Seat::<CompositorState>::from_resource(seat) else {
+        return true;
+    };
+    let popup = PopupKind::Xdg(surface);
+    let Ok(root) = find_popup_root_surface(&popup) else {
+        return false;
+    };
+
+    let grab = match state
+        .protocols
+        .popups
+        .grab_popup(root, popup, &seat, serial)
+    {
+        Ok(grab) => grab,
+        Err(err) => {
+            debug!(?err, "denied xdg popup grab request");
+            return true;
+        }
+    };
+
+    if let Some(keyboard) = seat.get_keyboard() {
+        keyboard.set_grab(state, PopupKeyboardGrab::new(&grab), serial);
+    }
+    if let Some(pointer) = seat.get_pointer() {
+        pointer.set_grab(state, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+    }
+    state.active_popup_grab = Some(grab);
+    true
+}
+
+/// Constrains an `xdg_popup` to its owning output bounds whether its root is a managed window
+/// or a mapped layer-shell surface.
+fn constrain_popup(
+    state: &CompositorState,
+    popup: &PopupSurface,
+    positioner: PositionerState,
+) -> Rectangle<i32, Logical> {
+    let popup_kind = PopupKind::Xdg(popup.clone());
+    let Ok(root) = find_popup_root_surface(&popup_kind) else {
+        return positioner.get_geometry();
+    };
+    if let Some(geometry) = layer_shell::constrain_layer_popup_for_root(state, &root, positioner) {
+        return geometry;
+    }
+    constrain_window_popup(state, popup, positioner)
 }
 
 /// Constrains a window-parented popup to its output bounds when the parent window is mapped.
@@ -451,6 +558,7 @@ delegate_cursor_shape!(CompositorState);
 delegate_pointer_constraints!(CompositorState);
 delegate_relative_pointer!(CompositorState);
 delegate_data_device!(CompositorState);
+delegate_data_control!(CompositorState);
 delegate_primary_selection!(CompositorState);
 delegate_idle_inhibit!(CompositorState);
 delegate_output!(CompositorState);
@@ -484,5 +592,43 @@ mod tests {
         let full = classify_surface_commit(combined);
         assert!(full.visual_damage);
         assert!(full.has_frame_callbacks);
+
+        // Zero-area damage rectangles must NOT count as visual damage.
+        assert!(!has_non_empty_damage(&[]));
+        assert!(!has_non_empty_damage(&[
+            Damage::Surface(Rectangle::new((0, 0).into(), (0, 100).into())),
+            Damage::Buffer(Rectangle::new((10, 10).into(), (200, 0).into())),
+            Damage::Surface(Rectangle::new((0, 0).into(), (0, 0).into())),
+        ]));
+        assert!(has_non_empty_damage(&[
+            Damage::Surface(Rectangle::new((0, 0).into(), (0, 0).into())),
+            Damage::Buffer(Rectangle::new((4, 4).into(), (1, 1).into())),
+        ]));
+    }
+
+    #[test]
+    fn destroyed_layer_surface_guard_sanitizes_zero_unanchored_dimensions_only() {
+        use smithay::wayland::shell::wlr_layer::Anchor;
+
+        let mut unanchored = LayerSurfaceCachedState::default();
+        sanitize_destroyed_layer_pending_state(&mut unanchored);
+        assert_eq!(unanchored.size.w, 1);
+        assert_eq!(unanchored.size.h, 1);
+
+        let mut anchored_h = LayerSurfaceCachedState {
+            anchor: Anchor::LEFT | Anchor::RIGHT,
+            ..LayerSurfaceCachedState::default()
+        };
+        sanitize_destroyed_layer_pending_state(&mut anchored_h);
+        assert_eq!(anchored_h.size.w, 0);
+        assert_eq!(anchored_h.size.h, 1);
+
+        let mut anchored_v = LayerSurfaceCachedState {
+            anchor: Anchor::TOP | Anchor::BOTTOM,
+            ..LayerSurfaceCachedState::default()
+        };
+        sanitize_destroyed_layer_pending_state(&mut anchored_v);
+        assert_eq!(anchored_v.size.w, 1);
+        assert_eq!(anchored_v.size.h, 0);
     }
 }

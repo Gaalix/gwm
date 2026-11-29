@@ -1,0 +1,51 @@
+# Ghostty — Crisp Obsidian OLED configuration for gwm (in-repo, never touches ~/.config/)
+
+# Native GTK4 headerbar (+ new tab, tab overview, menu) styled in Obsidian OLED via gtk-custom-css
+# Tab bar stays hidden on 1 tab and appears automatically when >=2 tabs are open
+window-decoration = client
+gtk-titlebar = true
+gtk-titlebar-style = native
+window-titlebar-background = #0D0D10
+window-titlebar-foreground = #F2F2F7
+window-show-tab-bar = auto
+gtk-tabs-location = top
+gtk-toolbar-style = flat
+gtk-wide-tabs = false
+gtk-custom-css = /run/media/gal-borinc/Second/projects/gwm/configs/ghostty/gtk.css
+
+# Typography
+font-family = JetBrains Mono
+font-size = 11
+
+# Spacing & Behavior
+window-padding-x = 12
+window-padding-y = 10
+window-padding-balance = true
+window-padding-color = background
+confirm-close-surface = false
+
+# Crisp Obsidian OLED Palette (#000000 canvas + #5E9EFF accent)
+background = #000000
+foreground = #F2F2F7
+cursor-color = #5E9EFF
+cursor-text = #06090F
+selection-background = #1E3252
+selection-foreground = #F2F2F7
+
+# 16-Color Obsidian ANSI Palette
+palette = 0=#14141A
+palette = 1=#FF5F6D
+palette = 2=#4ADE80
+palette = 3=#F5B851
+palette = 4=#5E9EFF
+palette = 5=#C084FC
+palette = 6=#38BDF8
+palette = 7=#D4D4E0
+palette = 8=#525266
+palette = 9=#FF7A85
+palette = 10=#6EE7A0
+palette = 11=#F9CB78
+palette = 12=#7AB0FF
+palette = 13=#D4A5FF
+palette = 14=#67D3FA
+palette = 15=#F2F2F7

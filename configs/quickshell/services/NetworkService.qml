@@ -1,0 +1,567 @@
+pragma Singleton
+
+import Quickshell
+import Quickshell.Io
+import QtQuick
+
+Singleton {
+    id: root
+
+    // -------------------------------------------------------------------------
+    // Summary Network State (Bar & Quick Indicators)
+    // -------------------------------------------------------------------------
+    property bool connected: false
+    property string connectionType: "none" // "ethernet" | "wifi" | "none"
+    property string connectionName: "Offline"
+    property string lastError: ""
+
+    // -------------------------------------------------------------------------
+    // Ethernet State (Real NetworkManager Interface)
+    // -------------------------------------------------------------------------
+    property bool ethernetAvailable: false
+    property string ethernetDevice: ""
+    property bool ethernetConnected: false
+    property string ethernetState: "unavailable" // connected | disconnected | connecting | unmanaged | unavailable
+    property string ethernetConnection: ""
+    property bool ethernetBusy: false
+
+    // -------------------------------------------------------------------------
+    // Wi-Fi State & Scan Results
+    // -------------------------------------------------------------------------
+    property bool wifiAvailable: false
+    property string wifiDevice: ""
+    property bool wifiEnabled: false
+    property bool wifiConnected: false
+    property string wifiSsid: ""
+    property int wifiSignal: 0
+    property var wifiNetworks: [] // [{ ssid, signal, security, inUse }]
+    property bool wifiScanning: false
+    property bool wifiBusy: false
+
+    // -------------------------------------------------------------------------
+    // Bluetooth State (rfkill-aware BlueZ)
+    // -------------------------------------------------------------------------
+    property bool bluetoothAvailable: false
+    property bool bluetoothPowered: false
+    property bool bluetoothSoftBlocked: false
+    property bool bluetoothBusy: false
+    property var bluetoothDevices: [] // [{ mac, name, connected }]
+    readonly property var btDevices: bluetoothDevices
+    readonly property int connectedBluetoothCount: bluetoothDevices.filter(d => d.connected).length
+
+    readonly property string networkIcon: {
+        if (!connected)
+            return "network-offline-symbolic";
+        if (connectionType === "ethernet")
+            return "network-wired-symbolic";
+        if (wifiSignal >= 75)
+            return "network-wireless-signal-excellent-symbolic";
+        if (wifiSignal >= 50)
+            return "network-wireless-signal-good-symbolic";
+        if (wifiSignal >= 25)
+            return "network-wireless-signal-ok-symbolic";
+        return "network-wireless-signal-weak-symbolic";
+    }
+
+    readonly property string networkIconName: {
+        if (!connected)
+            return "network-off";
+        if (connectionType === "ethernet")
+            return "ethernet";
+        return "wifi";
+    }
+
+    // -------------------------------------------------------------------------
+    // Status Polling Processes
+    // -------------------------------------------------------------------------
+    Process {
+        id: nmStatusProc
+        command: [
+            "sh",
+            "-c",
+            "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null; "
+            + "echo '---WIFI---'; nmcli radio wifi 2>/dev/null; "
+            + "echo '---NETS---'; nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list --rescan no 2>/dev/null"
+        ]
+        stdout: StdioCollector {
+            onStreamFinished: root._parseNetwork(text)
+        }
+    }
+
+    Process {
+        id: wifiScanProc
+        command: [
+            "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+            "device", "wifi", "list", "--rescan", "yes"
+        ]
+        stdout: StdioCollector {
+            onStreamFinished: root._parseWifiNetworks(text)
+        }
+        onExited: {
+            root.wifiScanning = false;
+        }
+    }
+
+    Process {
+        id: btStatusProc
+        command: [
+            "sh",
+            "-c",
+            "rfkill list bluetooth 2>/dev/null; "
+            + "echo '---SHOW---'; bluetoothctl show 2>/dev/null; "
+            + "echo '---DEVS---'; bluetoothctl devices Paired 2>/dev/null || bluetoothctl devices 2>/dev/null; "
+            + "echo '---CONN---'; bluetoothctl devices Connected 2>/dev/null"
+        ]
+        stdout: StdioCollector {
+            onStreamFinished: root._parseBluetooth(text)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Independent Action Processes (Zero Overlap / Zero Dropped Toggles)
+    // -------------------------------------------------------------------------
+    Process {
+        id: ethActionProc
+        stderr: StdioCollector {
+            onStreamFinished: {
+                const err = text.trim();
+                if (err.length > 0)
+                    root.lastError = err.split("\n")[0];
+            }
+        }
+        onExited: exitCode => {
+            root.ethernetBusy = false;
+            if (exitCode === 0)
+                root.lastError = "";
+            root._scheduleRefreshBurst();
+        }
+    }
+
+    Process {
+        id: wifiActionProc
+        property bool scanAfter: false
+        stderr: StdioCollector {
+            onStreamFinished: {
+                const err = text.trim();
+                if (err.length > 0)
+                    root.lastError = err.split("\n")[0];
+            }
+        }
+        onExited: exitCode => {
+            root.wifiBusy = false;
+            if (exitCode === 0)
+                root.lastError = "";
+            root._scheduleRefreshBurst();
+            if (exitCode === 0 && scanAfter) {
+                scanAfter = false;
+                wifiPostEnableScanTimer.restart();
+            } else {
+                scanAfter = false;
+            }
+        }
+    }
+
+    Process {
+        id: btActionProc
+        stderr: StdioCollector {
+            onStreamFinished: {
+                const err = text.trim();
+                if (err.length > 0)
+                    root.lastError = err.split("\n")[0];
+            }
+        }
+        onExited: exitCode => {
+            root.bluetoothBusy = false;
+            if (exitCode === 0)
+                root.lastError = "";
+            root._scheduleRefreshBurst();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Timers (Idle 10s poll + Post-action 500ms & 1500ms confirmation bursts)
+    // -------------------------------------------------------------------------
+    Timer {
+        interval: 10000
+        repeat: true
+        running: true
+        triggeredOnStart: true
+        onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: refreshBurstShort
+        interval: 500
+        repeat: false
+        onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: refreshBurstLong
+        interval: 1500
+        repeat: false
+        onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: wifiPostEnableScanTimer
+        interval: 1200
+        repeat: false
+        onTriggered: {
+            if (root.wifiEnabled)
+                root.refreshWifiScan();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Actions
+    // -------------------------------------------------------------------------
+    function refresh() {
+        if (!nmStatusProc.running)
+            nmStatusProc.running = true;
+        if (!btStatusProc.running)
+            btStatusProc.running = true;
+    }
+
+    function _scheduleRefreshBurst() {
+        refresh();
+        refreshBurstShort.restart();
+        refreshBurstLong.restart();
+    }
+
+    function toggleEthernet() {
+        if (ethActionProc.running)
+            return;
+        if (!ethernetAvailable || ethernetDevice.length === 0) {
+            lastError = "No Ethernet interface detected";
+            return;
+        }
+        if (ethernetState === "unmanaged") {
+            lastError = ethernetDevice + " is unmanaged by NetworkManager";
+            return;
+        }
+
+        lastError = "";
+        ethernetBusy = true;
+        const dev = ethernetDevice;
+        const conn = ethernetConnection;
+
+        if (ethernetConnected || ethernetState === "connecting") {
+            ethActionProc.command = ["nmcli", "device", "disconnect", dev];
+        } else if (conn.length > 0) {
+            ethActionProc.command = [
+                "sh", "-c",
+                "nmcli device connect \"$1\" || nmcli connection up \"$2\"",
+                "gwm-eth-up", dev, conn
+            ];
+        } else {
+            ethActionProc.command = ["nmcli", "device", "connect", dev];
+        }
+        ethActionProc.running = true;
+    }
+
+    function toggleWifi() {
+        if (wifiActionProc.running)
+            return;
+        if (!wifiAvailable) {
+            lastError = "No Wi-Fi adapter detected";
+            return;
+        }
+
+        lastError = "";
+        wifiBusy = true;
+        if (wifiEnabled) {
+            wifiActionProc.scanAfter = false;
+            wifiActionProc.command = ["nmcli", "radio", "wifi", "off"];
+        } else {
+            wifiActionProc.scanAfter = true;
+            wifiActionProc.command = [
+                "sh", "-c",
+                "rfkill unblock wifi 2>/dev/null || true; nmcli radio wifi on"
+            ];
+        }
+        wifiActionProc.running = true;
+    }
+
+    function refreshWifiScan() {
+        if (!wifiAvailable || !wifiEnabled || wifiScanProc.running)
+            return;
+        wifiScanning = true;
+        wifiScanProc.running = true;
+    }
+
+    function connectWifi(ssid) {
+        if (!ssid || ssid.length === 0 || wifiActionProc.running)
+            return;
+        lastError = "";
+        wifiBusy = true;
+        wifiActionProc.scanAfter = false;
+        wifiActionProc.command = [
+            "sh", "-c",
+            "nmcli connection up id \"$1\" 2>/dev/null || nmcli device wifi connect \"$1\"",
+            "gwm-wifi-connect", String(ssid)
+        ];
+        wifiActionProc.running = true;
+    }
+
+    function disconnectWifi() {
+        if (!wifiAvailable || wifiDevice.length === 0 || wifiActionProc.running)
+            return;
+        lastError = "";
+        wifiBusy = true;
+        wifiActionProc.scanAfter = false;
+        wifiActionProc.command = ["nmcli", "device", "disconnect", wifiDevice];
+        wifiActionProc.running = true;
+    }
+
+    function toggleBluetooth() {
+        if (btActionProc.running)
+            return;
+        lastError = "";
+        bluetoothBusy = true;
+        if (bluetoothPowered) {
+            btActionProc.command = ["bluetoothctl", "power", "off"];
+        } else {
+            // Unblock rfkill first; wait cleanly through BlueZ's off-enabling transition
+            // so we never hit org.bluez.Error.Busy or leave stale errors.
+            btActionProc.command = [
+                "sh", "-c",
+                "rfkill unblock bluetooth 2>/dev/null || true; "
+                + "for _ in 1 2 3 4 5 6 7 8; do "
+                + "  show=\"$(bluetoothctl show 2>/dev/null)\"; "
+                + "  if printf '%s\\n' \"$show\" | grep -q 'Powered: yes'; then exit 0; fi; "
+                + "  if ! printf '%s\\n' \"$show\" | grep -q 'PowerState: off-enabling'; then "
+                + "    if bluetoothctl power on >/dev/null 2>&1; then exit 0; fi; "
+                + "  fi; "
+                + "  sleep 0.25; "
+                + "done; "
+                + "bluetoothctl power on"
+            ];
+        }
+        btActionProc.running = true;
+    }
+
+    function toggleBluetoothDevice(mac, currentlyConnected) {
+        if (!mac || mac.length === 0 || btActionProc.running)
+            return;
+        let isConn = currentlyConnected;
+        if (isConn === undefined || isConn === null) {
+            isConn = false;
+            for (let i = 0; i < bluetoothDevices.length; i++) {
+                if (bluetoothDevices[i].mac === mac) {
+                    isConn = !!bluetoothDevices[i].connected;
+                    break;
+                }
+            }
+        }
+        lastError = "";
+        bluetoothBusy = true;
+        const verb = isConn ? "disconnect" : "connect";
+        btActionProc.command = ["bluetoothctl", verb, mac];
+        btActionProc.running = true;
+    }
+
+    function toggleBtDevice(mac) {
+        toggleBluetoothDevice(mac, undefined);
+    }
+
+    // -------------------------------------------------------------------------
+    // Parsers
+    // -------------------------------------------------------------------------
+    function _splitNmcliFields(line) {
+        // nmcli -t escapes literal ':' as '\:' and '\' as '\\'
+        const out = [];
+        let cur = "";
+        for (let i = 0; i < line.length; i++) {
+            const ch = line.charAt(i);
+            if (ch === "\\" && i + 1 < line.length) {
+                cur += line.charAt(i + 1);
+                i++;
+            } else if (ch === ":") {
+                out.push(cur);
+                cur = "";
+            } else {
+                cur += ch;
+            }
+        }
+        out.push(cur);
+        return out;
+    }
+
+    function _parseNetwork(raw) {
+        if (!raw)
+            return;
+        const sec1 = raw.split("---WIFI---");
+        const devLines = (sec1[0] || "").trim().split("\n");
+        const sec2 = (sec1[1] || "").split("---NETS---");
+        const radioStr = (sec2[0] || "").trim().toLowerCase();
+        const netsRaw = sec2[1] || "";
+
+        wifiEnabled = (radioStr === "enabled");
+
+        let ethAvail = false;
+        let ethDev = "";
+        let ethConn = false;
+        let ethState = "unavailable";
+        let ethConnName = "";
+
+        let wAvail = false;
+        let wDev = "";
+        let wConn = false;
+        let wSsid = "";
+
+        for (let i = 0; i < devLines.length; i++) {
+            const line = devLines[i].trim();
+            if (line.length === 0)
+                continue;
+            const parts = _splitNmcliFields(line);
+            if (parts.length < 4)
+                continue;
+            const devName = parts[0];
+            const devType = parts[1];
+            const devState = parts[2];
+            const connName = parts.slice(3).join(":");
+
+            if (devType === "ethernet") {
+                const isConnected = devState === "connected";
+                // Prefer a connected ethernet device over a secondary disconnected NIC.
+                if (!ethAvail || isConnected) {
+                    ethAvail = true;
+                    ethDev = devName;
+                    ethState = devState;
+                    ethConn = isConnected;
+                    ethConnName = connName || "";
+                }
+            } else if (devType === "wifi") {
+                const isConnected = devState === "connected";
+                if (!wAvail || isConnected) {
+                    wAvail = true;
+                    wDev = devName;
+                    wConn = isConnected;
+                    wSsid = isConnected ? (connName || "") : "";
+                }
+            }
+        }
+
+        ethernetAvailable = ethAvail;
+        ethernetDevice = ethDev;
+        ethernetConnected = ethConn;
+        ethernetState = ethState;
+        ethernetConnection = ethConnName;
+
+        wifiAvailable = wAvail;
+        wifiDevice = wDev;
+        wifiConnected = wConn;
+        wifiSsid = wSsid;
+
+        if (ethConn) {
+            connected = true;
+            connectionType = "ethernet";
+            connectionName = ethConnName || ethDev || "Ethernet";
+        } else if (wConn) {
+            connected = true;
+            connectionType = "wifi";
+            connectionName = wSsid || "Wi-Fi";
+        } else {
+            connected = false;
+            connectionType = "none";
+            connectionName = "Offline";
+        }
+
+        if (wifiEnabled) {
+            _parseWifiNetworks(netsRaw);
+        } else {
+            wifiSignal = 0;
+            wifiNetworks = [];
+        }
+    }
+
+    function _parseWifiNetworks(raw) {
+        const lines = (raw || "").trim().split("\n");
+        const bySsid = ({});
+        let activeSig = 0;
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (line.length === 0)
+                continue;
+            const parts = _splitNmcliFields(line);
+            if (parts.length < 4)
+                continue;
+            const inUse = parts[0].trim() === "*";
+            const ssid = parts[1].trim();
+            const sig = parseInt(parts[2], 10);
+            const signal = isNaN(sig) ? 0 : Math.max(0, Math.min(100, sig));
+            const security = parts.slice(3).join(":").trim();
+
+            if (ssid.length === 0)
+                continue;
+
+            if (inUse) {
+                activeSig = signal;
+                if (wifiSsid.length === 0)
+                    wifiSsid = ssid;
+            }
+
+            const existing = bySsid[ssid];
+            if (!existing || inUse || (!existing.inUse && signal > existing.signal)) {
+                bySsid[ssid] = {
+                    ssid: ssid,
+                    signal: signal,
+                    security: security,
+                    inUse: inUse
+                };
+            }
+        }
+
+        const list = Object.keys(bySsid).map(k => bySsid[k]);
+        list.sort((a, b) => {
+            if (a.inUse !== b.inUse)
+                return a.inUse ? -1 : 1;
+            if (a.signal !== b.signal)
+                return b.signal - a.signal;
+            return a.ssid.localeCompare(b.ssid);
+        });
+
+        wifiSignal = activeSig;
+        wifiNetworks = list;
+    }
+
+    function _parseBluetooth(raw) {
+        if (!raw)
+            return;
+        const sec1 = raw.split("---SHOW---");
+        const rfkillSec = (sec1[0] || "").toLowerCase();
+        const sec2 = (sec1[1] || "").split("---DEVS---");
+        const showSec = sec2[0] || "";
+        const showLower = showSec.toLowerCase();
+        const sec3 = (sec2[1] || "").split("---CONN---");
+        const devLines = (sec3[0] || "").trim().split("\n");
+        const connLines = (sec3[1] || "").trim().split("\n");
+
+        bluetoothSoftBlocked = rfkillSec.indexOf("soft blocked: yes") !== -1;
+        bluetoothAvailable = showLower.indexOf("controller ") !== -1 || rfkillSec.indexOf("bluetooth") !== -1;
+        bluetoothPowered = showLower.indexOf("powered: yes") !== -1;
+
+        const connSet = ({});
+        for (let i = 0; i < connLines.length; i++) {
+            const m = connLines[i].match(/^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$/);
+            if (m)
+                connSet[m[1]] = true;
+        }
+
+        const list = [];
+        for (let j = 0; j < devLines.length; j++) {
+            const m = devLines[j].match(/^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$/);
+            if (m) {
+                list.push({
+                    mac: m[1],
+                    name: m[2] || m[1],
+                    connected: !!connSet[m[1]]
+                });
+            }
+        }
+        list.sort((a, b) => (a.connected === b.connected) ? a.name.localeCompare(b.name) : (a.connected ? -1 : 1));
+        bluetoothDevices = list;
+    }
+}

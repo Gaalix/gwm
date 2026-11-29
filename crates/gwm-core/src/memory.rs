@@ -121,10 +121,15 @@ impl WindowMemoryStore {
         self.entries.is_empty()
     }
 
-    /// Looks up the remembered entry for `app_id`.
+    /// Looks up the remembered entry for `app_id` (exact match first, then ASCII case-insensitive).
     #[must_use]
     pub fn get(&self, app_id: &str) -> Option<&WindowMemoryEntry> {
-        self.entries.get(app_id)
+        self.entries.get(app_id).or_else(|| {
+            self.entries
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(app_id))
+                .map(|(_, entry)| entry)
+        })
     }
 
     /// Inserts or replaces the remembered entry for `app_id`.
@@ -132,9 +137,18 @@ impl WindowMemoryStore {
         self.entries.insert(app_id.into(), entry);
     }
 
-    /// Removes the remembered entry for `app_id`, returning it if it existed.
+    /// Removes the remembered entry for `app_id` (exact match first, then ASCII case-insensitive),
+    /// returning it if it existed.
     pub fn forget(&mut self, app_id: &str) -> Option<WindowMemoryEntry> {
-        self.entries.remove(app_id)
+        if let Some(removed) = self.entries.remove(app_id) {
+            return Some(removed);
+        }
+        let matching_key = self
+            .entries
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(app_id))
+            .cloned()?;
+        self.entries.remove(&matching_key)
     }
 
     /// Iterates over all `(app_id, entry)` pairs in deterministic sorted order.
@@ -146,6 +160,7 @@ impl WindowMemoryStore {
     ///
     /// Returns `true` if the store changed and should be scheduled for debounced persistence.
     /// Dialog windows, windows without an `app_id`, and fullscreen windows are ignored.
+    /// Existing keys differing only in ASCII case are updated in place to avoid duplicate entries.
     pub fn record_window(&mut self, record: &WindowRecord, topology: &Topology) -> bool {
         if record.is_dialog {
             return false;
@@ -168,10 +183,20 @@ impl WindowMemoryStore {
             floating,
         };
 
-        if self.entries.get(app_id) == Some(&next) {
+        let storage_key = if self.entries.contains_key(app_id) {
+            app_id.to_owned()
+        } else {
+            self.entries
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(app_id))
+                .cloned()
+                .unwrap_or_else(|| app_id.to_owned())
+        };
+
+        if self.entries.get(&storage_key) == Some(&next) {
             return false;
         }
-        self.entries.insert(app_id.to_owned(), next);
+        self.entries.insert(storage_key, next);
         true
     }
 
@@ -465,6 +490,7 @@ mod tests {
             mode: WindowMode::Floating(LogicalRect::new(100, 100, 400, 300)),
             floating_rect: LogicalRect::new(100, 100, 400, 300),
             is_dialog: true,
+            minimized: false,
         };
         assert!(!store.record_window(&dialog, &topo));
         assert!(store.is_empty());
@@ -477,6 +503,7 @@ mod tests {
             mode: WindowMode::Fullscreen { vrr_eligible: true },
             floating_rect: LogicalRect::new(100, 100, 800, 600),
             is_dialog: false,
+            minimized: false,
         };
         assert!(!store.record_window(&fullscreen, &topo));
         assert!(store.is_empty());
@@ -489,6 +516,7 @@ mod tests {
             mode: WindowMode::Snapped(SnapPreset::DevSplitLeft),
             floating_rect: LogicalRect::new(256, 144, 1280, 720),
             is_dialog: false,
+            minimized: false,
         };
         assert!(store.record_window(&snapped, &topo));
         // Recording identical state again reports unchanged (false) to avoid noisy writes.
@@ -501,6 +529,7 @@ mod tests {
             mode: WindowMode::Maximized,
             floating_rect: LogicalRect::new(2752, 316, 960, 524),
             is_dialog: false,
+            minimized: false,
         };
         assert!(store.record_window(&maximized, &topo));
         assert_eq!(store.len(), 2);
@@ -538,6 +567,7 @@ mod tests {
             mode: WindowMode::Floating(parent_rect),
             floating_rect: parent_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         let rules = vec![WindowRule {
@@ -754,6 +784,7 @@ mod tests {
             mode: p1.mode,
             floating_rect: p1.floating_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         // 2nd instance of same app_id cascades by (+24, +24).
@@ -770,6 +801,7 @@ mod tests {
             mode: p2.mode,
             floating_rect: p2.floating_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         // 3rd instance cascades again by (+24, +24) (total +48, +48) clamped inside usable_bounds.
@@ -818,6 +850,7 @@ mod tests {
             mode: WindowMode::Floating(corner_rect),
             floating_rect: corner_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         let req = PlacementRequest {
@@ -841,8 +874,74 @@ mod tests {
             mode: p2.mode,
             floating_rect: p2.floating_rect,
             is_dialog: false,
+            minimized: false,
         });
         let p3 = resolve_initial_placement(&req, &topo, &arena, &memory, &[], 1).unwrap();
         assert_eq!(p3.effective_rect, p2.effective_rect);
+    }
+
+    #[test]
+    fn memory_lookup_and_recording_are_case_insensitive_and_beat_remember_true_rules() {
+        let mut topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, _) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+        topo.set_usable_bounds(hdmi_id, LogicalRect::new(2560, 216, 1920, 1044))
+            .unwrap();
+
+        let mut store = WindowMemoryStore::new();
+        let slack_snapped = WindowRecord {
+            app_id: Some(String::from("slack")),
+            title: Some(String::from("Slack")),
+            output: hdmi_id,
+            mode: WindowMode::Snapped(SnapPreset::HalfLeft),
+            floating_rect: LogicalRect::new(2660, 300, 900, 700),
+            is_dialog: false,
+            minimized: false,
+        };
+        assert!(store.record_window(&slack_snapped, &topo));
+        assert_eq!(store.len(), 1);
+
+        // Updating with differently-cased app_id updates existing key in place (no duplicate).
+        let slack_floating = WindowRecord {
+            app_id: Some(String::from("Slack")),
+            mode: WindowMode::Floating(LogicalRect::new(2700, 320, 960, 720)),
+            floating_rect: LogicalRect::new(2700, 320, 960, 720),
+            ..slack_snapped
+        };
+        assert!(store.record_window(&slack_floating, &topo));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get("Slack").unwrap().mode, PersistedMode::Floating);
+        assert_eq!(store.get("slack").unwrap().mode, PersistedMode::Floating);
+
+        // Rule with `remember = true` and `mode = Maximized` yields to saved Floating memory
+        // even when rule casing ("Slack") and runtime app_id ("slack") differ.
+        let rules = vec![WindowRule {
+            app_id: String::from("Slack"),
+            title_contains: None,
+            output: Some(String::from("HDMI-A-1")),
+            mode: Some(RuleMode::Maximized),
+            rect: None,
+            remember: true,
+        }];
+        let arena = WindowArena::new();
+        let req = PlacementRequest {
+            app_id: Some("slack"),
+            title: Some("Slack"),
+            is_dialog: false,
+            preferred_size: None,
+            parent_window: None,
+            active_output: dp_id,
+        };
+        let placed = resolve_initial_placement(&req, &topo, &arena, &store, &rules, 1).unwrap();
+        assert_eq!(placed.source, PlacementSource::Memory);
+        assert_eq!(placed.output, hdmi_id);
+        assert_eq!(
+            placed.mode,
+            WindowMode::Floating(LogicalRect::new(2700, 320, 960, 720))
+        );
+
+        // Case-insensitive forget removes the entry cleanly.
+        assert!(store.forget("SLACK").is_some());
+        assert!(store.is_empty());
     }
 }

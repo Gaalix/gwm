@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::geometry::{NormalizedRect, SnapPreset};
+use crate::ipc::OverlayKind;
 use crate::memory::PersistedMode;
 
 /// Named shell commands referenced by built-in keybindings.
@@ -108,6 +109,81 @@ impl IdleConfig {
     }
 }
 
+/// Per-output GLES post-processing shader and OLED protection settings under `[shaders]`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShaderConfig {
+    /// Clamp SDR surfaces on wide-gamut `DP-1` WOLED to sRGB (`true` default; bypassed on direct scanout).
+    pub srgb_clamp: bool,
+    /// Enable gradual OLED idle dimming on `DP-1` after inactivity (`false` default).
+    pub oled_idle_dim: bool,
+    /// Inactivity timeout in seconds before OLED idle dimming activates (`120` default).
+    pub oled_idle_timeout_secs: u32,
+    /// Target brightness multiplier when OLED idle dimming is active (`0.70` default, clamped `0.2..=1.0`).
+    pub oled_dim_factor: f32,
+    /// Enable subtle CAS sharpening pass exclusively on `HDMI-A-1` IPS (`false` default).
+    pub ips_sharpen: bool,
+    /// Sharpening strength for `HDMI-A-1` CAS filter (`0.35` default, clamped `0.0..=1.0`).
+    pub ips_sharpen_strength: f32,
+}
+
+impl Default for ShaderConfig {
+    fn default() -> Self {
+        Self {
+            srgb_clamp: true,
+            oled_idle_dim: false,
+            oled_idle_timeout_secs: 120,
+            oled_dim_factor: 0.70,
+            ips_sharpen: false,
+            ips_sharpen_strength: 0.35,
+        }
+    }
+}
+
+impl ShaderConfig {
+    /// Returns [`Self::oled_dim_factor`] clamped to `[0.2, 1.0]` (falling back to `0.70` if non-finite).
+    #[must_use]
+    pub fn clamped_oled_dim_factor(&self) -> f32 {
+        if self.oled_dim_factor.is_finite() {
+            self.oled_dim_factor.clamp(0.2, 1.0)
+        } else {
+            0.70
+        }
+    }
+
+    /// Returns [`Self::ips_sharpen_strength`] clamped to `[0.0, 1.0]` (falling back to `0.35` if non-finite).
+    #[must_use]
+    pub fn clamped_ips_sharpen_strength(&self) -> f32 {
+        if self.ips_sharpen_strength.is_finite() {
+            self.ips_sharpen_strength.clamp(0.0, 1.0)
+        } else {
+            0.35
+        }
+    }
+}
+
+/// Real-time scheduling, dual-CCD pinning, and memory-locking settings under `[runtime]`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// Target L3-cache CCD index to pin the compositor onto (`Some(1)` default for Ryzen 9 7900X CCD 1).
+    pub pin_ccd: Option<u8>,
+    /// Optional `SCHED_RR` real-time priority (`Some(10)` default when `CAP_SYS_NICE` is granted).
+    pub rt_priority: Option<i32>,
+    /// Lock compositor RSS into DDR5 RAM via `mlockall` with non-fatal fallback (`true` default).
+    pub mlock: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            pin_ccd: Some(1),
+            rt_priority: Some(10),
+            mlock: true,
+        }
+    }
+}
+
 /// Keyboard modifier keys supported in [`KeybindingSpec`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,18 +282,46 @@ impl ModifierFlags {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyAction {
-    /// Launch `commands.launcher` (`Super+Space`).
+    /// Launch `commands.launcher` (legacy bring-up binding; preserved for backward compatibility).
     SpawnLauncher,
-    /// Launch `commands.palette` (`Super+Shift+Space`).
+    /// Launch `commands.palette` (legacy bring-up binding; preserved for backward compatibility).
     SpawnPalette,
     /// Launch `commands.terminal` (`Super+Return`).
     SpawnTerminal,
     /// Spawn an arbitrary shell command string.
     Spawn(String),
-    /// Cycle keyboard focus forward in MRU order (`Alt+Tab`).
+    /// Cycle keyboard focus forward immediately in MRU order (legacy binding).
     FocusNext,
-    /// Cycle keyboard focus backward in MRU order (`Alt+Shift+Tab`).
+    /// Cycle keyboard focus backward immediately in MRU order (legacy binding).
     FocusPrev,
+    /// Open or step forward in the hold-`Alt` window switcher (`Alt+Tab`).
+    SwitcherNext,
+    /// Open or step backward in the hold-`Alt` window switcher (`Alt+Shift+Tab`).
+    SwitcherPrev,
+    /// Request the desktop shell to toggle an interactive overlay (`Super+Space`, `Super+V`, etc.).
+    ToggleOverlay {
+        /// Target overlay surface.
+        overlay: OverlayKind,
+        /// Optional initial mode/tab (e.g. `"actions"`, `"clipboard"`).
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    /// Raise audio output volume (`XF86AudioRaiseVolume`).
+    AudioRaise,
+    /// Lower audio output volume (`XF86AudioLowerVolume`).
+    AudioLower,
+    /// Toggle audio output mute (`XF86AudioMute`).
+    AudioMute,
+    /// Toggle media playback (`XF86AudioPlay`).
+    MediaPlayPause,
+    /// Skip to next media track (`XF86AudioNext`).
+    MediaNext,
+    /// Return to previous media track (`XF86AudioPrev`).
+    MediaPrev,
+    /// Capture an interactive screen region screenshot (`Super+Shift+S`).
+    ScreenshotRegion,
+    /// Capture the active output screenshot (`Print`).
+    ScreenshotOutput,
     /// Atomically swap all windows between primary and secondary outputs (`Super+S`, `Super+Tab`).
     SwapOutputs,
     /// Move the focused window to the other monitor (`Super+O`).
@@ -299,17 +403,35 @@ pub enum RuleMode {
     /// Maximized inside the target output's `usable_bounds`.
     Maximized,
     /// Left 65% pane of a 65/35 developer split.
-    #[serde(alias = "dev-split-left")]
+    #[serde(alias = "dev-split-left", alias = "left_65", alias = "left-65")]
     DevSplitLeft,
     /// Right 35% pane of a 65/35 developer split.
-    #[serde(alias = "dev-split-right")]
+    #[serde(alias = "dev-split-right", alias = "right_35", alias = "right-35")]
     DevSplitRight,
     /// Left 50% pane of a 50/50 split.
-    #[serde(alias = "half-left")]
+    #[serde(alias = "half-left", alias = "left_half", alias = "left-half")]
     HalfLeft,
     /// Right 50% pane of a 50/50 split.
-    #[serde(alias = "half-right")]
+    #[serde(alias = "half-right", alias = "right_half", alias = "right-half")]
     HalfRight,
+    /// Top 50% pane of a 50/50 horizontal split.
+    #[serde(alias = "top-half", alias = "half_top", alias = "half-top")]
+    TopHalf,
+    /// Bottom 50% pane of a 50/50 horizontal split.
+    #[serde(alias = "bottom-half", alias = "half_bottom", alias = "half-bottom")]
+    BottomHalf,
+    /// Top-left 2×2 quarter pane.
+    #[serde(alias = "top-left")]
+    TopLeft,
+    /// Top-right 2×2 quarter pane.
+    #[serde(alias = "top-right")]
+    TopRight,
+    /// Bottom-left 2×2 quarter pane.
+    #[serde(alias = "bottom-left")]
+    BottomLeft,
+    /// Bottom-right 2×2 quarter pane.
+    #[serde(alias = "bottom-right")]
+    BottomRight,
 }
 
 impl RuleMode {
@@ -323,6 +445,12 @@ impl RuleMode {
             Self::DevSplitRight => PersistedMode::Snapped(SnapPreset::DevSplitRight),
             Self::HalfLeft => PersistedMode::Snapped(SnapPreset::HalfLeft),
             Self::HalfRight => PersistedMode::Snapped(SnapPreset::HalfRight),
+            Self::TopHalf => PersistedMode::Snapped(SnapPreset::TopHalf),
+            Self::BottomHalf => PersistedMode::Snapped(SnapPreset::BottomHalf),
+            Self::TopLeft => PersistedMode::Snapped(SnapPreset::TopLeft),
+            Self::TopRight => PersistedMode::Snapped(SnapPreset::TopRight),
+            Self::BottomLeft => PersistedMode::Snapped(SnapPreset::BottomLeft),
+            Self::BottomRight => PersistedMode::Snapped(SnapPreset::BottomRight),
         }
     }
 }
@@ -387,6 +515,12 @@ pub struct GwmConfig {
     /// Idle power-management settings (built-in DPMS timeout).
     #[serde(default)]
     pub idle: IdleConfig,
+    /// Per-output GLES post-processing shader and OLED protection settings (`[shaders]`).
+    #[serde(default)]
+    pub shaders: ShaderConfig,
+    /// Dual-CCD CPU pinning, real-time priority, and memory-locking settings (`[runtime]`).
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     /// Ordered list of active keybindings.
     #[serde(default = "default_keybindings")]
     pub keybindings: Vec<KeybindingSpec>,
@@ -402,6 +536,8 @@ impl Default for GwmConfig {
             commands: CommandConfig::default(),
             input: InputConfig::default(),
             idle: IdleConfig::default(),
+            shaders: ShaderConfig::default(),
+            runtime: RuntimeConfig::default(),
             keybindings: default_keybindings(),
             autostart: Vec::new(),
             window_rules: Vec::new(),
@@ -447,6 +583,17 @@ impl GwmConfig {
             KeyAction::Spawn(cmd) => Some(cmd.as_str()),
             KeyAction::FocusNext
             | KeyAction::FocusPrev
+            | KeyAction::SwitcherNext
+            | KeyAction::SwitcherPrev
+            | KeyAction::ToggleOverlay { .. }
+            | KeyAction::AudioRaise
+            | KeyAction::AudioLower
+            | KeyAction::AudioMute
+            | KeyAction::MediaPlayPause
+            | KeyAction::MediaNext
+            | KeyAction::MediaPrev
+            | KeyAction::ScreenshotRegion
+            | KeyAction::ScreenshotOutput
             | KeyAction::SwapOutputs
             | KeyAction::MoveToOtherOutput
             | KeyAction::ToggleMaximize
@@ -464,18 +611,44 @@ impl GwmConfig {
 #[must_use]
 pub fn default_keybindings() -> Vec<KeybindingSpec> {
     vec![
-        KeybindingSpec::new([Modifier::Super], "Space", KeyAction::SpawnLauncher),
+        KeybindingSpec::new(
+            [Modifier::Super],
+            "Space",
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: None,
+            },
+        ),
         KeybindingSpec::new(
             [Modifier::Super, Modifier::Shift],
             "Space",
-            KeyAction::SpawnPalette,
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            },
+        ),
+        KeybindingSpec::new(
+            [Modifier::Super],
+            "v",
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::Clipboard,
+                mode: None,
+            },
+        ),
+        KeybindingSpec::new(
+            [Modifier::Super, Modifier::Shift],
+            "e",
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::PowerMenu,
+                mode: None,
+            },
         ),
         KeybindingSpec::new([Modifier::Super], "Return", KeyAction::SpawnTerminal),
-        KeybindingSpec::new([Modifier::Alt], "Tab", KeyAction::FocusNext),
+        KeybindingSpec::new([Modifier::Alt], "Tab", KeyAction::SwitcherNext),
         KeybindingSpec::new(
             [Modifier::Alt, Modifier::Shift],
             "Tab",
-            KeyAction::FocusPrev,
+            KeyAction::SwitcherPrev,
         ),
         KeybindingSpec::new([Modifier::Super], "s", KeyAction::SwapOutputs),
         KeybindingSpec::new([Modifier::Super], "Tab", KeyAction::SwapOutputs),
@@ -509,6 +682,18 @@ pub fn default_keybindings() -> Vec<KeybindingSpec> {
             "r",
             KeyAction::ReloadConfig,
         ),
+        KeybindingSpec::new([], "XF86AudioRaiseVolume", KeyAction::AudioRaise),
+        KeybindingSpec::new([], "XF86AudioLowerVolume", KeyAction::AudioLower),
+        KeybindingSpec::new([], "XF86AudioMute", KeyAction::AudioMute),
+        KeybindingSpec::new([], "XF86AudioPlay", KeyAction::MediaPlayPause),
+        KeybindingSpec::new([], "XF86AudioNext", KeyAction::MediaNext),
+        KeybindingSpec::new([], "XF86AudioPrev", KeyAction::MediaPrev),
+        KeybindingSpec::new(
+            [Modifier::Super, Modifier::Shift],
+            "s",
+            KeyAction::ScreenshotRegion,
+        ),
+        KeybindingSpec::new([], "Print", KeyAction::ScreenshotOutput),
     ]
 }
 
@@ -528,11 +713,31 @@ mod tests {
 
         assert_eq!(
             cfg.match_keybinding(sup, "space"),
-            Some(&KeyAction::SpawnLauncher)
+            Some(&KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: None,
+            })
         );
         assert_eq!(
             cfg.match_keybinding(sup_shift, "Space"),
-            Some(&KeyAction::SpawnPalette)
+            Some(&KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            })
+        );
+        assert_eq!(
+            cfg.match_keybinding(sup, "v"),
+            Some(&KeyAction::ToggleOverlay {
+                overlay: OverlayKind::Clipboard,
+                mode: None,
+            })
+        );
+        assert_eq!(
+            cfg.match_keybinding(sup_shift, "e"),
+            Some(&KeyAction::ToggleOverlay {
+                overlay: OverlayKind::PowerMenu,
+                mode: None,
+            })
         );
         assert_eq!(
             cfg.match_keybinding(sup, "Return"),
@@ -540,12 +745,12 @@ mod tests {
         );
         assert_eq!(
             cfg.match_keybinding(alt, "Tab"),
-            Some(&KeyAction::FocusNext)
+            Some(&KeyAction::SwitcherNext)
         );
         // XKB reports Shift+Tab as ISO_Left_Tab.
         assert_eq!(
             cfg.match_keybinding(alt_shift, "ISO_Left_Tab"),
-            Some(&KeyAction::FocusPrev)
+            Some(&KeyAction::SwitcherPrev)
         );
         assert_eq!(
             cfg.match_keybinding(sup, "s"),
@@ -592,7 +797,6 @@ mod tests {
             cfg.match_keybinding(sup_shift, "r"),
             Some(&KeyAction::ReloadConfig)
         );
-
         assert_eq!(
             cfg.resolve_spawn_command(&KeyAction::SpawnLauncher),
             Some("fuzzel")
@@ -600,6 +804,47 @@ mod tests {
         assert_eq!(
             cfg.resolve_spawn_command(&KeyAction::SpawnTerminal),
             Some("foot")
+        );
+        assert_eq!(cfg.resolve_spawn_command(&KeyAction::SwitcherNext), None);
+    }
+
+    #[test]
+    fn default_config_contains_media_audio_and_screenshot_bindings() {
+        let cfg = GwmConfig::default();
+        let none = ModifierFlags::NONE;
+        let sup_shift = ModifierFlags::SUPER.union(ModifierFlags::SHIFT);
+
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioRaiseVolume"),
+            Some(&KeyAction::AudioRaise)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioLowerVolume"),
+            Some(&KeyAction::AudioLower)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioMute"),
+            Some(&KeyAction::AudioMute)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioPlay"),
+            Some(&KeyAction::MediaPlayPause)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioNext"),
+            Some(&KeyAction::MediaNext)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "XF86AudioPrev"),
+            Some(&KeyAction::MediaPrev)
+        );
+        assert_eq!(
+            cfg.match_keybinding(sup_shift, "s"),
+            Some(&KeyAction::ScreenshotRegion)
+        );
+        assert_eq!(
+            cfg.match_keybinding(none, "Print"),
+            Some(&KeyAction::ScreenshotOutput)
         );
     }
 
@@ -857,5 +1102,142 @@ dpms_timeout_secs = 0
             ..InputConfig::default()
         };
         assert_eq!(inf.clamped_pointer_speed().to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn phase_4a_key_actions_and_legacy_actions_parse_and_roundtrip_toml() {
+        let toml_src = concat!(
+            "[[keybindings]]\nmodifiers = [\"alt\"]\nkey = \"Tab\"\naction = \"switcher_next\"\n",
+            "[[keybindings]]\nmodifiers = [\"alt\", \"shift\"]\nkey = \"Tab\"\naction = \"switcher_prev\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\"]\nkey = \"Space\"\naction = { toggle_overlay = { overlay = \"command_palette\" } }\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"shift\"]\nkey = \"Space\"\naction = { toggle_overlay = { overlay = \"command_palette\", mode = \"actions\" } }\n",
+            "[[keybindings]]\nmodifiers = [\"super\"]\nkey = \"v\"\naction = { toggle_overlay = { overlay = \"clipboard\" } }\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"shift\"]\nkey = \"e\"\naction = { toggle_overlay = { overlay = \"power_menu\" } }\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioRaiseVolume\"\naction = \"audio_raise\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioLowerVolume\"\naction = \"audio_lower\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioMute\"\naction = \"audio_mute\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioPlay\"\naction = \"media_play_pause\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioNext\"\naction = \"media_next\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"XF86AudioPrev\"\naction = \"media_prev\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"shift\"]\nkey = \"s\"\naction = \"screenshot_region\"\n",
+            "[[keybindings]]\nmodifiers = []\nkey = \"Print\"\naction = \"screenshot_output\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"alt\"]\nkey = \"1\"\naction = \"spawn_launcher\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"alt\"]\nkey = \"2\"\naction = \"spawn_palette\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"alt\"]\nkey = \"3\"\naction = \"focus_next\"\n",
+            "[[keybindings]]\nmodifiers = [\"super\", \"alt\"]\nkey = \"4\"\naction = \"focus_prev\"\n",
+        );
+
+        let parsed = GwmConfig::from_toml_str(toml_src).unwrap();
+        let expected = [
+            KeyAction::SwitcherNext,
+            KeyAction::SwitcherPrev,
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: None,
+            },
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            },
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::Clipboard,
+                mode: None,
+            },
+            KeyAction::ToggleOverlay {
+                overlay: OverlayKind::PowerMenu,
+                mode: None,
+            },
+            KeyAction::AudioRaise,
+            KeyAction::AudioLower,
+            KeyAction::AudioMute,
+            KeyAction::MediaPlayPause,
+            KeyAction::MediaNext,
+            KeyAction::MediaPrev,
+            KeyAction::ScreenshotRegion,
+            KeyAction::ScreenshotOutput,
+            KeyAction::SpawnLauncher,
+            KeyAction::SpawnPalette,
+            KeyAction::FocusNext,
+            KeyAction::FocusPrev,
+        ];
+        assert_eq!(parsed.keybindings.len(), expected.len());
+        for (spec, exp) in parsed.keybindings.iter().zip(&expected) {
+            assert_eq!(&spec.action, exp);
+        }
+
+        let serialized = parsed.to_toml_string().unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        let default_cfg = GwmConfig::default();
+        let default_toml = default_cfg.to_toml_string().unwrap();
+        let reparsed_default = GwmConfig::from_toml_str(&default_toml).unwrap();
+        assert_eq!(reparsed_default, default_cfg);
+    }
+
+    #[test]
+    fn phase_4b_shaders_and_runtime_config_defaults_clamping_and_toml_roundtrip() {
+        let cfg = GwmConfig::default();
+        assert!(cfg.shaders.srgb_clamp);
+        assert!(!cfg.shaders.oled_idle_dim);
+        assert_eq!(cfg.shaders.oled_idle_timeout_secs, 120);
+        assert!((cfg.shaders.oled_dim_factor - 0.70).abs() < f32::EPSILON);
+        assert!(!cfg.shaders.ips_sharpen);
+        assert!((cfg.shaders.ips_sharpen_strength - 0.35).abs() < f32::EPSILON);
+        assert_eq!(cfg.runtime.pin_ccd, Some(1));
+        assert_eq!(cfg.runtime.rt_priority, Some(10));
+        assert!(cfg.runtime.mlock);
+
+        // Legacy TOML omitting [shaders] and [runtime] inherits defaults cleanly.
+        let legacy = GwmConfig::from_toml_str("[commands]\nterminal = \"foot\"\n").unwrap();
+        assert_eq!(legacy.shaders, ShaderConfig::default());
+        assert_eq!(legacy.runtime, RuntimeConfig::default());
+
+        // Custom [shaders] and [runtime] parse and roundtrip cleanly.
+        let custom_toml = r"
+[shaders]
+srgb_clamp = false
+oled_idle_dim = true
+oled_idle_timeout_secs = 90
+oled_dim_factor = 0.55
+ips_sharpen = true
+ips_sharpen_strength = 0.45
+
+[runtime]
+pin_ccd = 0
+rt_priority = 15
+mlock = false
+";
+        let parsed = GwmConfig::from_toml_str(custom_toml).unwrap();
+        assert!(!parsed.shaders.srgb_clamp);
+        assert!(parsed.shaders.oled_idle_dim);
+        assert_eq!(parsed.shaders.oled_idle_timeout_secs, 90);
+        assert!((parsed.shaders.oled_dim_factor - 0.55).abs() < 1e-6);
+        assert!(parsed.shaders.ips_sharpen);
+        assert!((parsed.shaders.ips_sharpen_strength - 0.45).abs() < 1e-6);
+        assert_eq!(parsed.runtime.pin_ccd, Some(0));
+        assert_eq!(parsed.runtime.rt_priority, Some(15));
+        assert!(!parsed.runtime.mlock);
+
+        let serialized = parsed.to_toml_string().unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        // Clamping handles out-of-range and non-finite floats.
+        let extreme = ShaderConfig {
+            oled_dim_factor: 0.05,
+            ips_sharpen_strength: 2.5,
+            ..ShaderConfig::default()
+        };
+        assert!((extreme.clamped_oled_dim_factor() - 0.2).abs() < f32::EPSILON);
+        assert!((extreme.clamped_ips_sharpen_strength() - 1.0).abs() < f32::EPSILON);
+
+        let nan_cfg = ShaderConfig {
+            oled_dim_factor: f32::NAN,
+            ips_sharpen_strength: f32::INFINITY,
+            ..ShaderConfig::default()
+        };
+        assert!((nan_cfg.clamped_oled_dim_factor() - 0.70).abs() < f32::EPSILON);
+        assert!((nan_cfg.clamped_ips_sharpen_strength() - 0.35).abs() < f32::EPSILON);
     }
 }

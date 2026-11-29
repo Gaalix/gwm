@@ -2,7 +2,7 @@
 //! layer-shell planes, `xdg_popup` rendering, 1px borders, themed GLES cursor,
 //! IPC calloop integration, and clean shutdown memory flushing.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gwm_core::{LogicalSize, Topology};
 use smithay::backend::renderer::Color32F;
@@ -23,13 +23,17 @@ use crate::config::RuntimeOptions;
 use crate::error::CompositorError;
 use crate::input;
 use crate::ipc;
-use crate::protocols::{layer_shell, pointer_constraints, xwayland};
+use crate::protocols::{layer_shell, pointer_constraints, screencopy, xwayland};
 use crate::render::{self, DEAD_SPACE_CLEAR, GwmRenderElement, RenderCache};
 use crate::state::CompositorState;
 
 /// Fallback throttle for `wl_surface::frame` callbacks on undamaged/empty frames so clients
 /// polling frame callbacks without attaching damage cannot spin in a tight redraw loop.
 const EMPTY_FRAME_CALLBACK_THROTTLE: Duration = Duration::from_millis(16);
+
+/// Maximum wait before delivering throttled `wl_surface::frame` callbacks from `tick_winit_loop`
+/// when the host Wayland compositor withholds `WinitEvent::Redraw` (e.g. occluded host window).
+const OCCLUDED_FRAME_CALLBACK_FALLBACK: Duration = Duration::from_millis(32);
 
 /// Calloop loop data pairing the nested winit graphics backend with [`CompositorState`].
 struct WinitLoopData {
@@ -41,6 +45,14 @@ struct WinitLoopData {
     render_cache: RenderCache,
     /// Reusable frame render-element buffer to avoid per-frame top-level Vec reallocations.
     elements_buf: Vec<GwmRenderElement>,
+    /// Reusable buffer holding pre-rendered per-output post-process shader quads.
+    post_elements_buf: Vec<GwmRenderElement>,
+    /// Last applied OLED idle dimming multiplier to trigger redraws while dimming ramps.
+    last_oled_dim: f32,
+    /// Monotonic timestamp of the last `wl_surface::frame` callback delivery pass.
+    last_frame_callback_at: Instant,
+    /// Monotonic timestamp of the last `WinitEvent::Redraw` (or occluded screencopy fallback).
+    last_redraw_at: Instant,
     /// Tracks whether `backend`'s `EGLSurface` is currently bound as the active draw surface.
     ///
     /// Required on NVIDIA's strict EGL 1.5 implementation where `eglQuerySurface(EGL_BUFFER_AGE_EXT)`
@@ -122,18 +134,25 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
     )?;
     maybe_start_xwayland(options, &state.display_handle, &loop_handle);
 
+    let mut backend = backend;
     let last_window_size = backend.window_size();
     let last_render_scale =
         effective_render_scale(last_window_size, backend.scale_factor(), total_size);
     let damage_tracker = new_damage_tracker(last_window_size, last_render_scale);
+    let mut render_cache = RenderCache::new();
+    render_cache.precompile_shaders(backend.renderer());
     let mut loop_data = WinitLoopData {
         state,
         display,
         backend,
         loop_handle,
         damage_tracker,
-        render_cache: RenderCache::new(),
+        render_cache,
         elements_buf: Vec::with_capacity(64),
+        post_elements_buf: Vec::with_capacity(4),
+        last_oled_dim: 1.0,
+        last_frame_callback_at: Instant::now(),
+        last_redraw_at: Instant::now(),
         surface_current: false,
         last_window_size,
         last_render_scale,
@@ -153,24 +172,7 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
 
     let run_result = event_loop
         .run(Some(Duration::from_millis(16)), &mut loop_data, |data| {
-            data.state.cleanup_dead_windows();
-            layer_shell::cleanup_dead_layers(&mut data.state);
-            data.render_cache.prune(&data.state);
-
-            if data.state.cursor.is_animated() {
-                data.backend.window().request_redraw();
-            }
-
-            if let Err(err) = data.display.dispatch_clients(&mut data.state) {
-                error!(?err, "failed to dispatch wayland clients");
-            }
-            drain_xwayland_selection_sends(data);
-            if let Err(err) = data.display.flush_clients() {
-                error!(?err, "failed to flush wayland clients");
-            }
-            if !data.state.running {
-                loop_signal.stop();
-            }
+            tick_winit_loop(data, &loop_signal);
         })
         .map_err(|err| CompositorError::EventLoop(err.to_string()));
 
@@ -180,6 +182,83 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
 
     info!("gwm nested winit compositor shut down cleanly");
     Ok(())
+}
+
+/// Executes one periodic `calloop` maintenance and Wayland dispatch cycle for `winit`.
+fn tick_winit_loop(
+    data: &mut WinitLoopData,
+    loop_signal: &smithay::reexports::calloop::LoopSignal,
+) {
+    data.state.cleanup_dead_windows();
+    layer_shell::cleanup_dead_layers(&mut data.state);
+    data.render_cache.prune(&data.state);
+
+    let current_dim = data.state.oled_dim_multiplier(Instant::now());
+    let dim_changed = (current_dim - data.last_oled_dim).abs() > 0.002;
+    if dim_changed {
+        data.last_oled_dim = current_dim;
+    }
+    if data.state.cursor.is_animated()
+        || data.state.protocols.screencopy.has_actionable_pending()
+        || dim_changed
+    {
+        data.backend.window().request_redraw();
+    }
+
+    if let Err(err) = data.display.dispatch_clients(&mut data.state) {
+        error!(?err, "failed to dispatch wayland clients");
+    }
+    drain_xwayland_selection_sends(data);
+    let pending = data.state.take_pending_redraw();
+    if !pending.dirty.is_empty() {
+        data.state
+            .protocols
+            .screencopy
+            .record_all_outputs_damaged(&data.state.core.topology);
+    }
+    let has_pending_frames = data
+        .state
+        .desktop
+        .outputs
+        .keys()
+        .any(|output_id| render::has_pending_frame_callbacks(&data.state, output_id));
+    let has_pending_screencopy = data.state.protocols.screencopy.has_actionable_pending();
+    if !pending.dirty.is_empty()
+        || !pending.frame_callbacks.is_empty()
+        || has_pending_frames
+        || has_pending_screencopy
+    {
+        data.backend.window().request_redraw();
+    }
+    if has_pending_frames
+        && data.last_frame_callback_at.elapsed() >= OCCLUDED_FRAME_CALLBACK_FALLBACK
+    {
+        let now = data.state.clock.now();
+        render::send_all_output_frame_callbacks(
+            &data.state,
+            now,
+            Some(EMPTY_FRAME_CALLBACK_THROTTLE),
+        );
+        data.last_frame_callback_at = Instant::now();
+    }
+    if has_pending_screencopy && data.last_redraw_at.elapsed() >= OCCLUDED_FRAME_CALLBACK_FALLBACK {
+        let fulfilled = screencopy::fulfill_all_pending_captures(
+            data.backend.renderer(),
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+        );
+        if fulfilled > 0 {
+            data.surface_current = false;
+            data.last_redraw_at = Instant::now();
+        }
+    }
+    if let Err(err) = data.display.flush_clients() {
+        error!(?err, "failed to flush wayland clients");
+    }
+    if !data.state.running {
+        loop_signal.stop();
+    }
 }
 
 /// Starts `XWayland` in nested `--winit` mode when explicitly enabled via `--xwayland`.
@@ -335,6 +414,20 @@ fn render_frame(data: &mut WinitLoopData) {
         0
     };
 
+    // Pre-render any active per-output GLES post-process shaders (`DP-1` OLED sRGB/idle-dim and
+    // `HDMI-A-1` CAS sharpening) before binding the host `EGLSurface`.
+    render::prepare_combined_canvas_shader_elements(
+        data.backend.renderer(),
+        &mut data.state,
+        &mut data.render_cache,
+        scale,
+        &mut data.elements_buf,
+        &mut data.post_elements_buf,
+    );
+    if !data.post_elements_buf.is_empty() {
+        data.surface_current = false;
+    }
+
     let damage = {
         let Ok((renderer, mut framebuffer)) = data.backend.bind() else {
             warn!("failed to bind winit EGL framebuffer");
@@ -348,6 +441,13 @@ fn render_frame(data: &mut WinitLoopData) {
             scale,
             &mut data.elements_buf,
         );
+        if !data.post_elements_buf.is_empty() {
+            // Prepend opaque per-output post-processed quads in front so shaded outputs display
+            // their real GLES pass while non-shaded outputs and the 1px seam divider stay intact.
+            data.post_elements_buf.append(&mut data.elements_buf);
+            std::mem::swap(&mut data.elements_buf, &mut data.post_elements_buf);
+            data.post_elements_buf.clear();
+        }
 
         match data.damage_tracker.render_output(
             renderer,
@@ -365,10 +465,15 @@ fn render_frame(data: &mut WinitLoopData) {
         }
     };
 
-    // Only submit when `OutputDamageTracker` actually rendered into the backbuffer.
-    // Calling `submit()` when rendering was skipped (`damage == None`) would invoke
-    // `eglSwapBuffers` without `make_current_with_surface`, causing NVIDIA `EGL_BAD_SURFACE`
-    // and repeated EGLSurface recreation until `EGL_BAD_ALLOC`.
+    let presented = submit_winit_frame(data, damage);
+    finish_winit_frame_callbacks_and_screencopy(data, presented);
+}
+
+fn submit_winit_frame(
+    data: &mut WinitLoopData,
+    damage: Option<Vec<smithay::utils::Rectangle<i32, Physical>>>,
+) -> bool {
+    let had_damage = damage.as_ref().is_some_and(|rects| !rects.is_empty());
     let mut presented = false;
     if let Some(damage_rects) = damage.filter(|rects| !rects.is_empty()) {
         match data.backend.submit(Some(&damage_rects)) {
@@ -387,6 +492,30 @@ fn render_frame(data: &mut WinitLoopData) {
         data.surface_current = false;
     }
 
+    if had_damage {
+        data.state
+            .protocols
+            .screencopy
+            .record_all_outputs_damaged(&data.state.core.topology);
+    }
+    presented
+}
+
+fn finish_winit_frame_callbacks_and_screencopy(data: &mut WinitLoopData, presented: bool) {
+    if data.state.protocols.screencopy.has_actionable_pending() {
+        let fulfilled = screencopy::fulfill_all_pending_captures(
+            data.backend.renderer(),
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+        );
+        if fulfilled > 0 {
+            // Offscreen GLES readback binds a surfaceless EGL context; clear `surface_current`
+            // so the next `render_frame` never queries `EGL_BUFFER_AGE_EXT` while unbound.
+            data.surface_current = false;
+        }
+    }
+
     let now = data.state.clock.now();
     let frame_throttle = if presented {
         Some(Duration::ZERO)
@@ -394,6 +523,9 @@ fn render_frame(data: &mut WinitLoopData) {
         Some(EMPTY_FRAME_CALLBACK_THROTTLE)
     };
     render::send_all_output_frame_callbacks(&data.state, now, frame_throttle);
+    let completed_at = Instant::now();
+    data.last_frame_callback_at = completed_at;
+    data.last_redraw_at = completed_at;
 }
 
 fn has_mapped_layers(state: &CompositorState) -> bool {

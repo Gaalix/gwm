@@ -9,26 +9,35 @@
 //! 5. `Layer::Bottom` & `Layer::Background`
 //! 6. Per-output background (`#000000` OLED / `#0D0D10` IPS, plus 1px seam divider in combined canvas)
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gwm_core::{
-    LogicalPoint, LogicalRect, MonitorRole, OutputId, Topology, WindowArena, WindowId, WindowMode,
+    LogicalPoint, LogicalRect, MonitorRole, OutputId, SsdLayout, Topology, WindowArena, WindowId,
+    WindowMode,
 };
 use slotmap::SecondaryMap;
+use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+};
 use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::utils::CommitCounter;
-use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{send_frames_surface_tree, with_surfaces_surface_tree};
+use smithay::desktop::{PopupManager, WindowSurface, layer_map_for_output};
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::{SurfaceAttributes, SurfaceData};
 use smithay::wayland::shell::wlr_layer::Layer;
 
-use crate::state::{CompositorState, SPLIT_GAP_PX};
+use crate::decorations::{DecorationRenderCache, RoundedSurfaceElement};
+use crate::shaders::{
+    OutputShaderPass, OutputShaderPipeline, PostProcessElement, resolve_output_shader_pass,
+};
+use crate::state::CompositorState;
 
 /// True black OLED canvas (`#000000`) for `DP-1`.
 pub(crate) const OLED_PRIMARY_BG: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -50,18 +59,25 @@ smithay::render_elements! {
     /// and `OutputDamageTracker`.
     pub(crate) GwmRenderElement<=GlesRenderer>;
     Surface = WaylandSurfaceRenderElement<GlesRenderer>,
+    RoundedSurface = RoundedSurfaceElement,
     Cursor = MemoryRenderBufferRenderElement<GlesRenderer>,
+    RoundedBorder = PixelShaderElement,
+    PostProcess = PostProcessElement,
     Solid = SolidColorRenderElement,
 }
 
-/// Stable element [`Id`] cache persisted across frames so `OutputDamageTracker`
-/// never incurs spurious full-frame damage from regenerated IDs.
+/// Stable element [`Id`], decoration, and per-output shader cache persisted across frames so
+/// `OutputDamageTracker` never incurs spurious full-frame damage from regenerated IDs.
 pub(crate) struct RenderCache {
     primary_bg: Id,
     secondary_bg: Id,
     seam_divider: Id,
-    /// Stable `[top, bottom, left, right]` border IDs per mapped window.
+    /// Stable `[top, bottom, left, right]` fallback border IDs per mapped window.
     window_borders: SecondaryMap<WindowId, [Id; 4]>,
+    /// Cached Obsidian SSD titlebar buffers and lazily compiled rounded-corner GLES shaders.
+    decorations: DecorationRenderCache,
+    /// Compiled per-output GLES post-process shaders (`DP-1` OLED + `HDMI-A-1` CAS) and cached FBOs.
+    pub(crate) shaders: OutputShaderPipeline,
 }
 
 impl Default for RenderCache {
@@ -71,20 +87,31 @@ impl Default for RenderCache {
 }
 
 impl RenderCache {
-    /// Creates a fresh render ID cache.
+    /// Creates a fresh render ID, decoration, and shader cache.
     pub(crate) fn new() -> Self {
         Self {
             primary_bg: Id::new(),
             secondary_bg: Id::new(),
             seam_divider: Id::new(),
             window_borders: SecondaryMap::new(),
+            decorations: DecorationRenderCache::new(),
+            shaders: OutputShaderPipeline::new(),
         }
     }
 
-    /// Prunes border IDs belonging to windows that are no longer mapped.
+    /// Eagerly compiles all per-output GLES post-process shaders once at renderer startup.
+    pub(crate) fn precompile_shaders(&mut self, renderer: &mut GlesRenderer) {
+        self.shaders.precompile(renderer);
+    }
+
+    /// Prunes border IDs, cached decoration buffers, and stale offscreen shader targets.
     pub(crate) fn prune(&mut self, state: &CompositorState) {
         self.window_borders
             .retain(|window_id, _| state.desktop.windows.contains_key(window_id));
+        self.decorations
+            .prune(|window_id| state.desktop.windows.contains_key(window_id));
+        self.shaders
+            .prune(|output_id| state.core.topology.get(output_id).is_some());
     }
 
     fn border_ids_for(&mut self, window_id: WindowId) -> [Id; 4] {
@@ -203,12 +230,50 @@ pub(crate) fn should_draw_border(
     )
 }
 
-/// Builds the 6-layer render-element list for a single physical output (`output_id`),
-/// translating all global logical coordinates into output-local space (`-output_origin`).
+/// Resolves which [`OutputShaderPass`] applies to `output_id` at `now`.
+#[must_use]
+pub(crate) fn output_shader_pass(
+    state: &CompositorState,
+    output_id: OutputId,
+    now: Instant,
+    direct_scanout_bypass: bool,
+) -> OutputShaderPass {
+    let Some(role) = state
+        .core
+        .topology
+        .get(output_id)
+        .map(|record| record.spec.role)
+    else {
+        return OutputShaderPass::None;
+    };
+    let shaders = state.shader_state();
+    let dim_multiplier = state.oled_dim_multiplier(now);
+    resolve_output_shader_pass(role, shaders, dim_multiplier, direct_scanout_bypass)
+}
+
+/// Returns `true` when `pointer` belongs strictly to `output_id` in `topology`.
+///
+/// Because `DP-1` (`2560x1440`) and `HDMI-A-1` (`1920x1080` at `y = 180`) use proportional seam
+/// warping (`Topology::map_cursor_move`), the cursor must render ONLY on its single owning output
+/// so an un-warped ghost cursor never bleeds onto the adjacent monitor before crossing the seam.
+#[must_use]
+pub(crate) fn cursor_belongs_to_output(
+    topology: &Topology,
+    pointer: LogicalPoint,
+    output_id: OutputId,
+) -> bool {
+    topology
+        .output_at(pointer)
+        .is_some_and(|(id, _)| id == output_id)
+}
+
+/// Builds the raw 6-layer render-element list for a single physical output (`output_id`),
+/// translating all global logical coordinates into output-local space (`-output_origin`) without
+/// running any offscreen post-process pass.
 ///
 /// Clears and reuses `elements` to avoid top-level per-frame heap allocations on the
-/// 240 Hz hot path. Intended for per-CRTC `DrmCompositor` rendering in `backend/udev.rs`.
-pub(crate) fn build_output_elements(
+/// 240 Hz hot path.
+pub(crate) fn build_raw_output_elements(
     renderer: &mut GlesRenderer,
     state: &mut CompositorState,
     cache: &mut RenderCache,
@@ -233,8 +298,8 @@ pub(crate) fn build_output_elements(
     let output_origin = Point::<i32, Logical>::new(output_bounds.x, output_bounds.y);
     let elapsed_ms = clock_elapsed_ms(state);
 
-    // 1. Cursor (only when near or inside this output).
-    if pointer_near_output(state.pointer_location, output_bounds, CURSOR_SEAM_MARGIN_PX) {
+    // 1. Cursor (strictly on its owning output — never bleed an un-warped cursor across the seam).
+    if cursor_belongs_to_output(&state.core.topology, state.pointer_location, output_id) {
         let pointer_local = global_point_f64_to_output_local(state.pointer_location, output_origin);
         state
             .cursor
@@ -261,7 +326,7 @@ pub(crate) fn build_output_elements(
         elements,
     );
 
-    // 4. Mapped windows (+ popups + 1px #1E1E2E borders) intersecting or owned by this output.
+    // 4. Mapped windows (+ popups + SSD titlebars + rounded borders) intersecting/owned by output.
     push_window_elements(
         renderer,
         state,
@@ -289,10 +354,94 @@ pub(crate) fn build_output_elements(
         Layer::Background,
         elements,
     );
+}
 
-    // 6. Per-output background (`#000000` OLED / `#0D0D10` IPS) is supplied directly as
-    //    `DrmCompositor::render_frame`'s `clear_color` via `background_color_for_role(role)`,
-    //    avoiding a redundant full-screen solid-color fill pass on every damaged frame.
+/// Builds the render-element list for `output_id`, applying any active per-output GLES
+/// post-process shader (`DP-1` OLED sRGB/idle-dim or `HDMI-A-1` CAS sharpening).
+///
+/// Consumed directly by `protocols/screencopy.rs` so screenshots reflect active output shaders.
+pub(crate) fn build_output_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut CompositorState,
+    cache: &mut RenderCache,
+    output_id: OutputId,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    build_raw_output_elements(renderer, state, cache, output_id, scale, elements);
+
+    let pass = output_shader_pass(state, output_id, Instant::now(), false);
+    if matches!(pass, OutputShaderPass::None) {
+        return;
+    }
+
+    let Some((bounds, role)) = state
+        .core
+        .topology
+        .get(output_id)
+        .map(|record| (record.spec.logical_bounds, record.spec.role))
+    else {
+        return;
+    };
+    let dest_local = Rectangle::<i32, Logical>::new((0, 0).into(), (bounds.w, bounds.h).into());
+    let clear_color = Color32F::from(background_color_for_role(role));
+    if let Some(post_elem) = cache.shaders.render_output_pass(
+        renderer,
+        output_id,
+        dest_local,
+        scale,
+        clear_color,
+        elements,
+        pass,
+    ) {
+        elements.clear();
+        elements.push(GwmRenderElement::PostProcess(post_elem));
+    }
+}
+
+/// Pre-renders any active per-output GLES post-process shaders for the nested `winit` combined
+/// canvas into `out_post_elements` (must be called OUTSIDE `backend.bind()` so offscreen FBO
+/// binding never clobbers the host `EGLSurface` buffer age).
+pub(crate) fn prepare_combined_canvas_shader_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut CompositorState,
+    cache: &mut RenderCache,
+    scale: Scale<f64>,
+    scratch_elements: &mut Vec<GwmRenderElement>,
+    out_post_elements: &mut Vec<GwmRenderElement>,
+) {
+    out_post_elements.clear();
+    let now = Instant::now();
+    let outputs: Vec<(OutputId, LogicalRect, MonitorRole)> = state
+        .core
+        .topology
+        .iter()
+        .map(|(id, record)| (id, record.spec.logical_bounds, record.spec.role))
+        .collect();
+
+    for (output_id, bounds, role) in outputs {
+        let pass = output_shader_pass(state, output_id, now, false);
+        if matches!(pass, OutputShaderPass::None) {
+            continue;
+        }
+        build_raw_output_elements(renderer, state, cache, output_id, scale, scratch_elements);
+        let dest_canvas = Rectangle::<i32, Logical>::new(
+            (bounds.x, bounds.y).into(),
+            (bounds.w, bounds.h).into(),
+        );
+        let clear_color = Color32F::from(background_color_for_role(role));
+        if let Some(post_elem) = cache.shaders.render_output_pass(
+            renderer,
+            output_id,
+            dest_canvas,
+            scale,
+            clear_color,
+            scratch_elements,
+            pass,
+        ) {
+            out_post_elements.push(GwmRenderElement::PostProcess(post_elem));
+        }
+    }
 }
 
 /// Builds the 6-layer render-element list for the combined multi-output logical canvas
@@ -404,7 +553,12 @@ pub(crate) fn send_output_frame_callbacks(
     };
 
     for window in state.desktop.space.elements() {
-        let on_output = window_belongs_to_or_intersects(state, window, output_id, output_bounds);
+        if CompositorState::window_id_of(window)
+            .is_some_and(|window_id| state.is_window_minimized(window_id))
+        {
+            continue;
+        }
+        let on_output = window_visible_on_output(state, window, output_id, output_bounds);
         if on_output {
             window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
         }
@@ -416,7 +570,7 @@ pub(crate) fn send_output_frame_callbacks(
     }
 
     if let Some(cursor_surface) = state.cursor.active_surface()
-        && pointer_near_output(state.pointer_location, output_bounds, CURSOR_SEAM_MARGIN_PX)
+        && cursor_belongs_to_output(&state.core.topology, state.pointer_location, output_id)
     {
         send_frames_surface_tree(cursor_surface, output, time, throttle, |_, _| {
             Some(output.clone())
@@ -452,7 +606,12 @@ pub(crate) fn has_pending_frame_callbacks(state: &CompositorState, output_id: Ou
     };
 
     for window in state.desktop.space.elements() {
-        if window_belongs_to_or_intersects(state, window, output_id, output_bounds) {
+        if CompositorState::window_id_of(window)
+            .is_some_and(|window_id| state.is_window_minimized(window_id))
+        {
+            continue;
+        }
+        if window_visible_on_output(state, window, output_id, output_bounds) {
             let mut has_pending = false;
             window.with_surfaces(|_surface, states| {
                 if !has_pending && surface_data_has_frame_callbacks(states) {
@@ -479,7 +638,7 @@ pub(crate) fn has_pending_frame_callbacks(state: &CompositorState, output_id: Ou
     }
 
     if let Some(cursor_surface) = state.cursor.active_surface()
-        && pointer_near_output(state.pointer_location, output_bounds, CURSOR_SEAM_MARGIN_PX)
+        && cursor_belongs_to_output(&state.core.topology, state.pointer_location, output_id)
     {
         let mut has_pending = false;
         with_surfaces_surface_tree(cursor_surface, |_surface, states| {
@@ -535,13 +694,41 @@ fn push_single_output_layer_elements(
     elements: &mut Vec<GwmRenderElement>,
 ) {
     let map = layer_map_for_output(output);
+    // Pass 1: emit all `xdg_popup` trees belonging to layers on this plane first (frontmost)
+    // so popups parented to an earlier layer (e.g. `gwm-bar`) always render above sibling
+    // surfaces mapped later on the same plane (e.g. `gwm-dismiss-scrim`).
+    for layer_surface in map.layers_on(layer_kind).rev() {
+        let Some(geo) = map.layer_geometry(layer_surface) else {
+            continue;
+        };
+        let layer_loc = (offset + geo.loc).to_physical_precise_round(scale);
+        for (popup, popup_offset) in PopupManager::popups_for_surface(layer_surface.wl_surface()) {
+            let popup_rel = (popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
+            let popup_elements: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+                renderer,
+                popup.wl_surface(),
+                layer_loc + popup_rel,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            elements.extend(popup_elements);
+        }
+    }
+    // Pass 2: emit the layer surfaces themselves behind all popups on this plane.
     for layer_surface in map.layers_on(layer_kind).rev() {
         let Some(geo) = map.layer_geometry(layer_surface) else {
             continue;
         };
         let render_loc = (offset + geo.loc).to_physical_precise_round(scale);
-        let layer_elements: Vec<GwmRenderElement> =
-            layer_surface.render_elements(renderer, render_loc, scale, 1.0);
+        let layer_elements: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+            renderer,
+            layer_surface.wl_surface(),
+            render_loc,
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
         elements.extend(layer_elements);
     }
 }
@@ -560,58 +747,339 @@ fn push_window_elements(
         let Some(loc) = state.desktop.space.element_location(window) else {
             continue;
         };
+
+        let Some(window_id) = CompositorState::window_id_of(window) else {
+            // Unmanaged X11 override-redirect popup/tooltip: render directly without clipping.
+            if let Some((_, output_bounds)) = output_filter
+                && !window_bbox_intersects_output(state, window, output_bounds)
+            {
+                continue;
+            }
+            let local_loc = global_to_output_local(loc, output_origin);
+            let win_geo = window.geometry();
+            let render_loc = (local_loc - win_geo.loc).to_physical_precise_round(scale);
+            let win_elements: Vec<GwmRenderElement> =
+                window.render_elements(renderer, render_loc, scale, 1.0);
+            elements.extend(win_elements);
+            continue;
+        };
+
+        let Some(info) = state.window_decoration_info(window_id) else {
+            continue;
+        };
+        if info.minimized {
+            continue;
+        }
+
         if let Some((output_id, output_bounds)) = output_filter
-            && !window_belongs_to_or_intersects(state, window, output_id, output_bounds)
+            && !managed_window_visible_on_output(
+                state,
+                window,
+                window_id,
+                info.outer_rect,
+                output_id,
+                output_bounds,
+            )
         {
             continue;
         }
 
+        let layout = SsdLayout::compute(info.outer_rect, info.has_ssd, info.mode);
         let local_loc = global_to_output_local(loc, output_origin);
         let win_geo = window.geometry();
         let render_loc = (local_loc - win_geo.loc).to_physical_precise_round(scale);
-        let win_elements: Vec<GwmRenderElement> =
-            window.render_elements(renderer, render_loc, scale, 1.0);
-        elements.extend(win_elements);
+        let outer_local = Rectangle::new(
+            global_to_output_local(
+                Point::new(layout.outer_rect.x, layout.outer_rect.y),
+                output_origin,
+            ),
+            Size::new(layout.outer_rect.w, layout.outer_rect.h),
+        );
 
-        if let Some(window_id) = CompositorState::window_id_of(window)
-            && state.should_draw_window_border(window_id)
-        {
-            let frame_size = if win_geo.size.w > 0 && win_geo.size.h > 0 {
-                win_geo.size
-            } else if let Some(record) = state.core.windows.get(window_id)
-                && let Some(output_record) = state.core.topology.get(record.output)
-            {
-                let eff = record.effective_rect_on(output_record, SPLIT_GAP_PX);
-                Size::new(eff.w, eff.h)
-            } else {
-                continue;
-            };
-            push_window_border_elements(
-                cache.border_ids_for(window_id),
-                local_loc,
-                frame_size,
+        // 1. Window popups (strictly frontmost and UNCLIPPED so menus/tooltips extend freely).
+        push_window_popup_elements(renderer, window, render_loc, scale, elements);
+
+        // 2. Perimeter-only anti-aliased `1px` rounded hairline border on floating/snapped windows
+        //    (zero overdraw across the window interior).
+        if state.should_draw_window_border(window_id) {
+            push_managed_window_border(
+                renderer,
+                cache,
+                BorderDrawSpec {
+                    window_id,
+                    outer_local,
+                    corner_radius: layout.corner_radius,
+                    focused: info.is_focused,
+                },
                 scale,
                 elements,
             );
         }
+
+        // 3. Cached Obsidian SSD titlebar (when `has_ssd && mode != Fullscreen`).
+        if let Some(tb_rect) = layout.titlebar_rect {
+            let tb_local = global_to_output_local(Point::new(tb_rect.x, tb_rect.y), output_origin);
+            if let Some(tb_elem) = cache.decorations.titlebar_element(
+                renderer,
+                window_id,
+                tb_local,
+                tb_rect.w,
+                info.title,
+                info.is_focused,
+                matches!(info.mode, WindowMode::Maximized),
+                layout.corner_radius,
+                info.hovered_button,
+                scale,
+            ) {
+                elements.push(GwmRenderElement::Cursor(tb_elem));
+            }
+        }
+
+        // 4. Window surface tree (clipped to smooth rounded corners when `corner_radius > 0`).
+        push_window_surface_elements(
+            renderer,
+            cache,
+            window,
+            render_loc,
+            output_origin,
+            layout,
+            scale,
+            elements,
+        );
     }
 }
 
-fn window_belongs_to_or_intersects(
+#[derive(Copy, Clone)]
+struct BorderDrawSpec {
+    window_id: WindowId,
+    outer_local: Rectangle<i32, Logical>,
+    corner_radius: i32,
+    focused: bool,
+}
+
+fn push_managed_window_border(
+    renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
+    spec: BorderDrawSpec,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    if let Some(pieces) = cache.decorations.rounded_border_pieces(
+        renderer,
+        spec.window_id,
+        spec.outer_local,
+        spec.corner_radius,
+        spec.focused,
+        scale,
+    ) {
+        elements.push(GwmRenderElement::RoundedBorder(pieces.top_cap));
+        if let Some(bottom_cap) = pieces.bottom_cap {
+            elements.push(GwmRenderElement::RoundedBorder(bottom_cap));
+        }
+        for side in pieces.sides.into_iter().flatten() {
+            elements.push(GwmRenderElement::Solid(side));
+        }
+    } else {
+        push_window_border_elements(
+            cache.border_ids_for(spec.window_id),
+            spec.outer_local.loc,
+            spec.outer_local.size,
+            scale,
+            elements,
+        );
+    }
+}
+
+/// Emits unclipped `xdg_popup` render elements belonging to a Wayland `window`.
+fn push_window_popup_elements(
+    renderer: &mut GlesRenderer,
+    window: &smithay::desktop::Window,
+    render_loc: Point<i32, smithay::utils::Physical>,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    let WindowSurface::Wayland(toplevel) = window.underlying_surface() else {
+        return;
+    };
+    let root = toplevel.wl_surface();
+    let geo_loc = window.geometry().loc;
+    for (popup, popup_offset) in PopupManager::popups_for_surface(root) {
+        let offset =
+            (geo_loc + popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
+        let popup_elems: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
+            render_loc + offset,
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+        elements.extend(popup_elems);
+    }
+}
+
+/// Emits a managed window's surface tree, wrapping each surface element in
+/// [`RoundedSurfaceElement`] whenever `layout.corner_radius > 0` so floating/snapped SSD and
+/// CSD windows share unbroken anti-aliased `10px` rounded corners.
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+fn push_window_surface_elements(
+    renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
+    window: &smithay::desktop::Window,
+    render_loc: Point<i32, smithay::utils::Physical>,
+    output_origin: Point<i32, Logical>,
+    layout: SsdLayout,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    let raw_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+        match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => render_elements_from_surface_tree(
+                renderer,
+                toplevel.wl_surface(),
+                render_loc,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ),
+            WindowSurface::X11(x11) => {
+                AsRenderElements::render_elements(x11, renderer, render_loc, scale, 1.0)
+            }
+        };
+
+    if layout.corner_radius > 0
+        && let Some(program) = cache.decorations.rounded_clip_program(renderer)
+    {
+        let content_local = Rectangle::new(
+            global_to_output_local(
+                Point::new(layout.content_rect.x, layout.content_rect.y),
+                output_origin,
+            ),
+            Size::new(layout.content_rect.w, layout.content_rect.h),
+        );
+        let clip_phys = content_local.to_physical_precise_round(scale);
+        let radius_phys = (f64::from(layout.corner_radius) * scale.x) as f32;
+        let top_radius = if layout.titlebar_rect.is_some() {
+            0.0
+        } else {
+            radius_phys
+        };
+
+        for elem in raw_elements {
+            elements.push(GwmRenderElement::RoundedSurface(
+                RoundedSurfaceElement::new(
+                    elem,
+                    program.clone(),
+                    clip_phys,
+                    top_radius,
+                    radius_phys,
+                ),
+            ));
+        }
+        return;
+    }
+
+    for elem in raw_elements {
+        elements.push(GwmRenderElement::Surface(elem));
+    }
+}
+
+/// Returns `true` when a managed window (`window_id`, owned by `owner_output`) should be
+/// rendered (and receive frame callbacks) on `target_output`.
+///
+/// Non-dragged windows belong strictly to their owning `owner_output` so transient stale
+/// buffers during maximize/unmaximize/resize on `DP-1` (e.g. a `2560x1440` buffer whose
+/// `Space` origin already moved to floating `x = 1500`) never flash onto `HDMI-A-1`.
+/// Only the single window currently undergoing an interactive move grab
+/// (`active_drag_window == Some(window_id)`) is allowed to straddle across outputs.
+#[must_use]
+pub(crate) fn should_render_window_on_output(
+    window_id: WindowId,
+    owner_output: OutputId,
+    active_drag_window: Option<WindowId>,
+    target_output: OutputId,
+    window_rect_intersects_target: bool,
+) -> bool {
+    if owner_output == target_output {
+        return true;
+    }
+    active_drag_window == Some(window_id) && window_rect_intersects_target
+}
+
+fn managed_window_visible_on_output(
+    state: &CompositorState,
+    window: &smithay::desktop::Window,
+    window_id: WindowId,
+    outer_rect: LogicalRect,
+    output_id: OutputId,
+    output_bounds: LogicalRect,
+) -> bool {
+    let Some(owner_output) = state
+        .core
+        .windows
+        .get(window_id)
+        .map(|record| record.output)
+    else {
+        return false;
+    };
+    let active_drag = state.active_drag_window();
+    let intersects_target = active_drag == Some(window_id) && {
+        let outer_global = Rectangle::new(
+            Point::new(
+                outer_rect.x - WINDOW_BORDER_PX,
+                outer_rect.y - WINDOW_BORDER_PX,
+            ),
+            Size::new(
+                outer_rect.w + 2 * WINDOW_BORDER_PX,
+                outer_rect.h + 2 * WINDOW_BORDER_PX,
+            ),
+        );
+        rect_intersects_output(outer_global, output_bounds)
+            || window_bbox_intersects_output(state, window, output_bounds)
+    };
+    should_render_window_on_output(
+        window_id,
+        owner_output,
+        active_drag,
+        output_id,
+        intersects_target,
+    )
+}
+
+fn window_visible_on_output(
     state: &CompositorState,
     window: &smithay::desktop::Window,
     output_id: OutputId,
     output_bounds: LogicalRect,
 ) -> bool {
-    if let Some(window_id) = CompositorState::window_id_of(window)
-        && state
+    if let Some(window_id) = CompositorState::window_id_of(window) {
+        let Some(owner_output) = state
             .core
             .windows
             .get(window_id)
-            .is_some_and(|record| record.output == output_id)
-    {
-        return true;
+            .map(|record| record.output)
+        else {
+            return false;
+        };
+        let active_drag = state.active_drag_window();
+        let intersects_target = active_drag == Some(window_id)
+            && window_bbox_intersects_output(state, window, output_bounds);
+        return should_render_window_on_output(
+            window_id,
+            owner_output,
+            active_drag,
+            output_id,
+            intersects_target,
+        );
     }
+    window_bbox_intersects_output(state, window, output_bounds)
+}
+
+fn window_bbox_intersects_output(
+    state: &CompositorState,
+    window: &smithay::desktop::Window,
+    output_bounds: LogicalRect,
+) -> bool {
     let Some(loc) = state.desktop.space.element_location(window) else {
         return false;
     };
@@ -784,6 +1252,7 @@ mod tests {
             mode: WindowMode::Maximized,
             floating_rect: p_rect,
             is_dialog: false,
+            minimized: false,
         });
         assert!(is_solo_maximized_or_fullscreen_on_primary(
             &topology, &windows, solo_max
@@ -817,6 +1286,7 @@ mod tests {
             mode: WindowMode::Snapped(SnapPreset::HalfRight),
             floating_rect: s_rect,
             is_dialog: false,
+            minimized: false,
         });
         assert!(should_draw_border(&topology, &windows, sec_win));
         windows.get_mut(sec_win).unwrap().mode = WindowMode::Maximized;
@@ -836,5 +1306,120 @@ mod tests {
             background_color_for_role(MonitorRole::Secondary),
             IPS_SECONDARY_BG
         );
+    }
+
+    #[test]
+    fn cursor_belongs_to_single_owning_output_without_seam_ghosting() {
+        let topology = Topology::hardware_default();
+        let (primary_id, _) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, _) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+
+        // 1px left of seam on DP-1 belongs ONLY to DP-1 (never bleeds an un-warped cursor onto HDMI-A-1).
+        let dp1_near_seam = LogicalPoint::new(2559.0, 200.0);
+        assert!(cursor_belongs_to_output(
+            &topology,
+            dp1_near_seam,
+            primary_id
+        ));
+        assert!(!cursor_belongs_to_output(
+            &topology,
+            dp1_near_seam,
+            secondary_id
+        ));
+
+        // 1px right of seam on HDMI-A-1 belongs ONLY to HDMI-A-1.
+        let hdmi_near_seam = LogicalPoint::new(2560.5, 330.0);
+        assert!(!cursor_belongs_to_output(
+            &topology,
+            hdmi_near_seam,
+            primary_id
+        ));
+        assert!(cursor_belongs_to_output(
+            &topology,
+            hdmi_near_seam,
+            secondary_id
+        ));
+    }
+
+    #[test]
+    fn should_render_window_on_output_blocks_overhanging_non_dragged_window_and_allows_active_drag()
+    {
+        let topology = Topology::hardware_default();
+        let (primary_id, primary) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, secondary) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+        let p_bounds = primary.spec.logical_bounds;
+        let s_bounds = secondary.spec.logical_bounds;
+
+        let mut windows = WindowArena::new();
+        let dp_win = windows.insert(WindowRecord {
+            app_id: Some(String::from("com.mitchellh.ghostty")),
+            title: None,
+            output: primary_id,
+            mode: WindowMode::Floating(LogicalRect::new(1500, 300, 1000, 800)),
+            floating_rect: LogicalRect::new(1500, 300, 1000, 800),
+            is_dialog: false,
+            minimized: false,
+        });
+        let other_win = windows.insert(WindowRecord {
+            app_id: Some(String::from("firefox")),
+            title: None,
+            output: primary_id,
+            mode: WindowMode::Floating(LogicalRect::new(100, 100, 800, 600)),
+            floating_rect: LogicalRect::new(100, 100, 800, 600),
+            is_dialog: false,
+            minimized: false,
+        });
+
+        // Simulate unmaximizing a 2560x1440 DP-1 window to x = 1500 while its stale committed
+        // buffer is still 2560x1440 (`1500..4060`, spilling 1500px right into HDMI-A-1!).
+        let stale_overhanging_bbox =
+            Rectangle::new(Point::new(1500, 300), Size::new(p_bounds.w, p_bounds.h));
+        assert!(rect_intersects_output(stale_overhanging_bbox, s_bounds));
+
+        // 1. Non-dragged DP-1 window MUST render on DP-1 and MUST NEVER render on HDMI-A-1,
+        //    even when its stale buffer bbox intersects HDMI-A-1!
+        assert!(should_render_window_on_output(
+            dp_win, primary_id, None, primary_id, true
+        ));
+        assert!(!should_render_window_on_output(
+            dp_win,
+            primary_id,
+            None,
+            secondary_id,
+            rect_intersects_output(stale_overhanging_bbox, s_bounds)
+        ));
+
+        // 2. Dragging a *different* window still does not allow `dp_win` onto HDMI-A-1.
+        assert!(!should_render_window_on_output(
+            dp_win,
+            primary_id,
+            Some(other_win),
+            secondary_id,
+            true
+        ));
+
+        // 3. Actively dragging `dp_win` across the seam renders on BOTH DP-1 and HDMI-A-1
+        //    while straddling, and excludes HDMI-A-1 when not intersecting it.
+        assert!(should_render_window_on_output(
+            dp_win,
+            primary_id,
+            Some(dp_win),
+            primary_id,
+            true
+        ));
+        assert!(should_render_window_on_output(
+            dp_win,
+            primary_id,
+            Some(dp_win),
+            secondary_id,
+            true
+        ));
+        assert!(!should_render_window_on_output(
+            dp_win,
+            primary_id,
+            Some(dp_win),
+            secondary_id,
+            false
+        ));
     }
 }

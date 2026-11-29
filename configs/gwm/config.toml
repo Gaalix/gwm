@@ -1,17 +1,22 @@
-# Reference gwm configuration (in-repo bring-up config — never touches ~/.config/).
-# Nested dev : gwm --winit --config configs/gwm/config.toml
+# Reference gwm configuration (in-repo config — never touches ~/.config/).
+# Nested dev : ./configs/scripts/dev-session.sh
 # Native TTY3: ./configs/scripts/tty3-session.sh
 
 # Background shell services launched when --autostart is enabled (or in native TTY sessions).
+# Export Wayland/XDG/Qt/cursor env to systemd & D-Bus first (fast non-blocking one-shot),
+# then start Quickshell first among daemons so StatusNotifierWatcher is registered before Electron/CEF apps.
 autostart = [
-  "waybar -c configs/waybar/config.jsonc -s configs/waybar/style.css",
-  "mako -c configs/mako/config",
+  "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS QT_QPA_PLATFORMTHEME XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH",
+  "quickshell -p /run/media/gal-borinc/Second/projects/gwm/configs/quickshell/shell.qml",
+  "wl-paste --type text --watch cliphist store",
+  "wl-paste --type image --watch cliphist store",
 ]
 
 [commands]
+# Legacy launcher/palette fields retained for backward compatibility; Phase 4A uses Quickshell overlays.
 launcher = "fuzzel --config configs/fuzzel/fuzzel.ini"
 palette = "configs/scripts/gwm-palette.sh"
-terminal = "foot"
+terminal = "ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config"
 
 # ---------------------------------------------------------------------------
 # Input (libinput pointer & XKB keyboard — live-reloadable via Super+Shift+R)
@@ -33,34 +38,72 @@ terminal = "foot"
 # dpms_timeout_secs = 600       # seconds of inactivity before DPMS sleep (default: unset/off)
 
 # ---------------------------------------------------------------------------
-# Keybindings (matches GwmConfig::default() out-of-the-box)
+# Per-Output OLED & IPS GLES Shaders (live-toggleable via gwmctl & Quickshell)
+# ---------------------------------------------------------------------------
+[shaders]
+srgb_clamp = true               # DP-1 OLED sRGB gamut clamp (bypassed on direct scanout)
+oled_idle_dim = false           # DP-1 smooth OLED idle brightness attenuation
+oled_idle_timeout_secs = 120    # inactivity seconds before dimming begins
+oled_dim_factor = 0.70          # target dimmed brightness multiplier (0.20..1.00)
+ips_sharpen = false             # HDMI-A-1 subtle CAS sharpening pass
+ips_sharpen_strength = 0.35     # sharpening intensity (0.00..1.00)
+
+# ---------------------------------------------------------------------------
+# Dual-CCD RT Runtime Hardening (Ryzen 9 7900X: CCD 1 compositor, CCD 0 games)
+# ---------------------------------------------------------------------------
+[runtime]
+pin_ccd = 1                     # pin compositor thread to CCD 1 (non-fatal if single-CCD)
+rt_priority = 10                # SCHED_RR RT priority when CAP_SYS_NICE is granted
+mlock = true                    # lock compositor RSS in RAM (graceful fallback if denied)
+
+# ---------------------------------------------------------------------------
+# Keybindings (Phase 4A — matches GwmConfig::default() out-of-the-box)
 # ---------------------------------------------------------------------------
 
+# Quickshell Overlays & Command Palette HUD
 [[keybindings]]
 modifiers = ["super"]
 key = "Space"
-action = "spawn_launcher"
+action = { toggle_overlay = { overlay = "command_palette" } }
 
 [[keybindings]]
 modifiers = ["super", "shift"]
 key = "Space"
-action = "spawn_palette"
+action = { toggle_overlay = { overlay = "command_palette", mode = "actions" } }
 
+[[keybindings]]
+modifiers = ["super"]
+key = "v"
+action = { toggle_overlay = { overlay = "clipboard" } }
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "e"
+action = { toggle_overlay = { overlay = "power_menu" } }
+
+# Terminal & File Manager
 [[keybindings]]
 modifiers = ["super"]
 key = "Return"
 action = "spawn_terminal"
 
 [[keybindings]]
+modifiers = ["super"]
+key = "e"
+action = { spawn = "dolphin" }
+
+# Hold-Alt Window Switcher
+[[keybindings]]
 modifiers = ["alt"]
 key = "Tab"
-action = "focus_next"
+action = "switcher_next"
 
 [[keybindings]]
 modifiers = ["alt", "shift"]
 key = "Tab"
-action = "focus_prev"
+action = "switcher_prev"
 
+# Asymmetric Dual-Monitor Window Management
 [[keybindings]]
 modifiers = ["super"]
 key = "s"
@@ -85,6 +128,36 @@ action = "toggle_maximize"
 modifiers = ["super"]
 key = "f"
 action = "toggle_fullscreen"
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Left"
+action = { snap = "half_left" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Right"
+action = { snap = "half_right" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Up"
+action = { snap = "top_half" }
+
+[[keybindings]]
+modifiers = ["super"]
+key = "Down"
+action = { snap = "bottom_half" }
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "Left"
+action = { snap = "dev_split_left" }
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "Right"
+action = { snap = "dev_split_right" }
 
 [[keybindings]]
 modifiers = ["super"]
@@ -121,6 +194,48 @@ modifiers = ["super", "shift"]
 key = "r"
 action = "reload_config"
 
+# Hardware Volume & Media Keys (with Gaming-Guarded OSD)
+[[keybindings]]
+modifiers = []
+key = "XF86AudioRaiseVolume"
+action = "audio_raise"
+
+[[keybindings]]
+modifiers = []
+key = "XF86AudioLowerVolume"
+action = "audio_lower"
+
+[[keybindings]]
+modifiers = []
+key = "XF86AudioMute"
+action = "audio_mute"
+
+[[keybindings]]
+modifiers = []
+key = "XF86AudioPlay"
+action = "media_play_pause"
+
+[[keybindings]]
+modifiers = []
+key = "XF86AudioNext"
+action = "media_next"
+
+[[keybindings]]
+modifiers = []
+key = "XF86AudioPrev"
+action = "media_prev"
+
+# Screenshots (wlr-screencopy + grim/slurp)
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "s"
+action = "screenshot_region"
+
+[[keybindings]]
+modifiers = []
+key = "Print"
+action = "screenshot_output"
+
 # Optional manual DPMS sleep/wake toggle:
 # [[keybindings]]
 # modifiers = ["super", "shift"]
@@ -133,24 +248,24 @@ action = "reload_config"
 #   remember = true            : initial seed only; subsequent edits persist
 # ---------------------------------------------------------------------------
 
-# Always-on Mission Control comms pinned to secondary IPS (HDMI-A-1)
+# Secondary IPS (HDMI-A-1) comms/media initial seeds (user moves/resizes are remembered afterward)
 [[window_rules]]
 app_id = "discord"
 output = "HDMI-A-1"
 mode = "maximized"
-remember = false
+remember = true
 
 [[window_rules]]
 app_id = "Slack"
 output = "HDMI-A-1"
 mode = "maximized"
-remember = false
+remember = true
 
 [[window_rules]]
 app_id = "Spotify"
 output = "HDMI-A-1"
 mode = "maximized"
-remember = false
+remember = true
 
 # Picture-in-Picture floats on HDMI-A-1 without cluttering DP-1
 [[window_rules]]

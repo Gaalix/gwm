@@ -4,12 +4,15 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gwm_core::{
     DpmsAction, GwmConfig, IpcEvent, IpcRequest, IpcResponse, KeyAction, LogicalPoint, LogicalRect,
-    LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OutputId, OutputSnapshot,
-    PlacementRequest, SnapPreset, StateSnapshot, Topology, WindowArena, WindowId,
-    WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot, resolve_initial_placement,
+    LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputId, OutputSnapshot,
+    OverlayKind, PlacementRequest, PlacementSource, ShaderState, SnapDropZone, SnapPreset,
+    SsdButton, SsdHit, SsdLayout, StateSnapshot, Topology, WindowArena, WindowId,
+    WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot, WindowSwitcherState,
+    evaluate_drag_snap_on_output, resolve_initial_placement,
 };
 use slotmap::SecondaryMap;
 use smithay::desktop::{LayerSurface, PopupGrab, PopupManager, Space, Window};
@@ -33,6 +36,7 @@ use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{
@@ -52,9 +56,12 @@ use crate::error::CompositorError;
 use crate::ipc::{self, IpcBroadcaster};
 use crate::memory::{self, MemoryWriter};
 use crate::protocols::companion::{self, IdleInhibitTracker};
+use crate::protocols::data_control;
 use crate::protocols::dmabuf::{DmabufFeedbackRegistration, DmabufImportQueue};
 use crate::protocols::drm_syncobj::PendingSyncBlockerQueue;
 use crate::protocols::pointer_constraints;
+use crate::protocols::screencopy::ScreencopyState;
+use crate::protocols::tearing_control::{self, TearingControlState};
 use crate::protocols::xwayland::{self, XWaylandState};
 use crate::render::{
     CURSOR_SEAM_MARGIN_PX, WINDOW_BORDER_PX, pointer_near_output, rect_intersects_output,
@@ -62,8 +69,17 @@ use crate::render::{
 
 /// Canonical 1px split boundary between adjacent snapped windows (0px when maximized).
 pub(crate) const SPLIT_GAP_PX: i32 = 1;
+/// Smooth fade duration (seconds) when OLED idle dimming engages after inactivity.
+const OLED_DIM_RAMP_SECS: f32 = 2.0;
 /// Maximum number of outputs tracked inline in [`OutputSet`] without heap allocation.
 const MAX_TRACKED_OUTPUTS: usize = 8;
+
+/// Live per-output presentation telemetry reported by `backend/udev.rs` (`Milestone 4B.1`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OutputTelemetry {
+    pub(crate) direct_scanout_active: bool,
+    pub(crate) vrr_active: bool,
+}
 
 /// Zero-allocation fixed-capacity set of [`OutputId`]s for hot-path redraw scheduling.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -151,6 +167,7 @@ pub(crate) struct PendingToplevel {
     pub(crate) surface: ToplevelSurface,
     pub(crate) requested_maximized: bool,
     pub(crate) requested_fullscreen: PendingFullscreenRequest,
+    pub(crate) has_ssd: bool,
 }
 
 /// Newly created `zwlr_layer_surface_v1` awaiting its first commit to read `exclusive_zone`
@@ -173,18 +190,41 @@ pub(crate) struct CoreState {
     pub(crate) topology: Topology,
     pub(crate) windows: WindowArena,
     pub(crate) memory: WindowMemoryStore,
+    pub(crate) switcher: WindowSwitcherState,
 }
 
 /// Smithay desktop projections synchronized from [`CoreState`].
 pub(crate) struct DesktopState {
     pub(crate) space: Space<Window>,
     pub(crate) windows: SecondaryMap<WindowId, Window>,
+    /// Per-window server-side decoration flag (`true` for `zxdg_decoration_manager_v1` clients
+    /// and decorated `XWayland` windows; `false` for pure CSD GTK4/libadwaita apps).
+    pub(crate) window_ssd: SecondaryMap<WindowId, bool>,
     pub(crate) outputs: SecondaryMap<OutputId, Output>,
     pub(crate) pending_toplevels: Vec<PendingToplevel>,
     pub(crate) pending_layers: Vec<PendingLayerSurface>,
     /// Unmanaged X11 override-redirect windows (menus, tooltips, Steam overlays) kept out of
     /// `WindowArena` and `window_memory.json`.
     pub(crate) override_redirect_windows: Vec<Window>,
+    /// Deferred `xdg_popup::grab` requests received before `zwlr_layer_surface_v1::get_popup`
+    /// attaches the parent layer surface (Qt6 Wayland sends `grab` before `get_popup`).
+    pub(crate) pending_popup_grabs: Vec<(
+        smithay::wayland::shell::xdg::PopupSurface,
+        smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+        Serial,
+    )>,
+}
+
+/// Read-only per-window decoration metadata exposed for `render.rs` and `decorations.rs`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WindowDecorationInfo<'a> {
+    pub(crate) has_ssd: bool,
+    pub(crate) minimized: bool,
+    pub(crate) is_focused: bool,
+    pub(crate) mode: WindowMode,
+    pub(crate) outer_rect: LogicalRect,
+    pub(crate) title: &'a str,
+    pub(crate) hovered_button: Option<SsdButton>,
 }
 
 /// Wayland protocol global states managed by Smithay delegates.
@@ -213,6 +253,10 @@ pub(crate) struct ProtocolState {
     pub(crate) _single_pixel_buffer: SinglePixelBufferState,
     pub(crate) data_device: DataDeviceState,
     pub(crate) primary_selection: PrimarySelectionState,
+    pub(crate) data_control: DataControlState,
+    pub(crate) screencopy: ScreencopyState,
+    /// Keeps the `wp_tearing_control_manager_v1` Wayland global registered for the compositor lifetime.
+    pub(crate) _tearing_control: TearingControlState,
     /// Keeps the `zwp_idle_inhibit_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _idle_inhibit: IdleInhibitManagerState,
     pub(crate) idle_inhibitors: IdleInhibitTracker,
@@ -227,6 +271,10 @@ pub(crate) struct ProtocolState {
 impl ProtocolState {
     /// Registers all core, gaming, companion, and `XWayland` Wayland protocol globals.
     fn new(display_handle: &DisplayHandle) -> Self {
+        let primary_selection = PrimarySelectionState::new::<CompositorState>(display_handle);
+        let data_control = data_control::init_data_control(display_handle, &primary_selection);
+        let screencopy = ScreencopyState::new(display_handle);
+        let tearing_control = TearingControlState::new(display_handle);
         Self {
             compositor: WlCompositorState::new::<CompositorState>(display_handle),
             xdg_shell: XdgShellState::new::<CompositorState>(display_handle),
@@ -245,7 +293,10 @@ impl ProtocolState {
             _viewporter: ViewporterState::new::<CompositorState>(display_handle),
             _single_pixel_buffer: SinglePixelBufferState::new::<CompositorState>(display_handle),
             data_device: DataDeviceState::new::<CompositorState>(display_handle),
-            primary_selection: PrimarySelectionState::new::<CompositorState>(display_handle),
+            primary_selection,
+            data_control,
+            screencopy,
+            _tearing_control: tearing_control,
             _idle_inhibit: IdleInhibitManagerState::new::<CompositorState>(display_handle),
             idle_inhibitors: IdleInhibitTracker::default(),
             xdg_activation: XdgActivationState::new::<CompositorState>(display_handle),
@@ -264,6 +315,33 @@ impl ProtocolState {
 pub(crate) struct PendingDpmsRequest {
     pub(crate) action: DpmsAction,
     pub(crate) target: Option<MonitorTarget>,
+}
+
+/// Live edge-snapping and top-center Snap Layouts pill state during an interactive window drag.
+///
+/// Deduplicates IPC broadcasts so [`IpcEvent::DragSnapChanged`] is emitted only when
+/// `(active, target_output, pill_visible, hovered_zone)` actually changes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DragSnapState {
+    pub(crate) active: bool,
+    pub(crate) target_output: Option<OutputId>,
+    pub(crate) pill_visible: bool,
+    pub(crate) hovered_zone: Option<SnapDropZone>,
+    pub(crate) preview_rect: Option<LogicalRect>,
+    pub(crate) pill_rect: LogicalRect,
+}
+
+impl Default for DragSnapState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            target_output: None,
+            pill_visible: false,
+            hovered_zone: None,
+            preview_rect: None,
+            pill_rect: LogicalRect::new(0, 0, 0, 0),
+        }
+    }
 }
 
 /// Top-level compositor state with disjoint ownership domains for split borrows.
@@ -295,6 +373,23 @@ pub(crate) struct CompositorState {
     pub(crate) last_raw_pointer: Option<LogicalPoint>,
     /// True while an interactive move grab owns cursor seam mapping directly.
     pub(crate) grab_owns_cursor_mapping: bool,
+    /// Window currently being interactively dragged across outputs via `MoveWindowGrab`.
+    ///
+    /// Non-dragged windows stay strictly scoped to their owning output so transient stale-buffer
+    /// frames during maximize/unmaximize on `DP-1` never flash onto `HDMI-A-1`.
+    pub(crate) active_drag_window: Option<WindowId>,
+    /// Live drag-snap and top-center Snap Layouts pill state during an interactive move grab.
+    pub(crate) drag_snap: DragSnapState,
+    /// Currently hovered SSD titlebar button `(window_id, button)`, if any.
+    pub(crate) hovered_ssd_button: Option<(WindowId, SsdButton)>,
+    /// Last left-click timestamp on an SSD titlebar `(window_id, time_msec)` for double-click maximize.
+    pub(crate) last_titlebar_click: Option<(WindowId, u32)>,
+    /// Live per-output GLES shader toggle/strength state (`Milestone 4B.2`).
+    pub(crate) shader_state: ShaderState,
+    /// Monotonic timestamp of the most recent user keyboard/pointer input (drives OLED idle dim).
+    pub(crate) last_input_at: Instant,
+    /// Live Direct Scanout & VRR telemetry per output (`Milestone 4B.1`).
+    pub(crate) output_telemetry: SecondaryMap<OutputId, OutputTelemetry>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) running: bool,
@@ -344,19 +439,24 @@ impl CompositorState {
             |(_, record)| record.spec.logical_bounds.center(),
         );
 
+        let shader_state = ShaderState::from_config(&config.shaders);
+
         let mut state = Self {
             core: CoreState {
                 topology,
                 windows: WindowArena::new(),
                 memory: memory_store,
+                switcher: WindowSwitcherState::new(),
             },
             desktop: DesktopState {
                 space: Space::default(),
                 windows: SecondaryMap::new(),
+                window_ssd: SecondaryMap::new(),
                 outputs: SecondaryMap::new(),
                 pending_toplevels: Vec::new(),
                 pending_layers: Vec::new(),
                 override_redirect_windows: Vec::new(),
+                pending_popup_grabs: Vec::new(),
             },
             protocols,
             cursor: CursorState::new_from_env(),
@@ -383,6 +483,13 @@ impl CompositorState {
             pointer_location: initial_pointer,
             last_raw_pointer: None,
             grab_owns_cursor_mapping: false,
+            active_drag_window: None,
+            drag_snap: DragSnapState::default(),
+            hovered_ssd_button: None,
+            last_titlebar_click: None,
+            shader_state,
+            last_input_at: Instant::now(),
+            output_telemetry: SecondaryMap::new(),
             modifiers: ModifiersState::default(),
             clock: Clock::new(),
             running: true,
@@ -493,35 +600,28 @@ impl CompositorState {
         self.pending_redraw.dirty.mark_all();
     }
 
-    /// Marks every output near `point` visually dirty (used for cursor motion and cursor shape changes).
+    /// Marks the output currently owning `point` visually dirty (used for cursor shape changes
+    /// without waking the adjacent monitor across the seam).
     pub(crate) fn mark_pointer_outputs_dirty(&mut self, point: LogicalPoint) {
-        for (output_id, record) in self.core.topology.iter() {
-            if pointer_near_output(point, record.spec.logical_bounds, CURSOR_SEAM_MARGIN_PX) {
-                self.pending_redraw.dirty.mark(output_id);
-            }
+        if let Some((output_id, _)) = self.core.topology.output_at(point) {
+            self.pending_redraw.dirty.mark(output_id);
         }
     }
 
-    /// Marks every output whose logical bounds intersect `rect` visually dirty.
+    /// Returns the window currently being interactively dragged via `MoveWindowGrab`, if any.
+    #[must_use]
+    pub(crate) const fn active_drag_window(&self) -> Option<WindowId> {
+        self.active_drag_window
+    }
+
+    /// Marks every output whose logical bounds intersect `rect` visually dirty (unpadded so
+    /// edge-aligned windows/overlays never bleed across the monitor bezel).
     pub(crate) fn mark_rect_outputs_dirty(
         &mut self,
         rect: smithay::utils::Rectangle<i32, Logical>,
     ) {
-        let padded = smithay::utils::Rectangle::new(
-            Point::new(
-                rect.loc.x.saturating_sub(WINDOW_BORDER_PX),
-                rect.loc.y.saturating_sub(WINDOW_BORDER_PX),
-            ),
-            Size::new(
-                rect.size.w.saturating_add(2 * WINDOW_BORDER_PX),
-                rect.size.h.saturating_add(2 * WINDOW_BORDER_PX),
-            ),
-        );
-        for (output_id, record) in self.core.topology.iter() {
-            if rect_intersects_output(padded, record.spec.logical_bounds) {
-                self.pending_redraw.dirty.mark(output_id);
-            }
-        }
+        let outputs = outputs_intersecting_window_rect(&self.core.topology, None, rect, false);
+        self.merge_output_set(outputs, true, false);
     }
 
     /// Marks `window_id`'s owning output and any output intersected by its current `Space` bbox dirty.
@@ -575,31 +675,17 @@ impl CompositorState {
     }
 
     fn outputs_for_window(&self, window_id: WindowId) -> OutputSet {
-        let mut set = OutputSet::default();
-        if let Some(record) = self.core.windows.get(window_id) {
-            set.mark(record.output);
-        }
-        if let Some(window) = self.desktop.windows.get(window_id)
-            && let Some(loc) = self.desktop.space.element_location(window)
-        {
-            let bbox = window.bbox();
-            let global = smithay::utils::Rectangle::new(
-                Point::new(
-                    loc.x + bbox.loc.x - WINDOW_BORDER_PX,
-                    loc.y + bbox.loc.y - WINDOW_BORDER_PX,
-                ),
-                Size::new(
-                    bbox.size.w + 2 * WINDOW_BORDER_PX,
-                    bbox.size.h + 2 * WINDOW_BORDER_PX,
-                ),
-            );
-            for (output_id, record) in self.core.topology.iter() {
-                if rect_intersects_output(global, record.spec.logical_bounds) {
-                    set.mark(output_id);
-                }
-            }
-        }
-        set
+        let owner_output = self.core.windows.get(window_id).map(|record| record.output);
+        let outer = self.window_outer_rect(window_id);
+        let has_border = self.should_draw_window_border(window_id);
+        dirty_outputs_for_window(
+            &self.core.topology,
+            owner_output,
+            window_id,
+            self.active_drag_window,
+            outer,
+            has_border,
+        )
     }
 
     fn resolve_outputs_for_surface(&self, surface: &WlSurface) -> OutputSet {
@@ -703,13 +789,234 @@ impl CompositorState {
         output.user_data().get::<OutputId>().copied()
     }
 
-    /// Finds the [`WindowId`] owning `surface`, if it is a managed Wayland or X11 window.
+    /// Finds the [`WindowId`] owning `surface`, if it is a managed Wayland or X11 window
+    /// (including currently minimized windows that are unmapped from `Space`).
     pub(crate) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        self.desktop.windows.iter().find_map(|(id, window)| {
+            xwayland::window_matches_wl_surface(window, surface).then_some(id)
+        })
+    }
+
+    /// Returns `true` when `surface`'s committed `wp-tearing-control-v1` hint requests
+    /// asynchronous (tearing) presentation (`Async`).
+    #[must_use]
+    pub(crate) fn surface_wants_tearing(&self, surface: &WlSurface) -> bool {
+        let _ = self;
+        tearing_control::surface_wants_tearing(surface)
+    }
+
+    /// Borrows the current per-output GLES [`ShaderState`].
+    #[must_use]
+    pub(crate) const fn shader_state(&self) -> &ShaderState {
+        &self.shader_state
+    }
+
+    /// Builds a [`ShaderState`] snapshot with live `dp1_dim_current` evaluated at `Instant::now()`.
+    #[must_use]
+    pub(crate) fn effective_shader_state(&self) -> ShaderState {
+        let mut snap = self.shader_state;
+        snap.dp1_dim_current = self.oled_dim_multiplier(Instant::now());
+        snap
+    }
+
+    /// Records fresh user keyboard/pointer activity to keep OLED idle dimming awake.
+    pub(crate) fn record_user_input(&mut self) {
+        let now = Instant::now();
+        let was_dimmed = self.shader_state.oled_idle_dim && self.oled_dim_multiplier(now) < 0.999;
+        self.last_input_at = now;
+        if was_dimmed {
+            self.shader_state.dp1_dim_current = 1.0;
+            if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
+                self.mark_output_dirty(primary_id);
+            }
+        }
+    }
+
+    /// Returns the live OLED brightness multiplier (`0.2..=1.0`) for `DP-1` at `now`.
+    ///
+    /// Returns `1.0` when `oled_idle_dim` is disabled or input occurred within
+    /// `oled_idle_timeout_secs`, then smoothly eases down to `oled_dim_factor` over 2 seconds.
+    #[must_use]
+    pub(crate) fn oled_dim_multiplier(&self, now: Instant) -> f32 {
+        let idle_secs = now
+            .saturating_duration_since(self.last_input_at)
+            .as_secs_f32();
+        compute_oled_dim_multiplier(&self.shader_state, idle_secs)
+    }
+
+    /// Updates live Direct Scanout and VRR telemetry for `output_id`, broadcasting
+    /// [`IpcEvent::OutputTelemetryChanged`] strictly on state transitions (zero per-frame spam).
+    pub(crate) fn update_output_telemetry(
+        &mut self,
+        output_id: OutputId,
+        direct_scanout: bool,
+        vrr: bool,
+    ) {
+        let next = OutputTelemetry {
+            direct_scanout_active: direct_scanout,
+            vrr_active: vrr,
+        };
+        let prev = self
+            .output_telemetry
+            .get(output_id)
+            .copied()
+            .unwrap_or_default();
+        if prev == next {
+            return;
+        }
+        self.output_telemetry.insert(output_id, next);
+        if let Some(record) = self.core.topology.get(output_id) {
+            let output = OutputSnapshot::from_record(output_id, record)
+                .with_telemetry(next.direct_scanout_active, next.vrr_active);
+            self.emit_ipc_event(&IpcEvent::OutputTelemetryChanged { output });
+        }
+    }
+
+    /// Returns `true` when `window_id` uses `gwm`'s Obsidian server-side decorations.
+    pub(crate) fn window_has_ssd(&self, window_id: WindowId) -> bool {
         self.desktop
-            .space
-            .elements()
-            .find(|window| xwayland::window_matches_wl_surface(window, surface))
-            .and_then(Self::window_id_of)
+            .window_ssd
+            .get(window_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when `window_id` is currently minimized.
+    pub(crate) fn is_window_minimized(&self, window_id: WindowId) -> bool {
+        self.core
+            .windows
+            .get(window_id)
+            .is_some_and(|record| record.minimized)
+    }
+
+    /// Updates `has_ssd` for an already-mapped window and re-syncs its client content rect.
+    pub(crate) fn set_window_ssd(&mut self, window_id: WindowId, has_ssd: bool) {
+        let prev = self.window_has_ssd(window_id);
+        self.desktop.window_ssd.insert(window_id, has_ssd);
+        if prev != has_ssd && self.core.windows.get(window_id).is_some() {
+            self.sync_window_to_space(window_id);
+        }
+    }
+
+    /// Marks a pending or already-mapped `xdg_toplevel` as using server-side decorations.
+    pub(crate) fn mark_toplevel_ssd(&mut self, surface: &ToplevelSurface, has_ssd: bool) {
+        if let Some(pending) = self
+            .desktop
+            .pending_toplevels
+            .iter_mut()
+            .find(|p| p.surface.wl_surface() == surface.wl_surface())
+        {
+            pending.has_ssd = has_ssd;
+            return;
+        }
+        if let Some(window_id) = self.window_id_for_surface(surface.wl_surface()) {
+            self.set_window_ssd(window_id, has_ssd);
+        }
+    }
+
+    /// Updates the currently hovered SSD titlebar button, marking affected outputs dirty only
+    /// when the hovered button actually changes.
+    pub(crate) fn set_hovered_ssd_button(&mut self, next: Option<(WindowId, SsdButton)>) {
+        if self.hovered_ssd_button == next {
+            return;
+        }
+        let prev = self.hovered_ssd_button;
+        self.hovered_ssd_button = next;
+        if let Some((old_id, _)) = prev {
+            self.mark_window_outputs_dirty(old_id);
+        }
+        if let Some((new_id, _)) = next {
+            self.mark_window_outputs_dirty(new_id);
+        }
+    }
+
+    /// Resolves the authoritative global outer bounding rectangle (including any 32px SSD
+    /// titlebar) of `window_id`, aligning pixel-for-pixel with `Space` and `render.rs`.
+    pub(crate) fn window_outer_rect(&self, window_id: WindowId) -> Option<LogicalRect> {
+        let record = self.core.windows.get(window_id)?;
+        let output_record = self.core.topology.get(record.output)?;
+        let eff = record.effective_rect_on(output_record, SPLIT_GAP_PX);
+        let has_ssd = self.window_has_ssd(window_id);
+        let titlebar_h = SsdLayout::compute(eff, has_ssd, record.mode).titlebar_height();
+
+        if let Some(window) = self.desktop.windows.get(window_id)
+            && let Some(loc) = self.desktop.space.element_location(window)
+        {
+            let outer_x = loc.x;
+            let outer_y = loc.y.saturating_sub(titlebar_h);
+            if matches!(record.mode, WindowMode::Floating(_)) {
+                let geo = window.geometry();
+                if geo.size.w > 0 && geo.size.h > 0 {
+                    return Some(LogicalRect::new(
+                        outer_x,
+                        outer_y,
+                        geo.size.w,
+                        geo.size.h.saturating_add(titlebar_h),
+                    ));
+                }
+            }
+            return Some(LogicalRect::new(outer_x, outer_y, eff.w, eff.h));
+        }
+
+        Some(eff)
+    }
+
+    /// Computes the live [`SsdLayout`] for `window_id` in global logical coordinates.
+    pub(crate) fn window_ssd_layout(&self, window_id: WindowId) -> Option<SsdLayout> {
+        let record = self.core.windows.get(window_id)?;
+        let outer = self.window_outer_rect(window_id)?;
+        Some(SsdLayout::compute(
+            outer,
+            self.window_has_ssd(window_id),
+            record.mode,
+        ))
+    }
+
+    /// Returns read-only decoration metadata for `window_id` consumed by `render.rs` and `decorations.rs`.
+    pub(crate) fn window_decoration_info(
+        &self,
+        window_id: WindowId,
+    ) -> Option<WindowDecorationInfo<'_>> {
+        let record = self.core.windows.get(window_id)?;
+        let outer_rect = self.window_outer_rect(window_id)?;
+        let title = record
+            .title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .or(record.app_id.as_deref())
+            .unwrap_or("");
+        let hovered_button = self
+            .hovered_ssd_button
+            .and_then(|(id, btn)| (id == window_id).then_some(btn));
+        Some(WindowDecorationInfo {
+            has_ssd: self.window_has_ssd(window_id),
+            minimized: record.minimized,
+            is_focused: self.core.windows.focused() == Some(window_id),
+            mode: record.mode,
+            outer_rect,
+            title,
+            hovered_button,
+        })
+    }
+
+    /// Hit-tests `point` front-to-back across visible mapped windows against their [`SsdLayout`]s.
+    pub(crate) fn ssd_hit_under(&self, point: LogicalPoint) -> Option<(WindowId, SsdHit)> {
+        for window in self.desktop.space.elements().rev() {
+            let Some(window_id) = Self::window_id_of(window) else {
+                continue;
+            };
+            if self.is_window_minimized(window_id) {
+                continue;
+            }
+            let Some(layout) = self.window_ssd_layout(window_id) else {
+                continue;
+            };
+            let hit = layout.hit_test(point);
+            if hit != SsdHit::None {
+                return Some((window_id, hit));
+            }
+        }
+        None
     }
 
     /// Finds the top-most window and its [`WindowId`] at `point`.
@@ -799,6 +1106,7 @@ impl CompositorState {
             surface,
             requested_maximized: false,
             requested_fullscreen: PendingFullscreenRequest::None,
+            has_ssd: false,
         });
     }
 
@@ -851,12 +1159,11 @@ impl CompositorState {
         let wl_surface = pending.surface.wl_surface().clone();
         let attrs = read_toplevel_attrs(&wl_surface);
 
-        let fixed_dialog_size = (attrs.min_size.w > 0
-            && attrs.min_size.h > 0
-            && attrs.min_size.w == attrs.max_size.w
-            && attrs.min_size.h == attrs.max_size.h)
-            .then_some(LogicalSize::new(attrs.min_size.w, attrs.min_size.h));
-        let is_dialog = attrs.parent.is_some() || fixed_dialog_size.is_some();
+        let (is_dialog, fixed_dialog_size) = classify_toplevel_dialog(
+            attrs.parent.is_some(),
+            LogicalSize::new(attrs.min_size.w, attrs.min_size.h),
+            LogicalSize::new(attrs.max_size.w, attrs.max_size.h),
+        );
         let parent_window = attrs
             .parent
             .as_ref()
@@ -886,6 +1193,7 @@ impl CompositorState {
         let (output_id, mode) = self.apply_precommit_mode_overrides(
             placement.output,
             placement.mode,
+            placement.source,
             is_dialog,
             pending.requested_maximized,
             pending.requested_fullscreen,
@@ -901,6 +1209,7 @@ impl CompositorState {
             mode,
             floating_rect: placement.floating_rect,
             is_dialog,
+            minimized: false,
         };
         let configure_bounds = if matches!(mode, WindowMode::Fullscreen { .. }) {
             output_record.spec.logical_bounds
@@ -908,20 +1217,26 @@ impl CompositorState {
             output_record.usable_bounds
         };
         let initial_rect = record.effective_rect_on(output_record, SPLIT_GAP_PX);
+        let ssd_layout = SsdLayout::compute(initial_rect, pending.has_ssd, mode);
+        let content_bounds =
+            subtract_titlebar_height(configure_bounds, ssd_layout.titlebar_height());
         let window_id = self.core.windows.insert(record);
+        self.desktop.window_ssd.insert(window_id, pending.has_ssd);
 
         let window = Window::new_wayland_window(pending.surface);
         window.user_data().insert_if_missing(|| window_id);
         self.desktop.windows.insert(window_id, window.clone());
-        self.desktop
-            .space
-            .map_element(window.clone(), (initial_rect.x, initial_rect.y), true);
+        self.desktop.space.map_element(
+            window.clone(),
+            (ssd_layout.content_rect.x, ssd_layout.content_rect.y),
+            true,
+        );
 
         let should_focus = !self.has_exclusive_layer_focus();
         send_initial_toplevel_configure(
             &window,
-            initial_rect,
-            configure_bounds,
+            ssd_layout.content_rect,
+            content_bounds,
             mode,
             should_focus,
         );
@@ -931,26 +1246,17 @@ impl CompositorState {
             self.apply_focus_to_window(window_id, serial);
         }
         self.mark_output_dirty(output_id);
-
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
         }
-
-        debug!(
-            ?window_id,
-            ?output_id,
-            ?initial_rect,
-            ?mode,
-            source = ?placement.source,
-            is_dialog,
-            "finalized deferred initial xdg toplevel placement"
-        );
+        debug!(?window_id, ?output_id, ?initial_rect, ?mode, source = ?placement.source, is_dialog, "finalized deferred initial xdg toplevel placement");
     }
 
     fn apply_precommit_mode_overrides(
         &self,
         mut output_id: OutputId,
         mut mode: WindowMode,
+        placement_source: PlacementSource,
         is_dialog: bool,
         requested_maximized: bool,
         requested_fullscreen: PendingFullscreenRequest,
@@ -979,7 +1285,8 @@ impl CompositorState {
                 mode = WindowMode::Fullscreen { vrr_eligible };
             }
             PendingFullscreenRequest::None => {
-                if requested_maximized {
+                if should_honor_precommit_maximize(placement_source, is_dialog, requested_maximized)
+                {
                     mode = WindowMode::Maximized;
                 }
             }
@@ -994,6 +1301,7 @@ impl CompositorState {
         };
         let attrs = read_toplevel_attrs(surface.wl_surface());
         let mut changed = false;
+        let mut demote_fixed_dialog: Option<(OutputId, LogicalSize)> = None;
         if let Some(record) = self.core.windows.get_mut(window_id) {
             if record.app_id != attrs.app_id {
                 record.app_id = attrs.app_id;
@@ -1003,8 +1311,47 @@ impl CompositorState {
                 record.title = attrs.title;
                 changed = true;
             }
+            let (is_fixed_dialog, fixed_size) = classify_toplevel_dialog(
+                attrs.parent.is_some(),
+                LogicalSize::new(attrs.min_size.w, attrs.min_size.h),
+                LogicalSize::new(attrs.max_size.w, attrs.max_size.h),
+            );
+            if is_fixed_dialog && !record.is_dialog {
+                record.is_dialog = true;
+                changed = true;
+                if let Some(size) = fixed_size
+                    && matches!(record.mode, WindowMode::Maximized)
+                {
+                    demote_fixed_dialog = Some((record.output, size));
+                }
+            }
+        }
+        if let Some((output_id, fixed_size)) = demote_fixed_dialog
+            && let Some(usable) = self
+                .core
+                .topology
+                .get(output_id)
+                .map(|output| output.usable_bounds)
+            && (fixed_size.w < usable.w || fixed_size.h < usable.h)
+        {
+            let w = fixed_size.w.min(usable.w).max(1);
+            let h = fixed_size.h.min(usable.h).max(1);
+            let centered = LogicalRect::new(
+                usable.x + (usable.w - w) / 2,
+                usable.y + (usable.h - h) / 2,
+                w,
+                h,
+            );
+            if let Some(record) = self.core.windows.get_mut(window_id) {
+                record.floating_rect = centered;
+                record.mode = WindowMode::Floating(centered);
+            }
+            self.sync_window_to_space(window_id);
         }
         if changed && let Some(snap) = self.window_snapshot(window_id) {
+            if self.window_has_ssd(window_id) {
+                self.mark_window_outputs_dirty(window_id);
+            }
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
         }
     }
@@ -1090,7 +1437,13 @@ impl CompositorState {
         self.mark_output_dirty(output_id);
 
         if let Some(record) = self.core.topology.get(output_id) {
-            let output_snap = OutputSnapshot::from_record(output_id, record);
+            let telemetry = self
+                .output_telemetry
+                .get(output_id)
+                .copied()
+                .unwrap_or_default();
+            let output_snap = OutputSnapshot::from_record(output_id, record)
+                .with_telemetry(telemetry.direct_scanout_active, telemetry.vrr_active);
             self.emit_ipc_event(&IpcEvent::OutputUsableBoundsChanged {
                 output: output_snap,
             });
@@ -1114,7 +1467,27 @@ impl CompositorState {
         self.mark_window_outputs_dirty(window_id);
         self.record_window_memory(window_id);
 
+        let switcher_was_active = self.core.switcher.is_active();
+        let prev_switcher_target = switcher_was_active.then(|| self.switcher_target_connector());
+        let switcher_changed = self.core.switcher.remove_window(window_id);
+
         let _ = self.core.windows.remove(window_id);
+        self.desktop.window_ssd.remove(window_id);
+        if self
+            .hovered_ssd_button
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.hovered_ssd_button = None;
+        }
+        if self.active_drag_window == Some(window_id) {
+            self.active_drag_window = None;
+        }
+        if self
+            .last_titlebar_click
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.last_titlebar_click = None;
+        }
         if let Some(window) = self.desktop.windows.remove(window_id) {
             self.desktop.space.unmap_elem(&window);
         }
@@ -1122,18 +1495,31 @@ impl CompositorState {
         if let Some(layer_focus) = self.layer_focus.as_mut()
             && layer_focus.previous_window == Some(window_id)
         {
-            layer_focus.previous_window = self.core.windows.focused();
+            layer_focus.previous_window = self.core.windows.focused_visible();
         }
 
         self.emit_ipc_event(&IpcEvent::WindowClosed {
             window_id: window_id.to_raw(),
         });
 
+        if switcher_changed {
+            if self.core.switcher.is_active() {
+                self.broadcast_switcher_state();
+            } else if let Some(target_output) = prev_switcher_target {
+                self.emit_ipc_event(&IpcEvent::SwitcherStateChanged {
+                    active: false,
+                    target_output,
+                    windows: Vec::new(),
+                    selected_index: 0,
+                });
+            }
+        }
+
         if self.has_exclusive_layer_focus() {
             return;
         }
 
-        if let Some(next_focused) = self.core.windows.focused() {
+        if let Some(next_focused) = self.core.windows.focused_visible() {
             let serial = SERIAL_COUNTER.next_serial();
             self.apply_focus_to_window(next_focused, serial);
         } else {
@@ -1146,11 +1532,21 @@ impl CompositorState {
         }
     }
 
-    /// Raises `window_id` to the top of [`Space`], updates MRU focus, and moves keyboard focus
-    /// (unless an exclusive-keyboard layer surface is active).
+    /// Raises `window_id` to the top of [`Space`], restores it if minimized, updates MRU focus,
+    /// and moves keyboard focus (unless an exclusive-keyboard layer surface is active).
     pub(crate) fn raise_and_focus_window(&mut self, window_id: WindowId, serial: Serial) {
+        let was_minimized = self.is_window_minimized(window_id);
         if self.core.windows.focus(window_id).is_err() {
             return;
+        }
+        if was_minimized {
+            if let Some(record) = self.core.windows.get_mut(window_id) {
+                record.minimized = false;
+            }
+            self.sync_window_to_space(window_id);
+            if let Some(snap) = self.window_snapshot(window_id) {
+                self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+            }
         }
         // Clicking or explicitly focusing a window clears non-exclusive (OnDemand) layer focus.
         if self
@@ -1163,7 +1559,7 @@ impl CompositorState {
         self.apply_focus_to_window(window_id, serial);
     }
 
-    fn apply_focus_to_window(&mut self, window_id: WindowId, serial: Serial) {
+    pub(crate) fn apply_focus_to_window(&mut self, window_id: WindowId, serial: Serial) {
         let Some(window) = self.desktop.windows.get(window_id).cloned() else {
             return;
         };
@@ -1210,6 +1606,63 @@ impl CompositorState {
         self.emit_ipc_event(&IpcEvent::FocusChanged { window: snap });
     }
 
+    /// Minimizes `window_id`: marks `minimized = true`, unmaps it from `Space` while keeping it
+    /// alive in `WindowArena` / `RunningWindowsStrip` / `Alt+Tab`, focuses the next visible MRU
+    /// window, and broadcasts [`IpcEvent::WindowChanged`].
+    ///
+    /// Returns `true` when `window_id` exists in `WindowArena`.
+    pub(crate) fn minimize_window(&mut self, window_id: WindowId, serial: Serial) -> bool {
+        let Some(already_minimized) = self.core.windows.get(window_id).map(|r| r.minimized) else {
+            return false;
+        };
+        if already_minimized {
+            return true;
+        }
+
+        self.mark_window_outputs_dirty(window_id);
+        if let Some(record) = self.core.windows.get_mut(window_id) {
+            record.minimized = true;
+        }
+        if self
+            .hovered_ssd_button
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.hovered_ssd_button = None;
+        }
+        if self.active_drag_window == Some(window_id) {
+            self.active_drag_window = None;
+        }
+        if self
+            .last_titlebar_click
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.last_titlebar_click = None;
+        }
+        if let Some(window) = self.desktop.windows.get(window_id) {
+            self.desktop.space.unmap_elem(window);
+        }
+
+        if let Some(snap) = self.window_snapshot(window_id) {
+            self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+        }
+
+        if self.core.windows.focused() == Some(window_id) {
+            if let Some(next_visible) = self.core.windows.focused_visible() {
+                self.raise_and_focus_window(next_visible, serial);
+            } else {
+                pointer_constraints::deactivate_active_constraint(self);
+                if !self.has_exclusive_layer_focus()
+                    && let Some(keyboard) = self.seat.get_keyboard()
+                {
+                    keyboard.set_focus(self, None, serial);
+                }
+                self.emit_ipc_event(&IpcEvent::FocusChanged { window: None });
+            }
+        }
+        debug!(?window_id, "minimized window");
+        true
+    }
+
     /// Cycles focus forward through the MRU window stack (`Alt+Tab`).
     pub(crate) fn focus_next(&mut self, serial: Serial) {
         if let Some(next_id) = self.core.windows.focus_next() {
@@ -1224,8 +1677,326 @@ impl CompositorState {
         }
     }
 
-    /// Synchronizes a window's Smithay [`Space`] position and `xdg_toplevel` configure state
-    /// to match `rect` and `mode`.
+    /// Returns the connector name of the active output (under pointer, else primary).
+    pub(crate) fn active_output_connector(&self) -> String {
+        self.active_output_id()
+            .and_then(|id| self.core.topology.get(id))
+            .map_or_else(
+                || String::from("DP-1"),
+                |record| record.spec.connector.clone(),
+            )
+    }
+
+    /// Returns the connector name for the current switcher target output (falling back to active).
+    pub(crate) fn switcher_target_connector(&self) -> String {
+        self.core
+            .switcher
+            .target_output()
+            .and_then(|id| self.core.topology.get(id))
+            .map_or_else(
+                || self.active_output_connector(),
+                |record| record.spec.connector.clone(),
+            )
+    }
+
+    /// Broadcasts the current [`WindowSwitcherState`] snapshot to all subscribed IPC clients.
+    pub(crate) fn broadcast_switcher_state(&mut self) {
+        let active = self.core.switcher.is_active();
+        let target_output = self.switcher_target_connector();
+        let focused_id = self.core.windows.focused();
+        let windows: Vec<WindowSnapshot> = if active {
+            self.core
+                .switcher
+                .entries()
+                .iter()
+                .filter_map(|&id| {
+                    let record = self.core.windows.get(id)?;
+                    Some(WindowSnapshot::from_record(
+                        id,
+                        record,
+                        &self.core.topology,
+                        focused_id == Some(id),
+                        SPLIT_GAP_PX,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let selected_index = if windows.is_empty() {
+            0
+        } else {
+            self.core
+                .switcher
+                .selected_index()
+                .min(windows.len().saturating_sub(1))
+        };
+
+        self.emit_ipc_event(&IpcEvent::SwitcherStateChanged {
+            active,
+            target_output,
+            windows,
+            selected_index,
+        });
+    }
+
+    /// Opens the hold-`Alt` window switcher if inactive, or steps forward/backward if already open.
+    pub(crate) fn switcher_step(&mut self, reverse: bool) {
+        if self.core.switcher.is_active() {
+            if reverse {
+                let _ = self.core.switcher.step_backward();
+            } else {
+                let _ = self.core.switcher.step_forward();
+            }
+            self.broadcast_switcher_state();
+            return;
+        }
+
+        let Some(target_output) = self.active_output_id() else {
+            return;
+        };
+        let origin = self.core.windows.focused();
+        if self
+            .core
+            .switcher
+            .open_from_focus_order(
+                self.core.windows.focus_order(),
+                origin,
+                target_output,
+                reverse,
+            )
+            .is_some()
+        {
+            pointer_constraints::deactivate_active_constraint(self);
+            self.broadcast_switcher_state();
+        }
+    }
+
+    /// Commits the highlighted window in the active switcher, broadcasts `active: false`,
+    /// and raises & focuses the chosen window.
+    pub(crate) fn switcher_commit(&mut self, serial: Serial) {
+        if !self.core.switcher.is_active() {
+            return;
+        }
+        let target_output = self.switcher_target_connector();
+        let chosen = self.core.switcher.commit();
+        self.emit_ipc_event(&IpcEvent::SwitcherStateChanged {
+            active: false,
+            target_output,
+            windows: Vec::new(),
+            selected_index: 0,
+        });
+        if let Some(window_id) = chosen
+            && self.core.windows.get(window_id).is_some()
+        {
+            self.raise_and_focus_window(window_id, serial);
+        }
+    }
+
+    /// Cancels the active switcher, broadcasts `active: false`, and restores focus to the origin window.
+    pub(crate) fn switcher_cancel(&mut self, serial: Serial) {
+        if !self.core.switcher.is_active() {
+            return;
+        }
+        let target_output = self.switcher_target_connector();
+        let origin = self.core.switcher.cancel();
+        self.emit_ipc_event(&IpcEvent::SwitcherStateChanged {
+            active: false,
+            target_output,
+            windows: Vec::new(),
+            selected_index: 0,
+        });
+        if let Some(window_id) = origin
+            && self.core.windows.get(window_id).is_some()
+        {
+            self.raise_and_focus_window(window_id, serial);
+        }
+    }
+
+    /// Selects and commits a specific window in the switcher (e.g. pointer click in Quickshell).
+    pub(crate) fn switcher_select_and_commit(
+        &mut self,
+        window_id: WindowId,
+        serial: Serial,
+    ) -> Result<(), CompositorError> {
+        if self.core.switcher.is_active() {
+            if self.core.switcher.select_window(window_id).is_some() {
+                self.switcher_commit(serial);
+                return Ok(());
+            }
+            return Err(CompositorError::Ipc(format!(
+                "window id {} is not in active switcher",
+                window_id.to_raw()
+            )));
+        }
+
+        if self.core.windows.get(window_id).is_some() {
+            self.raise_and_focus_window(window_id, serial);
+            Ok(())
+        } else {
+            Err(CompositorError::Ipc(format!(
+                "unknown window id {}",
+                window_id.to_raw()
+            )))
+        }
+    }
+
+    /// Closes the currently highlighted window in the active switcher (`q` / `Delete`) and
+    /// immediately updates the switcher state broadcast.
+    pub(crate) fn switcher_close_selected(&mut self) {
+        let Some(selected) = self.core.switcher.selected_window() else {
+            return;
+        };
+        let target_output = self.switcher_target_connector();
+        let _ = self.close_window(selected);
+        if self.core.switcher.remove_window(selected) {
+            if self.core.switcher.is_active() {
+                self.broadcast_switcher_state();
+            } else {
+                self.emit_ipc_event(&IpcEvent::SwitcherStateChanged {
+                    active: false,
+                    target_output,
+                    windows: Vec::new(),
+                    selected_index: 0,
+                });
+            }
+        }
+    }
+
+    /// Resolves the target output connector for an interactive shell overlay.
+    pub(crate) fn resolve_overlay_target_output(&self, overlay: OverlayKind) -> String {
+        let preferred_role = match overlay {
+            OverlayKind::ControlCenter | OverlayKind::NotificationCenter => MonitorRole::Secondary,
+            OverlayKind::CommandPalette | OverlayKind::Clipboard | OverlayKind::PowerMenu => {
+                MonitorRole::Primary
+            }
+        };
+        self.core
+            .topology
+            .output_by_role(preferred_role)
+            .or_else(|| self.core.topology.output_by_role(MonitorRole::Primary))
+            .or_else(|| self.core.topology.output_by_role(MonitorRole::Secondary))
+            .or_else(|| self.core.topology.iter().next())
+            .map_or_else(
+                || String::from("DP-1"),
+                |(_, record)| record.spec.connector.clone(),
+            )
+    }
+
+    /// Broadcasts an [`IpcEvent::OverlayRequested`] event for the desktop shell to toggle.
+    pub(crate) fn toggle_overlay(&mut self, overlay: OverlayKind, mode: Option<String>) {
+        let target_output = self.resolve_overlay_target_output(overlay);
+        self.emit_ipc_event(&IpcEvent::OverlayRequested {
+            overlay,
+            mode,
+            target_output,
+        });
+    }
+
+    /// Broadcasts a gaming-guarded [`IpcEvent::OsdRequested`] event (routed to the secondary
+    /// output whenever a fullscreen window is active on the primary output).
+    pub(crate) fn trigger_osd(
+        &mut self,
+        kind: OsdKind,
+        value: Option<u8>,
+        muted: Option<bool>,
+        label: Option<String>,
+    ) {
+        let target_output = resolve_osd_target_output(&self.core.topology, &self.core.windows);
+        self.emit_ipc_event(&IpcEvent::OsdRequested {
+            kind,
+            value,
+            muted,
+            label,
+            target_output,
+        });
+    }
+
+    /// Evaluates live edge-snapping and the top-center Snap Layouts pill for `cursor_global`
+    /// on `output_id` during an active window drag grab.
+    ///
+    /// Broadcasts [`IpcEvent::DragSnapChanged`] strictly when `(active, target_output,
+    /// pill_visible, hovered_zone)` changes, keeping the 240 Hz pointer motion hot path
+    /// allocation-free when no transition occurred.
+    pub(crate) fn update_drag_snap(&mut self, output_id: OutputId, cursor_global: LogicalPoint) {
+        let Some(output_record) = self.core.topology.get(output_id) else {
+            return;
+        };
+        let pill_was_visible = self.drag_snap.active
+            && self.drag_snap.target_output == Some(output_id)
+            && self.drag_snap.pill_visible;
+        let eval = evaluate_drag_snap_on_output(cursor_global, output_record, pill_was_visible);
+
+        let changed = !self.drag_snap.active
+            || self.drag_snap.target_output != Some(output_id)
+            || self.drag_snap.pill_visible != eval.pill_visible
+            || self.drag_snap.hovered_zone != eval.hovered_zone;
+
+        self.drag_snap = DragSnapState {
+            active: true,
+            target_output: Some(output_id),
+            pill_visible: eval.pill_visible,
+            hovered_zone: eval.hovered_zone,
+            preview_rect: eval.preview_rect,
+            pill_rect: eval.pill_rect,
+        };
+
+        if changed {
+            let target_output = output_record.spec.connector.clone();
+            self.emit_ipc_event(&IpcEvent::DragSnapChanged {
+                active: true,
+                target_output,
+                pill_visible: eval.pill_visible,
+                hovered_zone: eval.hovered_zone,
+                preview_rect: eval.preview_rect,
+                pill_rect: eval.pill_rect,
+            });
+        }
+    }
+
+    /// Ends the active drag-snap session, broadcasts [`IpcEvent::DragSnapChanged`] with
+    /// `active: false`, and returns the committed `(output_id, drop_zone)` if one was hovered.
+    pub(crate) fn finish_drag_snap(&mut self) -> Option<(OutputId, SnapDropZone)> {
+        if !self.drag_snap.active {
+            return None;
+        }
+        let prev = self.drag_snap;
+        self.drag_snap = DragSnapState::default();
+
+        let target_output = prev
+            .target_output
+            .and_then(|id| self.core.topology.get(id))
+            .map_or_else(
+                || self.active_output_connector(),
+                |record| record.spec.connector.clone(),
+            );
+
+        self.emit_ipc_event(&IpcEvent::DragSnapChanged {
+            active: false,
+            target_output,
+            pill_visible: false,
+            hovered_zone: None,
+            preview_rect: None,
+            pill_rect: prev.pill_rect,
+        });
+
+        prev.target_output.zip(prev.hovered_zone)
+    }
+
+    /// Resolves the path to `configs/scripts/gwm-screenshot.sh` relative to `self.config_path`
+    /// when possible, falling back to the repo-relative script path.
+    fn screenshot_script_path(&self) -> String {
+        if let Some(configs_dir) = self.config_path.parent().and_then(std::path::Path::parent) {
+            let candidate = configs_dir.join("scripts").join("gwm-screenshot.sh");
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        String::from("configs/scripts/gwm-screenshot.sh")
+    }
+
+    /// Synchronizes a window's Smithay [`Space`] position and `xdg_toplevel` / `X11Surface`
+    /// configure state to match outer `rect` and `mode` (accounting for any 32px SSD titlebar).
     pub(crate) fn apply_window_rect(
         &mut self,
         window_id: WindowId,
@@ -1236,10 +2007,15 @@ impl CompositorState {
             return;
         };
 
+        let layout = SsdLayout::compute(rect, self.window_has_ssd(window_id), mode);
+        let content_rect = layout.content_rect;
+
         self.mark_window_outputs_dirty(window_id);
-        self.desktop
-            .space
-            .map_element(window.clone(), (rect.x, rect.y), false);
+        if !self.is_window_minimized(window_id) {
+            self.desktop
+                .space
+                .map_element(window.clone(), (content_rect.x, content_rect.y), false);
+        }
         self.mark_rect_outputs_dirty(smithay::utils::Rectangle::new(
             (rect.x, rect.y).into(),
             (rect.w.max(1), rect.h.max(1)).into(),
@@ -1252,17 +2028,23 @@ impl CompositorState {
             .get(window_id)
             .and_then(|record| self.core.topology.get(record.output))
             .map(|out| {
-                if matches!(mode, WindowMode::Fullscreen { .. }) {
+                let base = if matches!(mode, WindowMode::Fullscreen { .. }) {
                     out.spec.logical_bounds
                 } else {
                     out.usable_bounds
-                }
+                };
+                LogicalRect::new(
+                    base.x,
+                    base.y,
+                    base.w,
+                    base.h.saturating_sub(layout.titlebar_height()).max(1),
+                )
             });
 
         let is_focused = self.core.windows.focused() == Some(window_id);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
-                state.size = Some((rect.w.max(1), rect.h.max(1)).into());
+                state.size = Some((content_rect.w.max(1), content_rect.h.max(1)).into());
                 if let Some(bounds) = configure_bounds {
                     state.bounds = Some((bounds.w.max(1), bounds.h.max(1)).into());
                 }
@@ -1287,7 +2069,7 @@ impl CompositorState {
                 toplevel.send_configure();
             }
         } else if let Some(x11) = window.x11_surface() {
-            xwayland::configure_x11_window(x11, rect, mode, is_focused);
+            xwayland::configure_x11_window(x11, content_rect, mode, is_focused);
         }
     }
 
@@ -1434,34 +2216,48 @@ impl CompositorState {
         self.set_fullscreen(window_id, !is_fullscreen, None);
     }
 
-    /// Applies a [`SnapPreset`] to the currently focused window.
-    pub(crate) fn snap_focused_window(&mut self, preset: SnapPreset) {
-        let Some(window_id) = self.core.windows.focused() else {
-            return;
+    /// Applies a [`SnapPreset`] to `window_id`.
+    pub(crate) fn snap_window(
+        &mut self,
+        window_id: WindowId,
+        preset: SnapPreset,
+    ) -> Result<(), CompositorError> {
+        let Some(record) = self.core.windows.get_mut(window_id) else {
+            return Err(CompositorError::Ipc(format!(
+                "unknown window id {}",
+                window_id.to_raw()
+            )));
         };
-        if let Some(record) = self.core.windows.get_mut(window_id) {
-            record.mode = match preset {
-                SnapPreset::Maximize => WindowMode::Maximized,
-                other => WindowMode::Snapped(other),
-            };
-        }
+        record.mode = match preset {
+            SnapPreset::Maximize => WindowMode::Maximized,
+            other => WindowMode::Snapped(other),
+        };
         self.sync_window_to_space(window_id);
         self.record_window_memory(window_id);
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
         }
+        Ok(())
     }
 
-    /// Moves the focused window to the specified [`MonitorTarget`] with proportional rescaling.
-    pub(crate) fn move_focused_to_output(
+    /// Applies a [`SnapPreset`] to the currently focused window.
+    pub(crate) fn snap_focused_window(&mut self, preset: SnapPreset) {
+        if let Some(window_id) = self.core.windows.focused() {
+            let _ = self.snap_window(window_id, preset);
+        }
+    }
+
+    /// Moves `window_id` to the specified [`MonitorTarget`] with proportional rescaling.
+    pub(crate) fn move_window_to_output(
         &mut self,
+        window_id: WindowId,
         target: MonitorTarget,
     ) -> Result<(), CompositorError> {
-        let Some(window_id) = self.core.windows.focused() else {
-            return Err(CompositorError::Ipc(String::from("no focused window")));
-        };
         let Some(current_output) = self.core.windows.get(window_id).map(|r| r.output) else {
-            return Err(CompositorError::Ipc(String::from("unknown focused window")));
+            return Err(CompositorError::Ipc(format!(
+                "unknown window id {}",
+                window_id.to_raw()
+            )));
         };
 
         let target_output = match target {
@@ -1495,6 +2291,17 @@ impl CompositorState {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
         }
         Ok(())
+    }
+
+    /// Moves the focused window to the specified [`MonitorTarget`] with proportional rescaling.
+    pub(crate) fn move_focused_to_output(
+        &mut self,
+        target: MonitorTarget,
+    ) -> Result<(), CompositorError> {
+        let Some(window_id) = self.core.windows.focused() else {
+            return Err(CompositorError::Ipc(String::from("no focused window")));
+        };
+        self.move_window_to_output(window_id, target)
     }
 
     /// Moves the focused window to the other monitor (`Super+O`).
@@ -1609,11 +2416,18 @@ impl CompositorState {
     /// Reloads `config.toml` live; leaves existing configuration untouched on parse/IO error.
     pub(crate) fn reload_config(&mut self) -> Result<(), CompositorError> {
         let reloaded = config::reload_config(&self.config_path)?;
+        let next_shaders = ShaderState::from_config(&reloaded.shaders);
+        let shaders_changed = self.shader_state != next_shaders;
         self.config = reloaded;
+        self.shader_state = next_shaders;
         self.config_generation = self.config_generation.wrapping_add(1);
         self.apply_keyboard_config();
         self.mark_all_outputs_dirty();
         self.emit_ipc_event(&IpcEvent::ConfigReloaded);
+        if shaders_changed {
+            let snap = self.effective_shader_state();
+            self.emit_ipc_event(&IpcEvent::ShaderStateChanged { shaders: snap });
+        }
         info!(path = %self.config_path.display(), "reloaded gwm configuration live");
         Ok(())
     }
@@ -1632,6 +2446,54 @@ impl CompositorState {
             | KeyAction::Spawn(_) => {}
             KeyAction::FocusNext => self.focus_next(serial),
             KeyAction::FocusPrev => self.focus_prev(serial),
+            KeyAction::SwitcherNext => self.switcher_step(false),
+            KeyAction::SwitcherPrev => self.switcher_step(true),
+            KeyAction::ToggleOverlay { overlay, mode } => {
+                self.toggle_overlay(*overlay, mode.clone());
+            }
+            KeyAction::AudioRaise => {
+                self.spawn_shell_command("wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+");
+                self.trigger_osd(OsdKind::Volume, None, None, None);
+            }
+            KeyAction::AudioLower => {
+                self.spawn_shell_command("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+                self.trigger_osd(OsdKind::Volume, None, None, None);
+            }
+            KeyAction::AudioMute => {
+                self.spawn_shell_command("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+                self.trigger_osd(OsdKind::Mute, None, None, None);
+            }
+            KeyAction::MediaPlayPause => {
+                self.spawn_shell_command("playerctl play-pause");
+                self.trigger_osd(
+                    OsdKind::Media,
+                    None,
+                    None,
+                    Some(String::from("Play / Pause")),
+                );
+            }
+            KeyAction::MediaNext => {
+                self.spawn_shell_command("playerctl next");
+                self.trigger_osd(OsdKind::Media, None, None, Some(String::from("Next Track")));
+            }
+            KeyAction::MediaPrev => {
+                self.spawn_shell_command("playerctl previous");
+                self.trigger_osd(
+                    OsdKind::Media,
+                    None,
+                    None,
+                    Some(String::from("Previous Track")),
+                );
+            }
+            KeyAction::ScreenshotRegion => {
+                let script = self.screenshot_script_path();
+                self.spawn_shell_command(&format!("'{script}' region"));
+            }
+            KeyAction::ScreenshotOutput => {
+                let script = self.screenshot_script_path();
+                let connector = self.active_output_connector();
+                self.spawn_shell_command(&format!("'{script}' output '{connector}'"));
+            }
             KeyAction::SwapOutputs => self.swap_primary_secondary_outputs(),
             KeyAction::MoveToOtherOutput => self.move_focused_to_other_output(),
             KeyAction::ToggleMaximize => {
@@ -1693,7 +2555,11 @@ impl CompositorState {
         self.core
             .topology
             .iter()
-            .map(|(id, record)| OutputSnapshot::from_record(id, record))
+            .map(|(id, record)| {
+                let telemetry = self.output_telemetry.get(id).copied().unwrap_or_default();
+                OutputSnapshot::from_record(id, record)
+                    .with_telemetry(telemetry.direct_scanout_active, telemetry.vrr_active)
+            })
             .collect()
     }
 
@@ -1730,6 +2596,11 @@ impl CompositorState {
             outputs: self.output_snapshots(),
             windows: self.window_snapshots(),
             focused_window: self.core.windows.focused().map(WindowId::to_raw),
+            has_fullscreen_on_primary: self
+                .core
+                .windows
+                .has_fullscreen_on_primary(&self.core.topology),
+            shaders: self.effective_shader_state(),
         }
     }
 
@@ -1762,6 +2633,34 @@ impl CompositorState {
                 false,
             ),
             IpcRequest::ForgetMemory { app_id } => self.handle_ipc_forget_memory(&app_id),
+            IpcRequest::ToggleOverlay { overlay, mode } => {
+                self.toggle_overlay(overlay, mode);
+                (IpcResponse::Ok, false)
+            }
+            IpcRequest::TriggerOsd {
+                kind,
+                value,
+                muted,
+                label,
+            } => {
+                self.trigger_osd(kind, value, muted, label);
+                (IpcResponse::Ok, false)
+            }
+            IpcRequest::GetShaderState => (
+                IpcResponse::ShaderState {
+                    shaders: self.effective_shader_state(),
+                },
+                false,
+            ),
+            IpcRequest::SetShaderState { patch } => {
+                let changed = self.shader_state.apply_patch(&patch);
+                let shaders = self.effective_shader_state();
+                if changed {
+                    self.mark_all_outputs_dirty();
+                    self.emit_ipc_event(&IpcEvent::ShaderStateChanged { shaders });
+                }
+                (IpcResponse::ShaderState { shaders }, changed)
+            }
             IpcRequest::SetDpms { action, target } => {
                 self.request_dpms(action, target);
                 (IpcResponse::Ok, self.backend_kind == BackendKind::Udev)
@@ -1809,6 +2708,15 @@ impl CompositorState {
                     (ipc_error(format!("unknown window id {window_id}")), false)
                 }
             }
+            IpcRequest::MinimizeWindow { window_id } => {
+                let id = WindowId::from_raw(window_id);
+                let serial = SERIAL_COUNTER.next_serial();
+                if self.minimize_window(id, serial) {
+                    (IpcResponse::Ok, true)
+                } else {
+                    (ipc_error(format!("unknown window id {window_id}")), false)
+                }
+            }
             IpcRequest::CloseWindow { window_id } => {
                 if let Some(raw) = window_id {
                     let id = WindowId::from_raw(raw);
@@ -1826,11 +2734,6 @@ impl CompositorState {
                 self.swap_primary_secondary_outputs();
                 (IpcResponse::Ok, true)
             }
-            IpcRequest::MoveFocusedToOutput { target } => match self.move_focused_to_output(target)
-            {
-                Ok(()) => (IpcResponse::Ok, true),
-                Err(err) => (ipc_error(err.to_string()), false),
-            },
             IpcRequest::SnapFocused { preset } => {
                 if self.core.windows.focused().is_some() {
                     self.snap_focused_window(preset);
@@ -1847,6 +2750,15 @@ impl CompositorState {
                     (ipc_error("no focused window"), false)
                 }
             }
+            IpcRequest::ToggleMaximizeWindow { window_id } => {
+                let id = WindowId::from_raw(window_id);
+                if self.core.windows.get(id).is_some() {
+                    self.toggle_maximize(id);
+                    (IpcResponse::Ok, true)
+                } else {
+                    (ipc_error(format!("unknown window id {window_id}")), false)
+                }
+            }
             IpcRequest::ToggleFullscreen => {
                 if self.core.windows.focused().is_some() {
                     self.toggle_fullscreen_focused();
@@ -1854,6 +2766,26 @@ impl CompositorState {
                 } else {
                     (ipc_error("no focused window"), false)
                 }
+            }
+            IpcRequest::SwitcherSelect { window_id } => {
+                let id = WindowId::from_raw(window_id);
+                let serial = SERIAL_COUNTER.next_serial();
+                ipc_unit_result(self.switcher_select_and_commit(id, serial))
+            }
+            IpcRequest::SwitcherCancel => {
+                let was_active = self.core.switcher.is_active();
+                let serial = SERIAL_COUNTER.next_serial();
+                self.switcher_cancel(serial);
+                (IpcResponse::Ok, was_active)
+            }
+            IpcRequest::MoveFocusedToOutput { target } => {
+                ipc_unit_result(self.move_focused_to_output(target))
+            }
+            IpcRequest::MoveWindowToOutput { window_id, target } => {
+                ipc_unit_result(self.move_window_to_output(WindowId::from_raw(window_id), target))
+            }
+            IpcRequest::SnapWindow { window_id, preset } => {
+                ipc_unit_result(self.snap_window(WindowId::from_raw(window_id), preset))
             }
             _ => (ipc_error("unsupported IPC window request"), false),
         }
@@ -1993,6 +2925,22 @@ fn send_initial_toplevel_configure(
     }
 }
 
+fn subtract_titlebar_height(bounds: LogicalRect, titlebar_h: i32) -> LogicalRect {
+    LogicalRect::new(
+        bounds.x,
+        bounds.y,
+        bounds.w,
+        bounds.h.saturating_sub(titlebar_h).max(1),
+    )
+}
+
+fn ipc_unit_result(res: Result<(), CompositorError>) -> (IpcResponse, bool) {
+    match res {
+        Ok(()) => (IpcResponse::Ok, true),
+        Err(err) => (ipc_error(err.to_string()), false),
+    }
+}
+
 fn ipc_error(message: impl Into<String>) -> IpcResponse {
     IpcResponse::Error {
         message: message.into(),
@@ -2005,6 +2953,47 @@ fn set_xdg_state(states: &mut ToplevelStateSet, flag: xdg_toplevel::State, enabl
     } else {
         states.unset(flag);
     }
+}
+
+/// Pure OLED idle-dimming curve (`1.0` when disabled or within `oled_idle_timeout_secs`,
+/// smoothly easing down to `oled_dim_factor` over [`OLED_DIM_RAMP_SECS`]).
+#[must_use]
+pub(crate) fn compute_oled_dim_multiplier(shaders: &ShaderState, idle_secs: f32) -> f32 {
+    if !shaders.oled_idle_dim || !idle_secs.is_finite() {
+        return 1.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let timeout = shaders.oled_idle_timeout_secs as f32;
+    if idle_secs <= timeout {
+        return 1.0;
+    }
+    let target = shaders.oled_dim_factor.clamp(0.2, 1.0);
+    let t = ((idle_secs - timeout) / OLED_DIM_RAMP_SECS).clamp(0.0, 1.0);
+    let eased = t * t * (3.0 - 2.0 * t);
+    1.0 - (1.0 - target) * eased
+}
+
+/// Resolves the target output connector for passive OSD pills (Volume / Mute / Media).
+///
+/// Routes to the secondary output (`"HDMI-A-1"`, or secondary connector in nested dev) whenever
+/// any managed window on the primary output is in [`WindowMode::Fullscreen`]; otherwise routes
+/// to the primary output connector.
+#[must_use]
+pub(crate) fn resolve_osd_target_output(topology: &Topology, windows: &WindowArena) -> String {
+    let target_role = if windows.has_fullscreen_on_primary(topology) {
+        MonitorRole::Secondary
+    } else {
+        MonitorRole::Primary
+    };
+    topology
+        .output_by_role(target_role)
+        .or_else(|| topology.output_by_role(MonitorRole::Primary))
+        .or_else(|| topology.output_by_role(MonitorRole::Secondary))
+        .or_else(|| topology.iter().next())
+        .map_or_else(
+            || String::from("DP-1"),
+            |(_, record)| record.spec.connector.clone(),
+        )
 }
 
 /// Converts a `gwm_core::LogicalPoint` into a Smithay `Point<f64, Logical>`.
@@ -2022,6 +3011,90 @@ pub(crate) fn to_smithay_size(size: LogicalSize) -> Size<i32, Logical> {
     Size::new(size.w, size.h)
 }
 
+/// Computes which output(s) should be marked dirty for `window_id`.
+///
+/// Non-dragged windows stay strictly scoped to their owning `owner_output` so transient stale
+/// client buffers during maximize/unmaximize on `DP-1` never wake or flash on `HDMI-A-1`.
+/// Only a window actively being dragged across monitors (`active_drag_window == Some(window_id)`)
+/// expands dirtying to every output intersected by its geometry.
+#[must_use]
+pub(crate) fn dirty_outputs_for_window(
+    topology: &Topology,
+    owner_output: Option<OutputId>,
+    window_id: WindowId,
+    active_drag_window: Option<WindowId>,
+    outer: Option<LogicalRect>,
+    has_border: bool,
+) -> OutputSet {
+    if active_drag_window == Some(window_id)
+        && let Some(outer) = outer
+    {
+        let unpadded = smithay::utils::Rectangle::new(
+            Point::new(outer.x, outer.y),
+            Size::new(outer.w.max(1), outer.h.max(1)),
+        );
+        return outputs_intersecting_window_rect(topology, owner_output, unpadded, has_border);
+    }
+
+    let mut set = OutputSet::default();
+    if let Some(owner) = owner_output {
+        set.mark(owner);
+    }
+    set
+}
+
+/// Resolves the set of outputs that a window rectangle affects without bleeding `1px` borders
+/// across the monitor bezel when the window lies strictly inside its owning output.
+#[must_use]
+pub(crate) fn outputs_intersecting_window_rect(
+    topology: &Topology,
+    owner_output: Option<OutputId>,
+    rect: smithay::utils::Rectangle<i32, Logical>,
+    has_border: bool,
+) -> OutputSet {
+    let mut set = OutputSet::default();
+    if let Some(owner) = owner_output {
+        set.mark(owner);
+        if rect.size.w > 0
+            && rect.size.h > 0
+            && let Some(owner_record) = topology.get(owner)
+        {
+            let b = owner_record.spec.logical_bounds;
+            let rect_right = rect.loc.x.saturating_add(rect.size.w);
+            let rect_bottom = rect.loc.y.saturating_add(rect.size.h);
+            if rect.loc.x >= b.x
+                && rect_right <= b.right()
+                && rect.loc.y >= b.y
+                && rect_bottom <= b.bottom()
+            {
+                return set;
+            }
+        }
+    }
+
+    let query = if has_border {
+        smithay::utils::Rectangle::new(
+            Point::new(
+                rect.loc.x.saturating_sub(WINDOW_BORDER_PX),
+                rect.loc.y.saturating_sub(WINDOW_BORDER_PX),
+            ),
+            Size::new(
+                rect.size.w.saturating_add(2 * WINDOW_BORDER_PX),
+                rect.size.h.saturating_add(2 * WINDOW_BORDER_PX),
+            ),
+        )
+    } else {
+        rect
+    };
+
+    for (output_id, record) in topology.iter() {
+        if rect_intersects_output(query, record.spec.logical_bounds) {
+            set.mark(output_id);
+        }
+    }
+    set
+}
+
 /// Rounds a finite `f64` to the nearest `i32` without panicking.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn round_to_i32(value: f64) -> i32 {
@@ -2031,4 +3104,287 @@ pub(crate) fn round_to_i32(value: f64) -> i32 {
     value
         .round()
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Returns `true` when a client's pre-commit maximize hint (`xdg_toplevel::set_maximized` or
+/// X11 initial `_NET_WM_STATE_MAXIMIZED`) should override initial placement mode.
+///
+/// Honored strictly for unseen apps (`PlacementSource::DefaultFloating`), never overriding
+/// dialogs, explicit `[[window_rules]]`, or remembered `window_memory.json` placements (e.g.
+/// Electron apps like Slack/Discord replaying stale internal maximized flags on launch).
+#[must_use]
+pub(crate) const fn should_honor_precommit_maximize(
+    source: PlacementSource,
+    is_dialog: bool,
+    requested_maximized: bool,
+) -> bool {
+    requested_maximized && !is_dialog && matches!(source, PlacementSource::DefaultFloating)
+}
+
+/// Classifies whether an `xdg_toplevel` should be treated as a floating dialog based on parent
+/// linkage or fixed-size (`min_size == max_size` with positive dimensions) geometry hints.
+///
+/// Treating fixed-size toplevels as dialogs even when the client omits `xdg_toplevel::set_parent`
+/// prevents modal helper dialogs (e.g. Electron/GTK prompts) from inheriting a parent app's
+/// `Maximized` entry from `window_memory.json`.
+#[must_use]
+pub(crate) const fn classify_toplevel_dialog(
+    has_parent: bool,
+    min_size: LogicalSize,
+    max_size: LogicalSize,
+) -> (bool, Option<LogicalSize>) {
+    let fixed_size =
+        if min_size.w > 0 && min_size.h > 0 && min_size.w == max_size.w && min_size.h == max_size.h
+        {
+            Some(LogicalSize::new(min_size.w, min_size.h))
+        } else {
+            None
+        };
+    (has_parent || fixed_size.is_some(), fixed_size)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outputs_intersecting_window_rect_prevents_bezel_bleed_and_catches_straddling() {
+        let topology = Topology::hardware_default();
+        let (primary_id, primary) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, secondary) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+        let p = primary.spec.logical_bounds;
+        let s = secondary.spec.logical_bounds;
+
+        // Maximized / fullscreen window on DP-1 (right == 2560) must NOT wake HDMI-A-1.
+        let dp_max = smithay::utils::Rectangle::new((p.x, p.y).into(), (p.w, p.h).into());
+        let dp_max_set =
+            outputs_intersecting_window_rect(&topology, Some(primary_id), dp_max, false);
+        assert!(dp_max_set.contains(primary_id));
+        assert!(!dp_max_set.contains(secondary_id));
+
+        // Right-snapped window on DP-1 touching the bezel (right == 2560, with 1px border) must NOT wake HDMI-A-1.
+        let dp_right_snap =
+            smithay::utils::Rectangle::new((p.x + p.w / 2, p.y).into(), (p.w / 2, p.h).into());
+        let dp_snap_set =
+            outputs_intersecting_window_rect(&topology, Some(primary_id), dp_right_snap, true);
+        assert!(dp_snap_set.contains(primary_id));
+        assert!(!dp_snap_set.contains(secondary_id));
+
+        // Maximized and left-snapped windows on HDMI-A-1 touching x == 2560 must NOT wake DP-1.
+        let hdmi_max = smithay::utils::Rectangle::new((s.x, s.y).into(), (s.w, s.h).into());
+        let hdmi_max_set =
+            outputs_intersecting_window_rect(&topology, Some(secondary_id), hdmi_max, false);
+        assert!(!hdmi_max_set.contains(primary_id));
+        assert!(hdmi_max_set.contains(secondary_id));
+
+        let hdmi_left_snap =
+            smithay::utils::Rectangle::new((s.x, s.y).into(), (s.w / 2, s.h).into());
+        let hdmi_snap_set =
+            outputs_intersecting_window_rect(&topology, Some(secondary_id), hdmi_left_snap, true);
+        assert!(!hdmi_snap_set.contains(primary_id));
+        assert!(hdmi_snap_set.contains(secondary_id));
+
+        // A floating window genuinely straddling the seam MUST mark BOTH outputs dirty.
+        let straddling =
+            smithay::utils::Rectangle::new((p.right() - 200, s.y + 100).into(), (600, 400).into());
+        let both_set =
+            outputs_intersecting_window_rect(&topology, Some(primary_id), straddling, true);
+        assert!(both_set.contains(primary_id));
+        assert!(both_set.contains(secondary_id));
+    }
+
+    #[test]
+    fn gaming_guard_osd_routes_to_secondary_only_when_primary_has_fullscreen() {
+        let topology = Topology::hardware_default();
+        let (primary_id, primary) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, secondary) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+        let mut windows = WindowArena::new();
+
+        // Empty desktop -> primary output ("DP-1").
+        assert_eq!(
+            resolve_osd_target_output(&topology, &windows),
+            primary.spec.connector
+        );
+
+        // Maximized window on primary must NOT trigger gaming guard (distinct from Fullscreen).
+        let rect = LogicalRect::new(0, 0, 1280, 720);
+        let primary_win = windows.insert(WindowRecord {
+            app_id: Some(String::from("code")),
+            title: Some(String::from("Editor")),
+            output: primary_id,
+            mode: WindowMode::Maximized,
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        assert_eq!(
+            resolve_osd_target_output(&topology, &windows),
+            primary.spec.connector
+        );
+
+        // Fullscreen window strictly on secondary must NOT redirect primary OSDs.
+        let _secondary_fs = windows.insert(WindowRecord {
+            app_id: Some(String::from("mpv")),
+            title: Some(String::from("Video")),
+            output: secondary_id,
+            mode: WindowMode::Fullscreen {
+                vrr_eligible: false,
+            },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        assert_eq!(
+            resolve_osd_target_output(&topology, &windows),
+            primary.spec.connector
+        );
+
+        // Fullscreen window on primary MUST route OSDs to secondary ("HDMI-A-1").
+        windows.get_mut(primary_win).unwrap().mode = WindowMode::Fullscreen { vrr_eligible: true };
+        assert_eq!(
+            resolve_osd_target_output(&topology, &windows),
+            secondary.spec.connector
+        );
+
+        // Leaving fullscreen restores routing back to primary.
+        windows.get_mut(primary_win).unwrap().mode = WindowMode::Floating(rect);
+        assert_eq!(
+            resolve_osd_target_output(&topology, &windows),
+            primary.spec.connector
+        );
+
+        // Nested dev topology routes identically using its primary/secondary connectors.
+        let nested = Topology::nested_dev();
+        let (nested_primary, nested_primary_rec) =
+            nested.output_by_role(MonitorRole::Primary).unwrap();
+        let (_, nested_secondary_rec) = nested.output_by_role(MonitorRole::Secondary).unwrap();
+        let mut nested_windows = WindowArena::new();
+        assert_eq!(
+            resolve_osd_target_output(&nested, &nested_windows),
+            nested_primary_rec.spec.connector
+        );
+        nested_windows.insert(WindowRecord {
+            app_id: Some(String::from("game")),
+            title: None,
+            output: nested_primary,
+            mode: WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: LogicalRect::new(0, 0, 800, 600),
+            is_dialog: false,
+            minimized: false,
+        });
+        assert_eq!(
+            resolve_osd_target_output(&nested, &nested_windows),
+            nested_secondary_rec.spec.connector
+        );
+    }
+
+    #[test]
+    fn oled_dim_multiplier_ramps_smoothly_after_timeout_and_respects_disable() {
+        let mut shaders = ShaderState {
+            oled_idle_dim: false,
+            oled_idle_timeout_secs: 120,
+            oled_dim_factor: 0.6,
+            ..ShaderState::default()
+        };
+        assert!((compute_oled_dim_multiplier(&shaders, 999.0) - 1.0).abs() < 1e-6);
+
+        shaders.oled_idle_dim = true;
+        assert!((compute_oled_dim_multiplier(&shaders, 0.0) - 1.0).abs() < 1e-6);
+        assert!((compute_oled_dim_multiplier(&shaders, 120.0) - 1.0).abs() < 1e-6);
+
+        // Midpoint of 2s ramp -> smoothstep(0.5) == 0.5 -> halfway between 1.0 and 0.6 = 0.8.
+        let mid = compute_oled_dim_multiplier(&shaders, 121.0);
+        assert!((mid - 0.8).abs() < 1e-5);
+
+        // Past ramp -> clamped cleanly at target dim factor 0.6.
+        let full = compute_oled_dim_multiplier(&shaders, 125.0);
+        assert!((full - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fixed_size_toplevel_without_parent_is_classified_as_dialog() {
+        let fixed = LogicalSize::new(420, 220);
+        assert_eq!(
+            classify_toplevel_dialog(false, fixed, fixed),
+            (true, Some(fixed))
+        );
+        assert_eq!(
+            classify_toplevel_dialog(true, LogicalSize::new(300, 200), LogicalSize::new(0, 0)),
+            (true, None)
+        );
+        assert_eq!(
+            classify_toplevel_dialog(
+                false,
+                LogicalSize::new(300, 200),
+                LogicalSize::new(1920, 1080)
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            classify_toplevel_dialog(false, LogicalSize::new(0, 0), LogicalSize::new(0, 0)),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn precommit_maximize_never_overrides_remembered_memory_or_window_rules() {
+        assert!(!should_honor_precommit_maximize(
+            PlacementSource::Memory,
+            false,
+            true
+        ));
+        assert!(!should_honor_precommit_maximize(
+            PlacementSource::WindowRule,
+            false,
+            true
+        ));
+        assert!(!should_honor_precommit_maximize(
+            PlacementSource::Dialog,
+            true,
+            true
+        ));
+        assert!(!should_honor_precommit_maximize(
+            PlacementSource::DefaultFloating,
+            false,
+            false
+        ));
+        assert!(should_honor_precommit_maximize(
+            PlacementSource::DefaultFloating,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn non_dragged_window_dirties_only_owning_output_while_dragged_straddles() {
+        let topology = Topology::hardware_default();
+        let (primary_id, _) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, _) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+        let win_id = WindowId::from_raw(42);
+        // Transient overhanging rect when unmaximizing a 2560x1440 DP-1 window to x = 1500.
+        let overhanging = LogicalRect::new(1500, 300, 2560, 1440);
+
+        let idle_dirty = dirty_outputs_for_window(
+            &topology,
+            Some(primary_id),
+            win_id,
+            None,
+            Some(overhanging),
+            true,
+        );
+        assert!(idle_dirty.contains(primary_id));
+        assert!(!idle_dirty.contains(secondary_id));
+
+        let drag_dirty = dirty_outputs_for_window(
+            &topology,
+            Some(primary_id),
+            win_id,
+            Some(win_id),
+            Some(overhanging),
+            true,
+        );
+        assert!(drag_dirty.contains(primary_id));
+        assert!(drag_dirty.contains(secondary_id));
+    }
 }

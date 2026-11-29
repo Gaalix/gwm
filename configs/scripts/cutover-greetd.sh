@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# Safe, reversible cutover & daily-sync script for greetd + tuigreet + gwm (Phase 4B.4).
+#
+# Full cutover from GDM3 -> greetd + root-NVMe self-contained deploy + Second fstab:
+#   ./configs/scripts/cutover-greetd.sh --dry-run --apply
+#   sudo ./configs/scripts/cutover-greetd.sh --apply
+#
+# Fast daily update (binaries + CAP_SYS_NICE + /usr/local/share/gwm/configs only):
+#   ./configs/scripts/cutover-greetd.sh --dry-run --sync
+#   sudo ./configs/scripts/cutover-greetd.sh --sync
+#
+# One-command rollback to GDM3 + GNOME:
+#   sudo ./configs/scripts/cutover-greetd.sh --rollback
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+DEPLOY_ROOT="/usr/local/share/gwm"
+DEPLOY_CONFIGS="${DEPLOY_ROOT}/configs"
+SECOND_MOUNTPOINT="/run/media/gal-borinc/Second"
+
+ACTION=""
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: sudo cutover-greetd.sh [--dry-run] (--apply | --sync | --rollback)
+
+Actions:
+  --apply       Full cutover: install release binaries + setcap cap_sys_nice+ep,
+                deploy self-contained configs to /usr/local/share/gwm/configs,
+                install /usr/share/wayland-sessions/gwm.desktop and /etc/greetd/config.toml,
+                wire pam_gnome_keyring.so in /etc/pam.d/greetd, ensure /etc/fstab auto-mount
+                for /run/media/gal-borinc/Second (with nofail), disable gdm3, enable greetd.
+  --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run,
+                re-apply setcap cap_sys_nice+ep, and sync /usr/local/share/gwm/configs
+                (does NOT touch systemd, /etc/greetd, PAM, or /etc/fstab).
+  --rollback    Disable greetd and re-enable gdm3 (one-command return to GNOME/GDM).
+  --dry-run     Print every action without modifying the host system.
+  -h, --help    Show this help message.
+
+Prerequisites before --apply / --sync:
+  1. sudo apt install -y greetd tuigreet   (--apply only)
+  2. cargo build --workspace --release
+  3. Verify native TTY3 session via ./configs/scripts/tty3-session.sh --release
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply)
+      ACTION="apply"
+      shift
+      ;;
+    --sync)
+      ACTION="sync"
+      shift
+      ;;
+    --rollback)
+      ACTION="rollback"
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${ACTION}" ]]; then
+  usage >&2
+  exit 2
+fi
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+require_root() {
+  if [[ "${DRY_RUN}" -eq 0 && "${EUID}" -ne 0 ]]; then
+    echo "error: must run as root (use sudo)" >&2
+    exit 1
+  fi
+}
+
+detect_greeter_user() {
+  if id -u _greetd >/dev/null 2>&1; then
+    printf '%s\n' "_greetd"
+  elif id -u _greeter >/dev/null 2>&1; then
+    printf '%s\n' "_greeter"
+  elif id -u greeter >/dev/null 2>&1; then
+    printf '%s\n' "greeter"
+  else
+    printf '%s\n' "_greetd"
+  fi
+}
+
+deploy_binaries_and_configs() {
+  local tag="$1"
+  local gwm_bin="${REPO_ROOT}/target/release/gwm"
+  local gwmctl_bin="${REPO_ROOT}/target/release/gwmctl"
+  local session_src="${REPO_ROOT}/configs/greetd/gwm-session.sh"
+  local game_run_src="${REPO_ROOT}/configs/scripts/gwm-game-run.sh"
+
+  local missing=0
+  if ! command -v setcap >/dev/null 2>&1; then
+    echo "error: required tool 'setcap' not found in PATH (install via: sudo apt install -y libcap2-bin)" >&2
+    missing=1
+  fi
+
+  for file in "${gwm_bin}" "${gwmctl_bin}" "${session_src}" "${game_run_src}"; do
+    if [[ ! -f "${file}" ]]; then
+      echo "error: required file not found: ${file}" >&2
+      missing=1
+    fi
+  done
+
+  if [[ "${missing}" -ne 0 ]]; then
+    exit 1
+  fi
+
+  echo "[${tag}] Installing release binaries to /usr/local/bin..."
+  run_cmd install -Dm755 "${gwm_bin}" /usr/local/bin/gwm
+  run_cmd install -Dm755 "${gwmctl_bin}" /usr/local/bin/gwmctl
+  run_cmd install -Dm755 "${session_src}" /usr/local/bin/gwm-session
+  run_cmd install -Dm755 "${game_run_src}" /usr/local/bin/gwm-game-run
+
+  echo "[${tag}] Granting CAP_SYS_NICE to /usr/local/bin/gwm (for SCHED_RR RT priority)..."
+  run_cmd setcap cap_sys_nice+ep /usr/local/bin/gwm
+
+  echo "[${tag}] Deploying self-contained configs to ${DEPLOY_CONFIGS} (root NVMe)..."
+  run_cmd install -d "${DEPLOY_CONFIGS}"
+  if command -v rsync >/dev/null 2>&1; then
+    run_cmd rsync -a --delete "${REPO_ROOT}/configs/" "${DEPLOY_CONFIGS}/"
+  else
+    run_cmd rm -rf "${DEPLOY_CONFIGS}"
+    run_cmd cp -a "${REPO_ROOT}/configs" "${DEPLOY_CONFIGS}"
+  fi
+  run_cmd chmod -R a+rX "${DEPLOY_CONFIGS}"
+
+  local rewrite_targets=(
+    "${DEPLOY_CONFIGS}/gwm/config.toml"
+    "${DEPLOY_CONFIGS}/ghostty/config"
+    "${DEPLOY_CONFIGS}/qt6ct/qt6ct.conf"
+    "${DEPLOY_CONFIGS}/share/applications/com.mitchellh.ghostty.desktop"
+  )
+
+  echo "[${tag}] Rewriting hardcoded repo paths -> ${DEPLOY_CONFIGS} inside deployed copies..."
+  local deployed_file
+  for deployed_file in "${rewrite_targets[@]}"; do
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] sed -i 's|${REPO_ROOT}/configs|${DEPLOY_CONFIGS}|g' ${deployed_file}"
+    elif [[ -f "${deployed_file}" ]]; then
+      sed -i "s|${REPO_ROOT}/configs|${DEPLOY_CONFIGS}|g" "${deployed_file}"
+    else
+      echo "[${tag}] warning: deployed file not found for path rewrite: ${deployed_file}" >&2
+    fi
+  done
+}
+
+configure_second_drive_fstab() {
+  echo "[cutover] Checking /etc/fstab auto-mount for ${SECOND_MOUNTPOINT}..."
+  if ! command -v findmnt >/dev/null 2>&1; then
+    echo "[cutover] warning: 'findmnt' not found; skipping /etc/fstab check for ${SECOND_MOUNTPOINT}." >&2
+    return
+  fi
+
+  local dev fstype uuid
+  dev="$(findmnt -no SOURCE "${SECOND_MOUNTPOINT}" 2>/dev/null || true)"
+  fstype="$(findmnt -no FSTYPE "${SECOND_MOUNTPOINT}" 2>/dev/null || true)"
+
+  if [[ -z "${dev}" || -z "${fstype}" ]]; then
+    echo "[cutover] warning: ${SECOND_MOUNTPOINT} is not currently mounted; skipping /etc/fstab auto-mount." >&2
+    return
+  fi
+
+  uuid="$(blkid -s UUID -o value "${dev}" 2>/dev/null || true)"
+  if [[ -z "${uuid}" ]] && command -v lsblk >/dev/null 2>&1; then
+    uuid="$(lsblk -no UUID "${dev}" 2>/dev/null | head -n 1 || true)"
+  fi
+
+  if [[ -z "${uuid}" ]]; then
+    echo "[cutover] warning: could not determine UUID for ${dev} (${SECOND_MOUNTPOINT}); skipping /etc/fstab auto-mount." >&2
+    return
+  fi
+
+  if [[ -f /etc/fstab ]] && grep -qE "^[[:space:]]*[^#].*(${uuid}|${SECOND_MOUNTPOINT}([[:space:]]|$))" /etc/fstab; then
+    echo "[cutover] /etc/fstab already contains an entry for ${SECOND_MOUNTPOINT} (UUID=${uuid}); skipping."
+    return
+  fi
+
+  local fstab_line="UUID=${uuid} ${SECOND_MOUNTPOINT} ${fstype} defaults,nofail,x-systemd.device-timeout=5s 0 2"
+  local fstab_backup="/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
+  echo "[cutover] Adding ${SECOND_MOUNTPOINT} (${dev}, ${fstype}, UUID=${uuid}) to /etc/fstab (backup: ${fstab_backup})..."
+  run_cmd cp -a /etc/fstab "${fstab_backup}"
+  run_cmd mkdir -p "${SECOND_MOUNTPOINT}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] append to /etc/fstab: ${fstab_line}"
+  else
+    printf '%s\n' "${fstab_line}" >> /etc/fstab
+  fi
+}
+
+do_sync() {
+  require_root
+  deploy_binaries_and_configs "sync"
+  echo ""
+  echo "[sync] Done! Latest release binaries and self-contained configs synced to /usr/local/bin and ${DEPLOY_CONFIGS}."
+}
+
+do_apply() {
+  require_root
+
+  local greetd_cfg_src="${REPO_ROOT}/configs/greetd/config.toml"
+  local missing=0
+  for bin in greetd tuigreet systemctl; do
+    if ! command -v "${bin}" >/dev/null 2>&1; then
+      echo "error: required tool '${bin}' not found in PATH (install via: sudo apt install -y greetd tuigreet)" >&2
+      missing=1
+    fi
+  done
+  if [[ ! -f "${greetd_cfg_src}" ]]; then
+    echo "error: required file not found: ${greetd_cfg_src}" >&2
+    missing=1
+  fi
+  if [[ "${missing}" -ne 0 ]]; then
+    exit 1
+  fi
+
+  deploy_binaries_and_configs "cutover"
+
+  local greeter_user
+  greeter_user="$(detect_greeter_user)"
+
+  echo "[cutover] Installing /usr/share/wayland-sessions/gwm.desktop..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] write /usr/share/wayland-sessions/gwm.desktop (Exec=/usr/local/bin/gwm-session, DesktopNames=gwm;GNOME)"
+  else
+    install -d /usr/share/wayland-sessions
+    cat <<'EOF' > /usr/share/wayland-sessions/gwm.desktop
+[Desktop Entry]
+Name=gwm
+Comment=Asymmetric Dual-Monitor Wayland Compositor (OLED + IPS)
+Exec=/usr/local/bin/gwm-session
+Type=Application
+DesktopNames=gwm;GNOME
+EOF
+    chmod 644 /usr/share/wayland-sessions/gwm.desktop
+  fi
+
+  echo "[cutover] Installing /etc/greetd/config.toml (greeter user: ${greeter_user})..."
+  if [[ -f /etc/greetd/config.toml ]]; then
+    local backup="/etc/greetd/config.toml.bak.$(date +%Y%m%d_%H%M%S)"
+    echo "[cutover] Backing up existing /etc/greetd/config.toml -> ${backup}"
+    run_cmd cp -a /etc/greetd/config.toml "${backup}"
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] install ${greetd_cfg_src} -> /etc/greetd/config.toml (user = \"${greeter_user}\")"
+  else
+    install -d /etc/greetd
+    sed "s/^user = \".*\"/user = \"${greeter_user}\"/" "${greetd_cfg_src}" > /etc/greetd/config.toml
+    chmod 644 /etc/greetd/config.toml
+  fi
+
+  if [[ -f /etc/pam.d/greetd ]]; then
+    local need_auth=0
+    local need_session=0
+    grep -qE '^[[:space:]]*auth[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/greetd || need_auth=1
+    grep -qE '^[[:space:]]*session[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/greetd || need_session=1
+
+    if [[ "${need_auth}" -eq 1 || "${need_session}" -eq 1 ]]; then
+      local pam_backup="/etc/pam.d/greetd.bak.$(date +%Y%m%d_%H%M%S)"
+      echo "[cutover] Configuring pam_gnome_keyring.so in /etc/pam.d/greetd (backup: ${pam_backup})..."
+      run_cmd cp -a /etc/pam.d/greetd "${pam_backup}"
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        [[ "${need_auth}" -eq 1 ]] && echo "[dry-run] append 'auth optional pam_gnome_keyring.so' to /etc/pam.d/greetd"
+        [[ "${need_session}" -eq 1 ]] && echo "[dry-run] append 'session optional pam_gnome_keyring.so auto_start' to /etc/pam.d/greetd"
+      else
+        {
+          [[ "${need_auth}" -eq 1 ]] && echo "auth optional pam_gnome_keyring.so"
+          [[ "${need_session}" -eq 1 ]] && echo "session optional pam_gnome_keyring.so auto_start"
+        } >> /etc/pam.d/greetd
+      fi
+    else
+      echo "[cutover] /etc/pam.d/greetd already includes pam_gnome_keyring.so (skipping)."
+    fi
+  else
+    echo "[cutover] warning: /etc/pam.d/greetd not found; skipping pam_gnome_keyring.so wiring."
+  fi
+
+  configure_second_drive_fstab
+
+  echo "[cutover] Switching display manager: disabling gdm3, enabling greetd..."
+  run_cmd systemctl disable gdm3
+  run_cmd systemctl enable --force greetd
+
+  echo ""
+  echo "[cutover] Done! Reboot to enter tuigreet (default: gwm, fallback: Ubuntu/GNOME)."
+  echo "[cutover] Sync future updates anytime with: sudo ${SCRIPT_DIR}/cutover-greetd.sh --sync"
+  echo "[cutover] Rollback anytime with: sudo ${SCRIPT_DIR}/cutover-greetd.sh --rollback"
+}
+
+do_rollback() {
+  require_root
+  echo "[rollback] Disabling greetd and re-enabling gdm3..."
+  run_cmd systemctl disable greetd || true
+  run_cmd systemctl enable --force gdm3
+  echo "[rollback] Done! Reboot (or run 'sudo systemctl start gdm3') to return to GDM3/GNOME."
+}
+
+case "${ACTION}" in
+  apply)
+    do_apply
+    ;;
+  sync)
+    do_sync
+    ;;
+  rollback)
+    do_rollback
+    ;;
+esac

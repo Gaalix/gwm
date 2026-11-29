@@ -1,0 +1,261 @@
+import Quickshell
+import Quickshell.Services.SystemTray
+import Quickshell.Widgets
+import QtQuick
+import QtQuick.Layouts
+
+import "../theme"
+
+Item {
+    id: root
+
+    readonly property var trayItems: SystemTray.items ? SystemTray.items.values : []
+    readonly property bool hasItems: trayItems.length > 0
+
+    property var activeMenuItem: null
+    property var activeMenuAnchor: null
+    property bool menuOpen: false
+
+    property var hoveredItem: null
+    property var hoveredAnchor: null
+    property bool tooltipVisible: false
+
+    signal menuOpening()
+
+    visible: hasItems
+    implicitWidth: hasItems ? trayRow.implicitWidth : 0
+    implicitHeight: 26
+
+    function closeMenu() {
+        menuOpen = false;
+        activeMenuItem = null;
+        activeMenuAnchor = null;
+    }
+
+    function openMenuFor(trayItem, anchorTarget) {
+        if (!trayItem || !trayItem.hasMenu || !trayItem.menu)
+            return;
+
+        tooltipVisible = false;
+        tooltipDelay.stop();
+
+        if (menuOpen && activeMenuItem === trayItem) {
+            closeMenu();
+            return;
+        }
+
+        menuOpening();
+        activeMenuItem = trayItem;
+        activeMenuAnchor = anchorTarget;
+        menuOpen = true;
+    }
+
+    Timer {
+        id: tooltipDelay
+        interval: 280
+        repeat: false
+        onTriggered: {
+            if (root.hoveredItem && root.hoveredAnchor && !root.menuOpen) {
+                root.tooltipVisible = true;
+            }
+        }
+    }
+
+    // Seamless borderless tray icon strip (sits flush on #0D0D10 bar)
+    Row {
+        id: trayRow
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 2
+
+        Repeater {
+            model: SystemTray.items
+
+            delegate: Rectangle {
+                id: iconBtn
+                required property var modelData
+
+                readonly property bool isMenuOwner: root.menuOpen && root.activeMenuItem === modelData
+                readonly property string tipTitle: modelData.tooltipTitle || modelData.title || modelData.id || ""
+
+                width: 26
+                height: 26
+                radius: Theme.radiusXs
+                color: isMenuOwner
+                    ? (iconArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
+                    : (iconArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+
+                Behavior on color {
+                    ColorAnimation { duration: Theme.animFast }
+                }
+
+                IconImage {
+                    id: trayImg
+                    anchors.centerIn: parent
+                    implicitSize: 16
+                    source: modelData.icon || ""
+                    mipmap: true
+                    asynchronous: true
+                }
+
+                Image {
+                    visible: trayImg.status !== Image.Ready && (!modelData.icon || modelData.icon.length === 0)
+                    anchors.centerIn: parent
+                    source: Theme.svgIcon("apps", Theme.textSecondary)
+                    width: 14
+                    height: 14
+                    sourceSize: Qt.size(28, 28)
+                    smooth: true
+                }
+
+                Component.onDestruction: {
+                    if (root.hoveredAnchor === iconBtn) {
+                        tooltipDelay.stop();
+                        root.tooltipVisible = false;
+                        root.hoveredItem = null;
+                        root.hoveredAnchor = null;
+                    }
+                    if (root.activeMenuAnchor === iconBtn) {
+                        root.closeMenu();
+                    }
+                }
+
+                MouseArea {
+                    id: iconArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+
+                    onEntered: {
+                        root.hoveredItem = iconBtn.modelData;
+                        root.hoveredAnchor = iconBtn;
+                        if (!root.menuOpen) {
+                            tooltipDelay.restart();
+                        }
+                    }
+
+                    onExited: {
+                        if (root.hoveredAnchor === iconBtn) {
+                            tooltipDelay.stop();
+                            root.tooltipVisible = false;
+                            root.hoveredItem = null;
+                            root.hoveredAnchor = null;
+                        }
+                    }
+
+                    onClicked: mouse => {
+                        tooltipDelay.stop();
+                        root.tooltipVisible = false;
+
+                        if (mouse.button === Qt.RightButton) {
+                            if (iconBtn.modelData.hasMenu && iconBtn.modelData.menu) {
+                                root.openMenuFor(iconBtn.modelData, iconBtn);
+                            }
+                        } else if (mouse.button === Qt.MiddleButton) {
+                            root.closeMenu();
+                            iconBtn.modelData.secondaryActivate();
+                        } else {
+                            if (iconBtn.modelData.onlyMenu && iconBtn.modelData.hasMenu && iconBtn.modelData.menu) {
+                                root.openMenuFor(iconBtn.modelData, iconBtn);
+                            } else {
+                                root.closeMenu();
+                                iconBtn.modelData.activate();
+                            }
+                        }
+                    }
+
+                    onWheel: wheel => {
+                        if (Math.abs(wheel.angleDelta.y) > 0) {
+                            iconBtn.modelData.scroll(wheel.angleDelta.y, false);
+                        } else if (Math.abs(wheel.angleDelta.x) > 0) {
+                            iconBtn.modelData.scroll(wheel.angleDelta.x, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Minimal Obsidian hover tooltip
+    PopupWindow {
+        id: trayTooltip
+        visible: root.tooltipVisible && !root.menuOpen && root.hoveredItem !== null && root.hoveredAnchor !== null
+        color: "transparent"
+
+        readonly property string tipTitle: root.hoveredItem
+            ? (root.hoveredItem.tooltipTitle || root.hoveredItem.title || root.hoveredItem.id || "")
+            : ""
+        readonly property string tipDesc: root.hoveredItem
+            ? (root.hoveredItem.tooltipDescription || "")
+            : ""
+
+        implicitWidth: Math.min(264, Math.ceil(tipCol.implicitWidth) + 18)
+        implicitHeight: Math.ceil(tipCol.implicitHeight) + 12
+
+        // Guard PopupAnchor::setItem against nullptr (Quickshell 0.3.0 SIGSEGV on null item).
+        anchor {
+            edges: Edges.Bottom
+            gravity: Edges.Bottom
+            adjustment: PopupAdjustment.Slide | PopupAdjustment.Flip
+            margins.top: 6
+        }
+
+        Binding {
+            target: trayTooltip.anchor
+            property: "item"
+            value: root.hoveredAnchor ? root.hoveredAnchor : root
+            when: (root.hoveredAnchor ? root.hoveredAnchor : root) !== null
+            restoreMode: Binding.RestoreNone
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radiusSm
+            color: Theme.bgSurface
+            border.width: Theme.borderWidth
+            border.color: Theme.borderDefault
+
+            ColumnLayout {
+                id: tipCol
+                anchors.centerIn: parent
+                spacing: 2
+
+                Text {
+                    Layout.maximumWidth: 244
+                    text: trayTooltip.tipTitle
+                    color: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    visible: trayTooltip.tipDesc.length > 0 && trayTooltip.tipDesc !== trayTooltip.tipTitle
+                    Layout.maximumWidth: 244
+                    text: trayTooltip.tipDesc
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+            }
+        }
+    }
+
+    // Custom Obsidian DBusMenu Popover
+    TrayMenuPopup {
+        id: menuPopup
+        open: root.menuOpen && root.activeMenuAnchor !== null && root.activeMenuItem !== null
+        anchorItem: root.activeMenuAnchor ? root.activeMenuAnchor : root
+        fallbackAnchor: root
+        menuHandle: root.activeMenuItem ? root.activeMenuItem.menu : null
+        headerTitle: root.activeMenuItem
+            ? (root.activeMenuItem.title || root.activeMenuItem.tooltipTitle || root.activeMenuItem.id || "")
+            : ""
+
+        onCloseRequested: root.closeMenu()
+    }
+}

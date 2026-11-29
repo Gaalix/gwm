@@ -1,17 +1,17 @@
 //! Interactive window pointer grabs delegating seam mapping & live auto-rescaling to `gwm-core`.
 
 use gwm_core::{
-    IpcEvent, LogicalPoint, LogicalRect, OutputId, WindowId, WindowMode,
+    IpcEvent, LogicalPoint, LogicalRect, OutputId, SnapPreset, SsdLayout, WindowId, WindowMode,
     rescale_window_for_output_transition,
 };
 use smithay::backend::input::ButtonState;
 use smithay::desktop::Window;
 use smithay::input::Seat;
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
-    GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
-    GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab, PointerInnerHandle,
-    RelativeMotionEvent,
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
+    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+    MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::utils::{Logical, Point, Rectangle, Serial};
@@ -26,6 +26,8 @@ use crate::state::{
 /// Minimum interactive resize dimensions in logical pixels.
 const MIN_RESIZE_WIDTH: i32 = 160;
 const MIN_RESIZE_HEIGHT: i32 = 120;
+/// Minimum pointer movement (logical pixels) before a maximized/snapped titlebar press un-maximizes.
+const DRAG_UNMAXIMIZE_THRESHOLD_PX: f64 = 4.0;
 
 /// Linux evdev button codes used by `PointerGrab::button` (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`).
 const BTN_LEFT: u32 = 0x110;
@@ -67,6 +69,27 @@ impl ResizeEdges {
     #[must_use]
     pub(crate) const fn contains(self, flag: Self) -> bool {
         (self.0 & flag.0) == flag.0
+    }
+
+    /// Maps the active resize edge/corner combination to its directional [`CursorIcon`].
+    #[must_use]
+    pub(crate) const fn cursor_icon(self) -> CursorIcon {
+        match (
+            self.contains(Self::TOP),
+            self.contains(Self::BOTTOM),
+            self.contains(Self::LEFT),
+            self.contains(Self::RIGHT),
+        ) {
+            (true, false, true, false) => CursorIcon::NwResize,
+            (true, false, false, true) => CursorIcon::NeResize,
+            (false, true, true, false) => CursorIcon::SwResize,
+            (false, true, false, true) => CursorIcon::SeResize,
+            (true, false, false, false) => CursorIcon::NResize,
+            (false, true, false, false) => CursorIcon::SResize,
+            (false, false, true, false) => CursorIcon::WResize,
+            (false, false, false, true) => CursorIcon::EResize,
+            _ => CursorIcon::Default,
+        }
     }
 }
 
@@ -120,6 +143,12 @@ pub(crate) struct MoveWindowGrab {
     window_rect: LogicalRect,
     grab_offset_x: f64,
     grab_offset_y: f64,
+    /// Pointer origin where the move grab began (used to gate un-maximize on a real drag).
+    start_pointer: LogicalPoint,
+    /// `true` when the grabbed window started maximized/fullscreen/snapped and has not yet
+    /// crossed [`DRAG_UNMAXIMIZE_THRESHOLD_PX`] (so plain titlebar clicks & double-clicks never
+    /// prematurely un-maximize the window).
+    pending_unmaximize: bool,
 }
 
 /// Interactive pointer grab that resizes either an `xdg_toplevel` or `X11Surface` window.
@@ -186,58 +215,19 @@ fn start_move_grab_with_data(
     };
 
     let pointer_pos = state.pointer_location;
-    let usable_bounds = state
-        .core
-        .topology
-        .get(output_id)
-        .map(|out| out.usable_bounds);
-
-    // Anchor floating drags to the actual mapped Space origin and committed client geometry
-    // when available so CSD/min-size clients (e.g. GTK4/ptyxis) never jump under the cursor.
     let prior_mode = state.core.windows.get(window_id).map(|r| r.mode);
-    match prior_mode {
+    let pending_unmaximize = match prior_mode {
         Some(WindowMode::Floating(_)) => {
-            if let Some(loc) = state.desktop.space.element_location(&window) {
-                current_rect.x = loc.x;
-                current_rect.y = loc.y;
+            if let Some(outer) = state.window_outer_rect(window_id) {
+                current_rect = outer;
             }
-            let geo = window.geometry();
-            if geo.size.w > 0 && geo.size.h > 0 {
-                current_rect.w = geo.size.w;
-                current_rect.h = geo.size.h;
-            }
+            false
         }
-        Some(WindowMode::Maximized | WindowMode::Fullscreen { .. }) => {
-            if let Some(record) = state.core.windows.get_mut(window_id) {
-                let bounds = usable_bounds.unwrap_or(current_rect);
-                let restored = unmaximize_rect_for_drag(
-                    current_rect,
-                    record.floating_rect,
-                    bounds,
-                    pointer_pos,
-                );
-                current_rect = restored;
-                record.mode = WindowMode::Floating(restored);
-                record.floating_rect = restored;
-                state.apply_window_rect(window_id, restored, WindowMode::Floating(restored));
-            }
-        }
-        Some(WindowMode::Snapped(_)) => {
-            if let Some(record) = state.core.windows.get_mut(window_id) {
-                if let Some(bounds) = usable_bounds {
-                    current_rect = current_rect.clamp_position_within(bounds);
-                }
-                record.mode = WindowMode::Floating(current_rect);
-                record.floating_rect = current_rect;
-                state.apply_window_rect(
-                    window_id,
-                    current_rect,
-                    WindowMode::Floating(current_rect),
-                );
-            }
+        Some(WindowMode::Maximized | WindowMode::Fullscreen { .. } | WindowMode::Snapped(_)) => {
+            true
         }
         None => return,
-    }
+    };
 
     let grab = MoveWindowGrab {
         start_data,
@@ -247,11 +237,21 @@ fn start_move_grab_with_data(
         window_rect: current_rect,
         grab_offset_x: pointer_pos.x - f64::from(current_rect.x),
         grab_offset_y: pointer_pos.y - f64::from(current_rect.y),
+        start_pointer: pointer_pos,
+        pending_unmaximize,
     };
 
     crate::protocols::pointer_constraints::deactivate_active_constraint(state);
     pointer.set_grab(state, grab, serial, smithay::input::pointer::Focus::Clear);
     state.grab_owns_cursor_mapping = true;
+    state.active_drag_window = Some(window_id);
+    state
+        .cursor
+        .set_status(CursorImageStatus::Named(CursorIcon::Grabbing));
+    state.mark_pointer_outputs_dirty(state.pointer_location);
+    if !pending_unmaximize {
+        state.update_drag_snap(output_id, pointer_pos);
+    }
 }
 
 /// Starts an interactive resize grab for `window_id` if the Wayland grab serial is valid.
@@ -399,6 +399,10 @@ fn start_resize_grab_with_data(
     };
     crate::protocols::pointer_constraints::deactivate_active_constraint(state);
     pointer.set_grab(state, grab, serial, smithay::input::pointer::Focus::Clear);
+    state
+        .cursor
+        .set_status(CursorImageStatus::Named(edges.cursor_icon()));
+    state.mark_pointer_outputs_dirty(state.pointer_location);
 }
 
 /// Extracts optional min/max resize bounds for `window` (honoring X11 `WM_NORMAL_HINTS`).
@@ -610,6 +614,34 @@ impl PointerGrab<CompositorState> for MoveWindowGrab {
         data.pointer_location = new_pointer;
         handle.motion(data, None, event);
 
+        if self.pending_unmaximize {
+            let dist =
+                (new_pointer.x - self.start_pointer.x).hypot(new_pointer.y - self.start_pointer.y);
+            if dist < DRAG_UNMAXIMIZE_THRESHOLD_PX {
+                return;
+            }
+            self.pending_unmaximize = false;
+            let bounds = data
+                .core
+                .topology
+                .get(self.current_output)
+                .map_or(self.window_rect, |out| out.usable_bounds);
+            if let Some(record) = data.core.windows.get_mut(self.window_id) {
+                let restored = unmaximize_rect_for_drag(
+                    self.window_rect,
+                    record.floating_rect,
+                    bounds,
+                    self.start_pointer,
+                );
+                self.window_rect = restored;
+                self.grab_offset_x = self.start_pointer.x - f64::from(restored.x);
+                self.grab_offset_y = self.start_pointer.y - f64::from(restored.y);
+                record.mode = WindowMode::Floating(restored);
+                record.floating_rect = restored;
+                data.apply_window_rect(self.window_id, restored, WindowMode::Floating(restored));
+            }
+        }
+
         let prev_rect = self.window_rect;
         let prev_output = self.current_output;
         let step = compute_move_step(
@@ -642,21 +674,31 @@ impl PointerGrab<CompositorState> for MoveWindowGrab {
                 "live auto-rescaled dragged window across monitor seam"
             );
         } else {
+            let content_rect = SsdLayout::compute(
+                step.rect,
+                data.window_has_ssd(self.window_id),
+                WindowMode::Floating(step.rect),
+            )
+            .content_rect;
             data.mark_output_dirty(prev_output);
             data.mark_output_dirty(step.output);
             data.mark_rect_outputs_dirty(Rectangle::new(
                 (prev_rect.x, prev_rect.y).into(),
                 (prev_rect.w.max(1), prev_rect.h.max(1)).into(),
             ));
-            data.desktop
-                .space
-                .map_element(self.window.clone(), (step.rect.x, step.rect.y), false);
+            data.desktop.space.map_element(
+                self.window.clone(),
+                (content_rect.x, content_rect.y),
+                false,
+            );
             data.mark_rect_outputs_dirty(Rectangle::new(
                 (step.rect.x, step.rect.y).into(),
                 (step.rect.w.max(1), step.rect.h.max(1)).into(),
             ));
-            sync_x11_window_geometry(&self.window, step.rect);
+            sync_x11_window_geometry(&self.window, content_rect);
         }
+
+        data.update_drag_snap(step.output, new_pointer);
     }
 
     fn relative_motion(
@@ -781,6 +823,44 @@ impl PointerGrab<CompositorState> for MoveWindowGrab {
 
     fn unset(&mut self, data: &mut CompositorState) {
         data.grab_owns_cursor_mapping = false;
+        data.active_drag_window = None;
+        data.cursor.set_status(CursorImageStatus::default_named());
+        data.mark_pointer_outputs_dirty(data.pointer_location);
+
+        if self.pending_unmaximize {
+            let _ = data.finish_drag_snap();
+            return;
+        }
+
+        if let Some((target_output, zone)) = data.finish_drag_snap() {
+            if target_output != self.current_output {
+                data.mark_output_dirty(self.current_output);
+                data.mark_output_dirty(target_output);
+                self.current_output = target_output;
+            }
+            let clamped_floating = data
+                .core
+                .topology
+                .get(self.current_output)
+                .map_or(self.window_rect, |out| {
+                    clamp_floating_on_drop(self.window_rect, out.usable_bounds)
+                });
+            let preset = zone.to_snap_preset();
+            if let Some(record) = data.core.windows.get_mut(self.window_id) {
+                record.output = self.current_output;
+                record.floating_rect = clamped_floating;
+                record.mode = match preset {
+                    SnapPreset::Maximize => WindowMode::Maximized,
+                    other => WindowMode::Snapped(other),
+                };
+            }
+            data.sync_window_to_space(self.window_id);
+            data.record_window_memory(self.window_id);
+            if let Some(snap) = data.window_snapshot(self.window_id) {
+                data.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+            }
+            return;
+        }
 
         if let Some(usable_bounds) = data
             .core
@@ -800,12 +880,18 @@ impl PointerGrab<CompositorState> for MoveWindowGrab {
                 if size_changed {
                     data.apply_window_rect(self.window_id, clamped, WindowMode::Floating(clamped));
                 } else {
+                    let content_rect = SsdLayout::compute(
+                        clamped,
+                        data.window_has_ssd(self.window_id),
+                        WindowMode::Floating(clamped),
+                    )
+                    .content_rect;
                     data.desktop.space.map_element(
                         self.window.clone(),
-                        (clamped.x, clamped.y),
+                        (content_rect.x, content_rect.y),
                         false,
                     );
-                    sync_x11_window_geometry(&self.window, clamped);
+                    sync_x11_window_geometry(&self.window, content_rect);
                 }
             }
         }
@@ -965,10 +1051,18 @@ impl PointerGrab<CompositorState> for ResizeWindowGrab {
     }
 
     fn unset(&mut self, data: &mut CompositorState) {
+        data.cursor.set_status(CursorImageStatus::default_named());
+        data.mark_pointer_outputs_dirty(data.pointer_location);
         if let Some(toplevel) = self.window.toplevel() {
             set_resizing_flag(toplevel, false);
         } else {
-            sync_x11_window_geometry(&self.window, self.current_rect);
+            let content_rect = SsdLayout::compute(
+                self.current_rect,
+                data.window_has_ssd(self.window_id),
+                WindowMode::Floating(self.current_rect),
+            )
+            .content_rect;
+            sync_x11_window_geometry(&self.window, content_rect);
         }
         data.record_window_memory(self.window_id);
         if let Some(snap) = data.window_snapshot(self.window_id) {

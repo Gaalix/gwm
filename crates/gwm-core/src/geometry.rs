@@ -243,41 +243,60 @@ impl NormalizedRect {
     }
 }
 
-/// Hotkey-driven window snap layouts for hybrid floating + preset workflows.
+/// Hotkey-driven and drag-snap window layouts for hybrid floating + preset workflows.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapPreset {
     /// 100% edge-to-edge fill with zero outer border or split gap.
     Maximize,
     /// Left 65% pane of a 65/35 developer split.
-    #[serde(alias = "dev-split-left")]
+    #[serde(alias = "dev-split-left", alias = "left_65", alias = "left-65")]
     DevSplitLeft,
     /// Right 35% pane of a 65/35 developer split.
-    #[serde(alias = "dev-split-right")]
+    #[serde(alias = "dev-split-right", alias = "right_35", alias = "right-35")]
     DevSplitRight,
-    /// Left 50% pane of a balanced 50/50 split.
-    #[serde(alias = "half-left")]
+    /// Left 50% pane of a balanced 50/50 vertical split.
+    #[serde(alias = "half-left", alias = "left_half", alias = "left-half")]
     HalfLeft,
-    /// Right 50% pane of a balanced 50/50 split.
-    #[serde(alias = "half-right")]
+    /// Right 50% pane of a balanced 50/50 vertical split.
+    #[serde(alias = "half-right", alias = "right_half", alias = "right-half")]
     HalfRight,
+    /// Top 50% pane of a balanced 50/50 horizontal split.
+    #[serde(alias = "top-half", alias = "half_top", alias = "half-top")]
+    TopHalf,
+    /// Bottom 50% pane of a balanced 50/50 horizontal split.
+    #[serde(alias = "bottom-half", alias = "half_bottom", alias = "half-bottom")]
+    BottomHalf,
+    /// Top-left 2×2 quarter pane.
+    #[serde(alias = "top-left")]
+    TopLeft,
+    /// Top-right 2×2 quarter pane.
+    #[serde(alias = "top-right")]
+    TopRight,
+    /// Bottom-left 2×2 quarter pane.
+    #[serde(alias = "bottom-left")]
+    BottomLeft,
+    /// Bottom-right 2×2 quarter pane.
+    #[serde(alias = "bottom-right")]
+    BottomRight,
 }
 
 /// Computes the canonical logical rectangle for `preset` within `output_bounds`.
 ///
 /// `SnapPreset::Maximize` always fills 100% of `output_bounds` with zero gap/border.
-/// Split presets reserve `split_gap_px` (clamped to `[0, output_bounds.w]`) between the
-/// left and right panes so left and right panes sum cleanly to `output_bounds.w`.
+/// Split and quarter presets reserve `split_gap_px` (clamped to `[0, axis_extent]`) along
+/// interior seams so adjacent halves and quarters tile seamlessly without overhang or overlap,
+/// even on odd pixel dimensions.
 #[must_use]
 pub fn snap_rect(output_bounds: LogicalRect, preset: SnapPreset, split_gap_px: i32) -> LogicalRect {
     match preset {
         SnapPreset::Maximize => output_bounds,
         SnapPreset::DevSplitLeft => {
-            let (left_w, _, _) = horizontal_split(output_bounds.w, split_gap_px, 0.65);
+            let (left_w, _, _) = split_axis(output_bounds.w, split_gap_px, 0.65);
             LogicalRect::new(output_bounds.x, output_bounds.y, left_w, output_bounds.h)
         }
         SnapPreset::DevSplitRight => {
-            let (left_w, gap, right_w) = horizontal_split(output_bounds.w, split_gap_px, 0.65);
+            let (left_w, gap, right_w) = split_axis(output_bounds.w, split_gap_px, 0.65);
             LogicalRect::new(
                 output_bounds.x.saturating_add(left_w).saturating_add(gap),
                 output_bounds.y,
@@ -286,11 +305,11 @@ pub fn snap_rect(output_bounds: LogicalRect, preset: SnapPreset, split_gap_px: i
             )
         }
         SnapPreset::HalfLeft => {
-            let (left_w, _, _) = horizontal_split(output_bounds.w, split_gap_px, 0.50);
+            let (left_w, _, _) = split_axis(output_bounds.w, split_gap_px, 0.50);
             LogicalRect::new(output_bounds.x, output_bounds.y, left_w, output_bounds.h)
         }
         SnapPreset::HalfRight => {
-            let (left_w, gap, right_w) = horizontal_split(output_bounds.w, split_gap_px, 0.50);
+            let (left_w, gap, right_w) = split_axis(output_bounds.w, split_gap_px, 0.50);
             LogicalRect::new(
                 output_bounds.x.saturating_add(left_w).saturating_add(gap),
                 output_bounds.y,
@@ -298,17 +317,65 @@ pub fn snap_rect(output_bounds: LogicalRect, preset: SnapPreset, split_gap_px: i
                 output_bounds.h,
             )
         }
+        SnapPreset::TopHalf => {
+            let (top_h, _, _) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(output_bounds.x, output_bounds.y, output_bounds.w, top_h)
+        }
+        SnapPreset::BottomHalf => {
+            let (top_h, gap, bottom_h) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(
+                output_bounds.x,
+                output_bounds.y.saturating_add(top_h).saturating_add(gap),
+                output_bounds.w,
+                bottom_h,
+            )
+        }
+        SnapPreset::TopLeft => {
+            let (left_w, _, _) = split_axis(output_bounds.w, split_gap_px, 0.50);
+            let (top_h, _, _) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(output_bounds.x, output_bounds.y, left_w, top_h)
+        }
+        SnapPreset::TopRight => {
+            let (left_w, x_gap, right_w) = split_axis(output_bounds.w, split_gap_px, 0.50);
+            let (top_h, _, _) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(
+                output_bounds.x.saturating_add(left_w).saturating_add(x_gap),
+                output_bounds.y,
+                right_w,
+                top_h,
+            )
+        }
+        SnapPreset::BottomLeft => {
+            let (left_w, _, _) = split_axis(output_bounds.w, split_gap_px, 0.50);
+            let (top_h, y_gap, bottom_h) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(
+                output_bounds.x,
+                output_bounds.y.saturating_add(top_h).saturating_add(y_gap),
+                left_w,
+                bottom_h,
+            )
+        }
+        SnapPreset::BottomRight => {
+            let (left_w, x_gap, right_w) = split_axis(output_bounds.w, split_gap_px, 0.50);
+            let (top_h, y_gap, bottom_h) = split_axis(output_bounds.h, split_gap_px, 0.50);
+            LogicalRect::new(
+                output_bounds.x.saturating_add(left_w).saturating_add(x_gap),
+                output_bounds.y.saturating_add(top_h).saturating_add(y_gap),
+                right_w,
+                bottom_h,
+            )
+        }
     }
 }
 
-/// Computes `(left_width, effective_gap, right_width)` so `left + gap + right == total_w`.
-fn horizontal_split(total_w: i32, split_gap_px: i32, left_fraction: f64) -> (i32, i32, i32) {
-    let total = total_w.max(0);
+/// Computes `(first_extent, effective_gap, second_extent)` so `first + gap + second == total`.
+fn split_axis(total: i32, split_gap_px: i32, first_fraction: f64) -> (i32, i32, i32) {
+    let total = total.max(0);
     let gap = split_gap_px.clamp(0, total);
     let usable = total - gap;
-    let left_w = round_clamped_i32(f64::from(usable) * left_fraction).clamp(0, usable);
-    let right_w = usable - left_w;
-    (left_w, gap, right_w)
+    let first = round_clamped_i32(f64::from(usable) * first_fraction).clamp(0, usable);
+    let second = usable - first;
+    (first, gap, second)
 }
 
 /// Computes the vertical height scale ratio `to_height / from_height` between two outputs.
@@ -468,6 +535,92 @@ mod tests {
         assert_eq!(right_with_gap.x, left_with_gap.right() + 1);
         assert_eq!(right_with_gap.right(), secondary.right());
         assert_eq!(left_with_gap.w + 1 + right_with_gap.w, secondary.w);
+    }
+
+    #[test]
+    fn snap_presets_halves_and_quarters_tile_seamlessly_on_even_and_odd_bounds() {
+        // Odd width and odd height with non-zero origin (e.g. bar offset).
+        let odd = LogicalRect::new(10, 37, 1921, 1049);
+
+        // 0px gap: adjacent halves and quarters share exact edges with 0px gap and 0px overlap.
+        let left = snap_rect(odd, SnapPreset::HalfLeft, 0);
+        let right = snap_rect(odd, SnapPreset::HalfRight, 0);
+        assert_eq!(left.x, odd.x);
+        assert_eq!(left.right(), right.x);
+        assert_eq!(right.right(), odd.right());
+        assert_eq!(left.w + right.w, odd.w);
+        assert_eq!(left.h, odd.h);
+        assert_eq!(right.h, odd.h);
+
+        let top = snap_rect(odd, SnapPreset::TopHalf, 0);
+        let bottom = snap_rect(odd, SnapPreset::BottomHalf, 0);
+        assert_eq!(top.y, odd.y);
+        assert_eq!(top.bottom(), bottom.y);
+        assert_eq!(bottom.bottom(), odd.bottom());
+        assert_eq!(top.h + bottom.h, odd.h);
+        assert_eq!(top.w, odd.w);
+        assert_eq!(bottom.w, odd.w);
+
+        let tl = snap_rect(odd, SnapPreset::TopLeft, 0);
+        let tr = snap_rect(odd, SnapPreset::TopRight, 0);
+        let bl = snap_rect(odd, SnapPreset::BottomLeft, 0);
+        let br = snap_rect(odd, SnapPreset::BottomRight, 0);
+        assert_eq!(tl.x, odd.x);
+        assert_eq!(tl.y, odd.y);
+        assert_eq!(tl.right(), tr.x);
+        assert_eq!(tr.right(), odd.right());
+        assert_eq!(bl.x, odd.x);
+        assert_eq!(bl.right(), br.x);
+        assert_eq!(br.right(), odd.right());
+        assert_eq!(tl.bottom(), bl.y);
+        assert_eq!(tr.bottom(), br.y);
+        assert_eq!(bl.bottom(), odd.bottom());
+        assert_eq!(br.bottom(), odd.bottom());
+        assert_eq!(tl.w, bl.w);
+        assert_eq!(tr.w, br.w);
+        assert_eq!(tl.h, tr.h);
+        assert_eq!(bl.h, br.h);
+
+        // 1px gap: interior seams preserve exact 1px crosshair without overhang.
+        let tl1 = snap_rect(odd, SnapPreset::TopLeft, 1);
+        let tr1 = snap_rect(odd, SnapPreset::TopRight, 1);
+        let bl1 = snap_rect(odd, SnapPreset::BottomLeft, 1);
+        let br1 = snap_rect(odd, SnapPreset::BottomRight, 1);
+        assert_eq!(tl1.right() + 1, tr1.x);
+        assert_eq!(tr1.right(), odd.right());
+        assert_eq!(tl1.bottom() + 1, bl1.y);
+        assert_eq!(bl1.bottom(), odd.bottom());
+        assert_eq!(br1.right(), odd.right());
+        assert_eq!(br1.bottom(), odd.bottom());
+    }
+
+    #[test]
+    fn snap_preset_serde_supports_canonical_and_alias_names() {
+        let cases = [
+            ("\"maximize\"", SnapPreset::Maximize),
+            ("\"dev_split_left\"", SnapPreset::DevSplitLeft),
+            ("\"left_65\"", SnapPreset::DevSplitLeft),
+            ("\"left-65\"", SnapPreset::DevSplitLeft),
+            ("\"dev_split_right\"", SnapPreset::DevSplitRight),
+            ("\"right_35\"", SnapPreset::DevSplitRight),
+            ("\"half_left\"", SnapPreset::HalfLeft),
+            ("\"left_half\"", SnapPreset::HalfLeft),
+            ("\"left-half\"", SnapPreset::HalfLeft),
+            ("\"half_right\"", SnapPreset::HalfRight),
+            ("\"right_half\"", SnapPreset::HalfRight),
+            ("\"top_half\"", SnapPreset::TopHalf),
+            ("\"top-half\"", SnapPreset::TopHalf),
+            ("\"bottom_half\"", SnapPreset::BottomHalf),
+            ("\"bottom-half\"", SnapPreset::BottomHalf),
+            ("\"top_left\"", SnapPreset::TopLeft),
+            ("\"top_right\"", SnapPreset::TopRight),
+            ("\"bottom_left\"", SnapPreset::BottomLeft),
+            ("\"bottom_right\"", SnapPreset::BottomRight),
+        ];
+        for (raw, expected) in cases {
+            let decoded: SnapPreset = serde_json::from_str(raw).unwrap();
+            assert_eq!(decoded, expected);
+        }
     }
 
     #[test]

@@ -6,17 +6,25 @@
 //! IPC DTOs with zero Wayland, Smithay, or OS I/O dependencies.
 
 pub mod config;
+pub mod decoration;
 pub mod error;
 pub mod geometry;
 pub mod ids;
 pub mod ipc;
 pub mod memory;
+pub mod snap;
+pub mod switcher;
 pub mod topology;
 pub mod window;
 
 pub use config::{
     AccelProfile, CommandConfig, GwmConfig, IdleConfig, InputConfig, KeyAction, KeybindingSpec,
-    Modifier, ModifierFlags, RuleMode, WindowRule, default_keybindings,
+    Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig, WindowRule,
+    default_keybindings,
+};
+pub use decoration::{
+    SSD_BORDER_WIDTH, SSD_BUTTON_RIGHT_INSET, SSD_BUTTON_WIDTH, SSD_CORNER_RADIUS,
+    SSD_TITLEBAR_HEIGHT, SsdButton, SsdHit, SsdLayout,
 };
 pub use error::CoreError;
 pub use geometry::{
@@ -25,13 +33,22 @@ pub use geometry::{
 };
 pub use ids::{MonitorRole, OutputId, OutputPresence, WindowId, WorkspaceId};
 pub use ipc::{
-    DpmsAction, IpcEvent, IpcRequest, IpcResponse, MemorySnapshot, MonitorTarget, OutputSnapshot,
-    StateSnapshot, WindowSnapshot, decode_ndjson_line, encode_ndjson_line,
+    DpmsAction, IpcEvent, IpcRequest, IpcResponse, MemorySnapshot, MonitorTarget, OsdKind,
+    OutputSnapshot, OverlayKind, ShaderPatch, ShaderState, StateSnapshot, WindowSnapshot,
+    decode_ndjson_line, encode_ndjson_line,
 };
 pub use memory::{
     DEFAULT_DIALOG_SIZE, FLOATING_CASCADE_OFFSET_PX, InitialPlacement, PersistedMode,
     PlacementRequest, PlacementSource, WindowMemoryEntry, WindowMemoryStore,
     resolve_initial_placement,
 };
+pub use snap::{
+    DragSnapEvaluation, SNAP_CORNER_HEIGHT, SNAP_EDGE_THRESHOLD, SNAP_PILL_CELL_GAP,
+    SNAP_PILL_HEIGHT, SNAP_PILL_HOVER_PAD, SNAP_PILL_LAYOUT_COUNT, SNAP_PILL_LAYOUT_GAP,
+    SNAP_PILL_LAYOUT_HEIGHT, SNAP_PILL_LAYOUT_WIDTH, SNAP_PILL_PADDING, SNAP_PILL_TOP_MARGIN,
+    SNAP_PILL_TRIGGER_HEIGHT, SNAP_PILL_TRIGGER_PAD_X, SNAP_PILL_WIDTH, SnapDropZone,
+    evaluate_drag_snap, evaluate_drag_snap_on_output, output_local_usable_bounds, snap_pill_rect,
+};
+pub use switcher::WindowSwitcherState;
 pub use topology::{CursorMoveResult, MonitorSpec, OutputRecord, Topology};
 pub use window::{WindowArena, WindowMode, WindowRecord};

@@ -1,0 +1,24 @@
+[Desktop Entry]
+Version=1.0
+Name=Ghostty
+Type=Application
+Comment=A terminal emulator
+TryExec=/usr/bin/ghostty
+Exec=/usr/bin/ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config
+Icon=com.mitchellh.ghostty
+Categories=System;TerminalEmulator;
+Keywords=terminal;tty;pty;
+StartupNotify=true
+StartupWMClass=com.mitchellh.ghostty
+Terminal=false
+Actions=new-window;
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--class=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--wait-after-command
+DBusActivatable=false
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/bin/ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config

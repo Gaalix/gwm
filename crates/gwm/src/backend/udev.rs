@@ -19,7 +19,7 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, VrrSupport};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
     ButtonState, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
@@ -30,6 +30,7 @@ use smithay::backend::renderer::{Color32F, ImportDma as _};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
+use smithay::desktop::layer_map_for_output;
 use smithay::input::keyboard::{ModifiersState, keysyms};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode as OutputMode, Output};
@@ -46,7 +47,9 @@ use smithay::reexports::input::{
 };
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::{DeviceFd, Scale};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{DeviceFd, Logical, Rectangle, Scale};
+use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, error, info, trace, warn};
 
@@ -55,9 +58,10 @@ use crate::error::CompositorError;
 use crate::input;
 use crate::ipc;
 use crate::protocols::{
-    companion, dmabuf, drm_syncobj, layer_shell, pointer_constraints, xwayland,
+    companion, dmabuf, drm_syncobj, layer_shell, pointer_constraints, screencopy, xwayland,
 };
 use crate::render::{self, GwmRenderElement, RenderCache};
+use crate::shaders::{self, DirectScanoutEligibility, OutputShaderPass};
 use crate::state::{CompositorState, OutputSet};
 
 /// Fixed DRM primary node for the single-NVIDIA-GPU workstation (`/dev/dri/card1`).
@@ -326,6 +330,12 @@ impl DrmScanner {
 struct ActiveOutputSurface {
     compositor: GbmDrmCompositor,
     crtc: crtc::Handle,
+    /// Connector VRR capability queried at modeset (`VRR_ENABLED` starts explicitly `0`).
+    vrr_support: VrrSupport,
+    /// Last applied DRM `VRR_ENABLED` state (updated strictly on fullscreen transitions).
+    vrr_active: bool,
+    /// Last logged `wp-tearing-control-v1` async presentation hint on this output.
+    async_tearing_requested: bool,
 }
 
 /// Per-[`OutputId`] hardware state tracked inside [`UdevLoopData`].
@@ -433,9 +443,11 @@ fn open_card1_graphics(
         gbm.clone(),
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     );
-    // Phase 3 forces GLES compositing via `FrameFlags::empty()`; keep `import_node: None`
-    // so direct scanout is cleanly reserved for Phase 4.
-    let exporter = GbmFramebufferExporter::new(gbm, None);
+    // Pass the resolved render node (`renderD128`) as `import_node` so `DrmCompositor` can
+    // import client DMA-BUFs for zero-copy primary-plane Direct Scanout on `DP-1` whenever
+    // `FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT` is enabled.
+    let render_node_for_scanout = dmabuf::resolve_render_node(drm_node);
+    let exporter = GbmFramebufferExporter::new(gbm, Some(render_node_for_scanout));
 
     Ok(Card1Graphics {
         drm_device,
@@ -467,7 +479,7 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         drm_node,
         allocator,
         exporter,
-        renderer,
+        mut renderer,
     } = open_card1_graphics(&mut session, &target_gpu_path)?;
 
     let mut display = Display::<CompositorState>::new()
@@ -525,6 +537,8 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
     }
 
     let applied_config_generation = state.config_generation;
+    let mut render_cache = RenderCache::new();
+    render_cache.precompile_shaders(&mut renderer);
     let mut loop_data = UdevLoopData {
         state,
         display,
@@ -543,7 +557,7 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         idle_timer_token: None,
         last_input_at: Instant::now(),
         applied_config_generation,
-        render_cache: RenderCache::new(),
+        render_cache,
         elements_buf: Vec::with_capacity(64),
         scheduled_outputs_buf: Vec::with_capacity(4),
     };
@@ -897,7 +911,7 @@ fn activate_scanned_connector(
     );
     output.set_preferred(output_mode);
 
-    let compositor = create_drm_compositor_with_fallback(
+    let mut compositor = create_drm_compositor_with_fallback(
         &mut data.drm_device,
         &data.allocator,
         &data.exporter,
@@ -908,6 +922,8 @@ fn activate_scanned_connector(
         conn.handle,
         &conn.name,
     )?;
+
+    let (vrr_support, vrr_active) = init_connector_vrr(&mut compositor, conn.handle, &conn.name);
 
     let chosen_format = compositor.format();
     let chosen_modifiers = compositor.modifiers().to_vec();
@@ -922,6 +938,8 @@ fn activate_scanned_connector(
         refresh_mhz,
         format = ?chosen_format,
         modifiers = ?chosen_modifiers,
+        ?vrr_support,
+        vrr_active,
         "activated DRM output with independent DrmCompositor"
     );
 
@@ -929,13 +947,79 @@ fn activate_scanned_connector(
         slot.active = Some(ActiveOutputSurface {
             compositor,
             crtc: crtc_handle,
+            vrr_support,
+            vrr_active,
+            async_tearing_requested: false,
         });
         slot.park_reason = None;
         slot.render_state.mark_dirty();
     }
 
+    data.state
+        .update_output_telemetry(output_id, false, vrr_active);
     set_topology_presence_and_emit(&mut data.state, output_id, OutputPresence::Active);
     Ok(())
+}
+
+/// Probes connector VRR support and explicitly locks `VRR_ENABLED = 0` at desktop startup to
+/// prevent WOLED dark-scene gamma flicker until an eligible fullscreen surface engages VRR.
+fn init_connector_vrr(
+    compositor: &mut GbmDrmCompositor,
+    connector_handle: connector::Handle,
+    connector_name: &str,
+) -> (VrrSupport, bool) {
+    let vrr_support = compositor
+        .vrr_supported(connector_handle)
+        .unwrap_or(VrrSupport::NotSupported);
+    if !matches!(vrr_support, VrrSupport::NotSupported)
+        && let Err(err) = compositor.use_vrr(false)
+    {
+        warn!(
+            connector = connector_name,
+            ?err,
+            "failed to explicitly initialize VRR_ENABLED=0 at modeset"
+        );
+    }
+    (vrr_support, compositor.vrr_enabled())
+}
+
+/// Splits queried EGL render formats into:
+/// - primary explicit tiled/vendor formats (excluding `Modifier::Invalid` and `Modifier::Linear`
+///   when explicit vendor modifiers exist, so `gbm_bo_create_with_modifiers2` never fails `EINVAL`
+///   due to `DRM_FORMAT_MOD_INVALID` mixed into the primary list), and
+/// - linear/implicit fallback formats used if explicit modifier allocation fails.
+#[must_use]
+fn partition_drm_render_formats(renderer_formats: &[Format]) -> (Vec<Format>, Vec<Format>) {
+    let explicit: Vec<Format> = renderer_formats
+        .iter()
+        .copied()
+        .filter(|fmt| !matches!(fmt.modifier, Modifier::Invalid | Modifier::Linear))
+        .collect();
+
+    let mut fallback: Vec<Format> = renderer_formats
+        .iter()
+        .copied()
+        .filter(|fmt| matches!(fmt.modifier, Modifier::Linear | Modifier::Invalid))
+        .collect();
+    if fallback.is_empty() {
+        for code in PREFERRED_COLOR_FORMATS {
+            fallback.push(Format {
+                code,
+                modifier: Modifier::Linear,
+            });
+            fallback.push(Format {
+                code,
+                modifier: Modifier::Invalid,
+            });
+        }
+    }
+
+    let primary = if explicit.is_empty() {
+        fallback.clone()
+    } else {
+        explicit
+    };
+    (primary, fallback)
 }
 
 /// Allocates a [`GbmDrmCompositor`] using queried EGL render formats/modifiers, logging the
@@ -959,9 +1043,10 @@ fn create_drm_compositor_with_fallback(
         .iter()
         .copied()
         .collect();
+    let (primary_formats, fallback_formats) = partition_drm_render_formats(&renderer_formats);
     let cursor_size = drm_device.cursor_size();
 
-    // Attempt 1: Full queried EGL/DRM explicit modifiers.
+    // Attempt 1: Deterministic explicit vendor/tiled modifiers (no `Modifier::Invalid` mixed in).
     let surface = drm_device
         .create_surface(crtc_handle, mode, &[connector_handle])
         .map_err(|err| {
@@ -977,7 +1062,7 @@ fn create_drm_compositor_with_fallback(
         allocator.clone(),
         exporter.clone(),
         PREFERRED_COLOR_FORMATS,
-        renderer_formats.iter().copied(),
+        primary_formats,
         cursor_size,
         None,
     ) {
@@ -988,24 +1073,6 @@ fn create_drm_compositor_with_fallback(
                 ?explicit_err,
                 "explicit modifier DrmCompositor init failed; retrying with linear/implicit modifiers"
             );
-
-            let mut fallback_formats: Vec<Format> = renderer_formats
-                .iter()
-                .copied()
-                .filter(|fmt| matches!(fmt.modifier, Modifier::Linear | Modifier::Invalid))
-                .collect();
-            if fallback_formats.is_empty() {
-                for code in PREFERRED_COLOR_FORMATS {
-                    fallback_formats.push(Format {
-                        code,
-                        modifier: Modifier::Linear,
-                    });
-                    fallback_formats.push(Format {
-                        code,
-                        modifier: Modifier::Invalid,
-                    });
-                }
-            }
 
             let fallback_surface = drm_device
                 .create_surface(crtc_handle, mode, &[connector_handle])
@@ -1195,6 +1262,7 @@ fn handle_session_event(data: &mut UdevLoopData, event: SessionEvent) {
         SessionEvent::PauseSession => {
             info!("libseat session paused — suspending libinput and pausing card1 DRM device");
             data.session_active = false;
+            data.state.protocols.screencopy.fail_all_pending();
             pointer_constraints::deactivate_active_constraint(&mut data.state);
             cancel_idle_timer(data);
             cancel_all_fallback_frame_callback_timers(data);
@@ -1417,6 +1485,11 @@ fn apply_dpms_action(data: &mut UdevLoopData, action: DpmsAction, target: Option
 /// preserving every window's logical bounds in `WindowArena` and `Space`.
 fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason) {
     cancel_fallback_frame_callback_timer(data, output_id);
+    data.state
+        .protocols
+        .screencopy
+        .fail_pending_for_output(output_id);
+    data.state.update_output_telemetry(output_id, false, false);
     if let Some(slot) = data.outputs.get_mut(output_id) {
         if let Some(mut active) = slot.active.take()
             && data.session_active
@@ -1437,6 +1510,11 @@ fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason)
 /// Parks an output's logical presence when no active CRTC was created yet (e.g. disconnected on boot).
 fn park_output_logical_only(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason) {
     cancel_fallback_frame_callback_timer(data, output_id);
+    data.state
+        .protocols
+        .screencopy
+        .fail_pending_for_output(output_id);
+    data.state.update_output_telemetry(output_id, false, false);
     if let Some(slot) = data.outputs.get_mut(output_id) {
         slot.active = None;
         slot.park_reason = Some(reason);
@@ -1751,6 +1829,10 @@ pub(crate) fn fallback_frame_callback_interval(refresh_mhz: u32) -> Duration {
 
 /// Computes which outputs need a redraw for a pointer move (`old_pos -> new_pos`).
 ///
+/// Marks strictly the owning output of `old_pos` and the owning output of `new_pos` so seam
+/// crossings atomically clear the source output and render the post-warp cursor on the
+/// destination output without ever waking the adjacent output before crossing.
+///
 /// Returns an empty [`OutputSet`] when the cursor is hidden or stationary (e.g. `PointerConstraint::Locked`).
 #[must_use]
 fn pointer_motion_dirty_outputs(
@@ -1763,13 +1845,11 @@ fn pointer_motion_dirty_outputs(
     if !cursor_visible || old_pos == new_pos {
         return set;
     }
-    for (output_id, record) in topology.iter() {
-        let bounds = record.spec.logical_bounds;
-        if render::pointer_near_output(old_pos, bounds, render::CURSOR_SEAM_MARGIN_PX)
-            || render::pointer_near_output(new_pos, bounds, render::CURSOR_SEAM_MARGIN_PX)
-        {
-            set.mark(output_id);
-        }
+    if let Some((old_id, _)) = topology.output_at(old_pos) {
+        set.mark(old_id);
+    }
+    if let Some((new_id, _)) = topology.output_at(new_pos) {
+        set.mark(new_id);
     }
     set
 }
@@ -1860,19 +1940,40 @@ fn cancel_all_fallback_frame_callback_timers(data: &mut UdevLoopData) {
 /// never waking unrelated outputs or invoking GPU rendering for bare `wl_surface::frame` commits.
 fn apply_pending_redraw(data: &mut UdevLoopData) {
     let pending = data.state.take_pending_redraw();
-    if pending.dirty.is_empty() && pending.frame_callbacks.is_empty() {
+    let has_screencopy = data.state.protocols.screencopy.has_actionable_pending();
+    if pending.dirty.is_empty() && pending.frame_callbacks.is_empty() && !has_screencopy {
         return;
     }
     if !data.session_active {
+        if has_screencopy {
+            data.state.protocols.screencopy.fail_all_pending();
+        }
         return;
     }
 
     data.scheduled_outputs_buf.clear();
+    let mut inactive_outputs: [Option<OutputId>; 8] = [None; 8];
+    let mut inactive_len = 0_usize;
+
     for (output_id, record) in data.state.core.topology.iter() {
-        if record.presence != OutputPresence::Active {
+        let slot_active = data
+            .outputs
+            .get(output_id)
+            .is_some_and(|slot| slot.active.is_some());
+        if record.presence != OutputPresence::Active || !slot_active {
+            if has_screencopy && inactive_len < inactive_outputs.len() {
+                inactive_outputs[inactive_len] = Some(output_id);
+                inactive_len += 1;
+            }
             continue;
         }
-        if pending.dirty.contains(output_id) {
+        let needs_capture = has_screencopy
+            && data
+                .state
+                .protocols
+                .screencopy
+                .has_actionable_pending_for(output_id);
+        if pending.dirty.contains(output_id) || needs_capture {
             if let Some(slot) = data.outputs.get_mut(output_id)
                 && slot.active.is_some()
             {
@@ -1881,6 +1982,13 @@ fn apply_pending_redraw(data: &mut UdevLoopData) {
         } else if pending.frame_callbacks.contains(output_id) {
             data.scheduled_outputs_buf.push(output_id);
         }
+    }
+
+    for output_id in inactive_outputs.into_iter().take(inactive_len).flatten() {
+        data.state
+            .protocols
+            .screencopy
+            .fail_pending_for_output(output_id);
     }
 
     for idx in 0..data.scheduled_outputs_buf.len() {
@@ -1925,26 +2033,147 @@ fn flush_scheduled_outputs(data: &mut UdevLoopData) {
     }
 }
 
-/// Renders and queues a single frame for `output_id` via its independent [`DrmCompositor`]
-/// using `FrameFlags::empty()` (GLES compositing pass in Phase 3).
-fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
-    if !data.session_active {
-        return;
+/// Snapshot of per-output window and layer state used for Direct Scanout, VRR, and async tearing.
+struct OutputScanoutInspection {
+    has_single_eligible_window: bool,
+    has_vrr_eligible_fullscreen: bool,
+    fullscreen_surface: Option<WlSurface>,
+    has_blocking_layers: bool,
+}
+
+/// Inspects visible windows and `Overlay`/`Top` layers on `output_id` for Direct Scanout & VRR.
+fn inspect_output_scanout_state(
+    state: &CompositorState,
+    output_id: OutputId,
+) -> OutputScanoutInspection {
+    let mut visible_count = 0_usize;
+    let mut eligible_window = false;
+    let mut vrr_fullscreen = false;
+    let mut fullscreen_surface = None;
+
+    for (window_id, record) in state.core.windows.windows_on_output(output_id) {
+        if record.minimized {
+            continue;
+        }
+        visible_count += 1;
+        match record.mode {
+            WindowMode::Fullscreen { vrr_eligible } => {
+                eligible_window = true;
+                if vrr_eligible {
+                    vrr_fullscreen = true;
+                }
+                if let Some(win) = state.desktop.windows.get(window_id) {
+                    fullscreen_surface = xwayland::window_wl_surface(win);
+                }
+            }
+            WindowMode::Maximized => {
+                // Solo zero-SSD zero-border maximized windows on DP-1 can direct-scanout cleanly.
+                if !state.window_has_ssd(window_id) {
+                    eligible_window = true;
+                }
+            }
+            WindowMode::Floating(_) | WindowMode::Snapped(_) => {}
+        }
     }
-    let Some(role) = data
-        .state
-        .core
-        .topology
-        .get(output_id)
-        .map(|record| record.spec.role)
-    else {
-        return;
-    };
-    let clear_color = Color32F::from(render::background_color_for_role(role));
+
+    let has_blocking_layers = state.desktop.outputs.get(output_id).is_some_and(|output| {
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Overlay).next().is_some() || map.layers_on(Layer::Top).next().is_some()
+    });
+
+    OutputScanoutInspection {
+        has_single_eligible_window: visible_count == 1 && eligible_window,
+        has_vrr_eligible_fullscreen: vrr_fullscreen,
+        fullscreen_surface,
+        has_blocking_layers,
+    }
+}
+
+/// Applies conditional fullscreen-only VRR (`DP-1`) and tracks `wp-tearing-control-v1` hints,
+/// mutating DRM properties strictly on state transitions (zero per-frame ioctl churn).
+fn sync_output_vrr_and_tearing(
+    active: &mut ActiveOutputSurface,
+    state: &CompositorState,
+    output_id: OutputId,
+    role: MonitorRole,
+    scanout: &OutputScanoutInspection,
+) -> bool {
+    let vrr_capable = !matches!(active.vrr_support, VrrSupport::NotSupported);
+    let want_vrr =
+        shaders::should_enable_vrr(role, vrr_capable, scanout.has_vrr_eligible_fullscreen);
+    if want_vrr != active.vrr_active {
+        match active.compositor.use_vrr(want_vrr) {
+            Ok(()) => {
+                active.vrr_active = active.compositor.vrr_enabled();
+                info!(
+                    ?output_id,
+                    vrr_active = active.vrr_active,
+                    "updated DP-1 conditional fullscreen-only VRR_ENABLED state"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    ?output_id,
+                    want_vrr,
+                    ?err,
+                    "failed to toggle DRM VRR_ENABLED"
+                );
+                active.vrr_active = active.compositor.vrr_enabled();
+            }
+        }
+    }
+
+    let wants_tearing = scanout
+        .fullscreen_surface
+        .as_ref()
+        .is_some_and(|surface| state.surface_wants_tearing(surface));
+    let want_async = shaders::should_request_async_tearing(
+        role,
+        scanout.fullscreen_surface.is_some(),
+        active.vrr_active,
+        wants_tearing,
+    );
+    if want_async != active.async_tearing_requested {
+        active.async_tearing_requested = want_async;
+        debug!(
+            ?output_id,
+            async_tearing = want_async,
+            "updated fullscreen wp-tearing-control-v1 presentation hint (vsync fallback on Smithay 0.7 atomic DRM)"
+        );
+    }
+
+    active.vrr_active
+}
+
+/// Builds raw elements for `output_id`, executes any active per-output GLES post-process shader
+/// pass (bypassing sRGB clamp during Direct Scanout), and returns `(post_element, frame_flags)`.
+fn prepare_output_frame_elements(
+    data: &mut UdevLoopData,
+    output_id: OutputId,
+    role: MonitorRole,
+    bounds: gwm_core::LogicalRect,
+    clear_color: Color32F,
+    scanout: &OutputScanoutInspection,
+) -> (Option<GwmRenderElement>, FrameFlags) {
     let scale = Scale::from(1.0);
+    let now = Instant::now();
+    let shader_cfg = *data.state.shader_state();
+    let dim_mult = data.state.oled_dim_multiplier(now);
+    let ds_eligible = shaders::is_direct_scanout_eligible(DirectScanoutEligibility {
+        role,
+        has_single_eligible_window: scanout.has_single_eligible_window,
+        has_blocking_layers: scanout.has_blocking_layers,
+        has_pending_screencopy: data
+            .state
+            .protocols
+            .screencopy
+            .has_actionable_pending_for(output_id),
+        oled_dim_active: shader_cfg.oled_idle_dim && dim_mult < 0.999,
+    });
+    let pass = render::output_shader_pass(&data.state, output_id, now, ds_eligible);
 
     data.elements_buf.clear();
-    render::build_output_elements(
+    render::build_raw_output_elements(
         &mut data.renderer,
         &mut data.state,
         &mut data.render_cache,
@@ -1952,6 +2181,52 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         scale,
         &mut data.elements_buf,
     );
+
+    let post_element = if matches!(pass, OutputShaderPass::None) {
+        None
+    } else {
+        let dest_local = Rectangle::<i32, Logical>::new((0, 0).into(), (bounds.w, bounds.h).into());
+        data.render_cache
+            .shaders
+            .render_output_pass(
+                &mut data.renderer,
+                output_id,
+                dest_local,
+                scale,
+                clear_color,
+                &data.elements_buf,
+                pass,
+            )
+            .map(GwmRenderElement::PostProcess)
+    };
+    let frame_flags = if ds_eligible && post_element.is_none() {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+    } else {
+        FrameFlags::empty()
+    };
+    (post_element, frame_flags)
+}
+
+/// Renders and queues a single frame for `output_id` via its independent [`DrmCompositor`],
+/// applying Direct Scanout + conditional fullscreen-only VRR (`DP-1`) and per-output GLES
+/// post-process shaders (`DP-1` OLED sRGB/idle-dim, `HDMI-A-1` CAS sharpening).
+fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
+    if !data.session_active {
+        return;
+    }
+    let Some((role, bounds)) = data
+        .state
+        .core
+        .topology
+        .get(output_id)
+        .map(|record| (record.spec.role, record.spec.logical_bounds))
+    else {
+        return;
+    };
+    let clear_color = Color32F::from(render::background_color_for_role(role));
+    let scanout = inspect_output_scanout_state(&data.state, output_id);
+    let (post_element, frame_flags) =
+        prepare_output_frame_elements(data, output_id, role, bounds, clear_color, &scanout);
 
     let Some(slot) = data.outputs.get_mut(output_id) else {
         return;
@@ -1961,11 +2236,15 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         return;
     };
 
+    let vrr_active = sync_output_vrr_and_tearing(active, &data.state, output_id, role, &scanout);
+    let post_slice = post_element.as_ref().map(std::slice::from_ref);
+    let render_elements = post_slice.unwrap_or(&data.elements_buf);
+
     let render_result = match active.compositor.render_frame(
         &mut data.renderer,
-        &data.elements_buf,
+        render_elements,
         clear_color,
-        FrameFlags::empty(),
+        frame_flags,
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -1980,9 +2259,17 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         }
     };
 
+    let direct_scanout_active = matches!(
+        render_result.primary_element,
+        PrimaryPlaneElement::Element(_)
+    );
+
     if render_result.is_empty {
         drop(render_result);
         slot.render_state.on_empty_frame();
+        data.state
+            .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
+        maybe_fulfill_screencopy(data, output_id);
         if render::has_pending_frame_callbacks(&data.state, output_id) {
             arm_fallback_frame_callback_timer(data, output_id);
         }
@@ -2003,6 +2290,8 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     // Drop `RenderFrameResult` before queuing to ensure primary swapchain slots are released promptly.
     drop(render_result);
 
+    // Always retain client buffers from the raw `elements_buf` so `linux-drm-syncobj-v1` release
+    // timelines signal accurately post-vblank even when a post-process shader quad was submitted.
     let mut retained = std::mem::take(&mut slot.spare_retained_buffers);
     retained.refill_from_elements(&mut data.renderer, &data.elements_buf);
 
@@ -2019,6 +2308,33 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
             );
             slot.render_state.on_empty_frame();
         }
+    }
+
+    data.state
+        .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
+    data.state
+        .protocols
+        .screencopy
+        .record_output_damaged(output_id);
+    maybe_fulfill_screencopy(data, output_id);
+}
+
+/// Fulfills any actionable `wlr-screencopy` captures targeting `output_id` via offscreen GLES
+/// readback (O(1) no-op when no captures are queued).
+fn maybe_fulfill_screencopy(data: &mut UdevLoopData, output_id: OutputId) {
+    if data
+        .state
+        .protocols
+        .screencopy
+        .has_actionable_pending_for(output_id)
+    {
+        let _ = screencopy::fulfill_output_captures(
+            &mut data.renderer,
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+            output_id,
+        );
     }
 }
 
@@ -2052,6 +2368,7 @@ fn drain_protocol_queues(data: &mut UdevLoopData) {
 
 /// Clears all active CRTCs cleanly on compositor shutdown.
 fn teardown_outputs(data: &mut UdevLoopData) {
+    data.state.protocols.screencopy.fail_all_pending();
     cancel_all_fallback_frame_callback_timers(data);
     if !data.session_active {
         return;
@@ -2682,7 +2999,20 @@ mod tests {
         assert!(!hdmi_only.contains(primary_id));
         assert!(hdmi_only.contains(secondary_id));
 
-        // Crossing the shared vertical seam marks BOTH outputs dirty.
+        // Moving right next to the shared vertical seam on DP-1 WITHOUT crossing marks ONLY DP-1
+        // dirty so HDMI-A-1 never renders an un-warped ghost cursor before proportional seam warp.
+        let near_seam_a = LogicalPoint::new(
+            f64::from(p_bounds.right() - 10),
+            f64::from(s_bounds.y + 300),
+        );
+        let near_seam_b =
+            LogicalPoint::new(f64::from(p_bounds.right() - 2), f64::from(s_bounds.y + 300));
+        let near_seam_only =
+            pointer_motion_dirty_outputs(&topology, near_seam_a, near_seam_b, true);
+        assert!(near_seam_only.contains(primary_id));
+        assert!(!near_seam_only.contains(secondary_id));
+
+        // Crossing the shared vertical seam marks BOTH outputs dirty atomically.
         let seam_left =
             LogicalPoint::new(f64::from(p_bounds.right() - 2), f64::from(s_bounds.y + 300));
         let seam_right =
@@ -2694,5 +3024,50 @@ mod tests {
         // Stationary pointer (e.g. Locked FPS pointer) or hidden cursor wakes NEITHER output.
         assert!(pointer_motion_dirty_outputs(&topology, dp_a, dp_a, true).is_empty());
         assert!(pointer_motion_dirty_outputs(&topology, dp_a, dp_b, false).is_empty());
+    }
+
+    #[test]
+    fn partition_drm_render_formats_isolates_explicit_nvidia_modifiers_from_invalid_fallback() {
+        let nvidia_tiled = Modifier::Unrecognized(0x0300_0000_0060_6015);
+        let formats = vec![
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Invalid,
+            },
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: nvidia_tiled,
+            },
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+        ];
+
+        let (primary, fallback) = partition_drm_render_formats(&formats);
+        assert_eq!(
+            primary,
+            vec![Format {
+                code: Fourcc::Argb8888,
+                modifier: nvidia_tiled,
+            }]
+        );
+        assert!(fallback.contains(&Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Invalid,
+        }));
+        assert!(fallback.contains(&Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        }));
+
+        // When a driver only advertises Linear/Invalid, primary degrades cleanly to fallback.
+        let linear_only = vec![Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        }];
+        let (primary_lin, fallback_lin) = partition_drm_render_formats(&linear_only);
+        assert_eq!(primary_lin, linear_only);
+        assert_eq!(fallback_lin, linear_only);
     }
 }

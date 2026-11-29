@@ -316,12 +316,15 @@ impl Topology {
             && let Some((dst_id, dst_record)) =
                 self.find_active_output_right_of(src_id, src_bounds, proposed.x)
         {
+            let allow_right_seam =
+                self.has_active_output_right_of(dst_id, dst_record.spec.logical_bounds);
             return Self::map_across_vertical_seam(
                 src_id,
                 src_bounds,
                 dst_id,
                 dst_record.spec.logical_bounds,
                 proposed,
+                allow_right_seam,
             );
         }
 
@@ -329,12 +332,15 @@ impl Topology {
             && let Some((dst_id, dst_record)) =
                 self.find_active_output_left_of(src_id, src_bounds, proposed.x)
         {
+            let allow_right_seam =
+                self.has_active_output_right_of(dst_id, dst_record.spec.logical_bounds);
             return Self::map_across_vertical_seam(
                 src_id,
                 src_bounds,
                 dst_id,
                 dst_record.spec.logical_bounds,
                 proposed,
+                allow_right_seam,
             );
         }
 
@@ -342,7 +348,10 @@ impl Topology {
         if let Some((dst_id, dst_record)) = self.active_output_at(proposed)
             && dst_id != src_id
         {
-            let clamped = clamp_point_to_rect(proposed, dst_record.spec.logical_bounds);
+            let allow_right_seam =
+                self.has_active_output_right_of(dst_id, dst_record.spec.logical_bounds);
+            let clamped =
+                clamp_point_to_rect(proposed, dst_record.spec.logical_bounds, allow_right_seam);
             return CursorMoveResult {
                 position: clamped,
                 output: Some(dst_id),
@@ -350,8 +359,10 @@ impl Topology {
             };
         }
 
-        // Stay on source output and clamp inside its bounds (never escape into dead space).
-        let clamped = clamp_point_to_rect(proposed, src_bounds);
+        // Stay on source output and clamp inside its bounds (never escape into dead space
+        // or onto the exclusive bottom/right pixel boundary).
+        let allow_right_seam = self.has_active_output_right_of(src_id, src_bounds);
+        let clamped = clamp_point_to_rect(proposed, src_bounds, allow_right_seam);
         CursorMoveResult {
             position: clamped,
             output: Some(src_id),
@@ -365,18 +376,28 @@ impl Topology {
         dst_id: OutputId,
         dst_bounds: LogicalRect,
         proposed: LogicalPoint,
+        allow_right_seam: bool,
     ) -> CursorMoveResult {
         let src_h = f64::from(src_bounds.h);
         let dst_h = f64::from(dst_bounds.h);
         let normalized_y = ((proposed.y - f64::from(src_bounds.y)) / src_h).clamp(0.0, 1.0);
         let mapped_y = f64::from(dst_bounds.y) + normalized_y * dst_h;
-        let clamped = clamp_point_to_rect(LogicalPoint::new(proposed.x, mapped_y), dst_bounds);
+        let clamped = clamp_point_to_rect(
+            LogicalPoint::new(proposed.x, mapped_y),
+            dst_bounds,
+            allow_right_seam,
+        );
 
         CursorMoveResult {
             position: clamped,
             output: Some(dst_id),
             crossed_seam: Some((src_id, dst_id)),
         }
+    }
+
+    fn has_active_output_right_of(&self, src_id: OutputId, src_bounds: LogicalRect) -> bool {
+        self.active_outputs()
+            .any(|(id, record)| id != src_id && record.spec.logical_bounds.x >= src_bounds.right())
     }
 
     fn active_outputs(&self) -> impl Iterator<Item = (OutputId, &OutputRecord)> {
@@ -448,12 +469,27 @@ const fn centered_right_bounds(
     LogicalRect::new(primary.right(), centered_y, secondary_w, secondary_h)
 }
 
-/// Clamps `point` strictly inside the half-open bounds `[x, right) x [y, bottom)`.
-fn clamp_point_to_rect(point: LogicalPoint, rect: LogicalRect) -> LogicalPoint {
+/// Clamps `point` inside visible logical pixel bounds `[x, right - 1]` x `[y, bottom - 1]`.
+///
+/// Always clamps `y <= rect.bottom() - 1` so rounding to integer pixel coordinates never places
+/// the cursor hotspot at `rect.bottom()` (which would push the entire cursor sprite off the
+/// bottom edge of the display). When `allow_right_seam_subpixel` is `true` (an active output
+/// sits immediately to the right of `rect`), `x` may accumulate sub-pixel motion up to
+/// `rect.right().next_down()` so slow pointer steps never stall before crossing the vertical seam;
+/// otherwise outer right edges clamp strictly to `rect.right() - 1`.
+fn clamp_point_to_rect(
+    point: LogicalPoint,
+    rect: LogicalRect,
+    allow_right_seam_subpixel: bool,
+) -> LogicalPoint {
     let min_x = f64::from(rect.x);
-    let max_x = f64::from(rect.right()).next_down().max(min_x);
+    let max_x = if allow_right_seam_subpixel {
+        f64::from(rect.right()).next_down().max(min_x)
+    } else {
+        f64::from(rect.right().saturating_sub(1)).max(min_x)
+    };
     let min_y = f64::from(rect.y);
-    let max_y = f64::from(rect.bottom()).next_down().max(min_y);
+    let max_y = f64::from(rect.bottom().saturating_sub(1)).max(min_y);
 
     LogicalPoint::new(point.x.clamp(min_x, max_x), point.y.clamp(min_y, max_y))
 }
@@ -471,7 +507,7 @@ fn horizontal_distance_to_span(x: f64, rect: LogicalRect) -> f64 {
 }
 
 fn squared_distance_to_rect(point: LogicalPoint, rect: LogicalRect) -> f64 {
-    let clamped = clamp_point_to_rect(point, rect);
+    let clamped = clamp_point_to_rect(point, rect, false);
     let dx = point.x - clamped.x;
     let dy = point.y - clamped.y;
     dx * dx + dy * dy
@@ -799,5 +835,74 @@ mod tests {
         assert_eq!(topo.resolve_output_selector("HDMI-A-1").unwrap().0, hdmi_id);
         assert_eq!(topo.resolve_output_selector("9987").unwrap().0, hdmi_id);
         assert!(topo.resolve_output_selector("NONEXISTENT").is_none());
+    }
+
+    #[test]
+    fn outer_bottom_and_right_edges_clamp_to_last_visible_pixel_never_offscreen() {
+        let topo = Topology::hardware_default();
+        let (dp_id, dp) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, hdmi) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+
+        // Bottom edge of DP-1 (0..1440): clamps to 1439.0 so rounding NEVER reaches 1440.
+        let dp_bottom = topo.map_cursor_move(
+            LogicalPoint::new(1000.0, 1430.0),
+            LogicalPoint::new(1000.0, 1500.0),
+        );
+        assert_eq!(dp_bottom.output, Some(dp_id));
+        assert_eq!(dp_bottom.crossed_seam, None);
+        assert!((dp_bottom.position.y - 1439.0).abs() < EPS);
+        assert!((dp_bottom.position.y.round() - 1439.0).abs() < EPS);
+        assert!(dp.spec.logical_bounds.contains_point(dp_bottom.position));
+
+        // Bottom edge of HDMI-A-1 (180..1260): clamps to 1259.0 (NEVER 1260 or DP-1's 1440).
+        let hdmi_bottom = topo.map_cursor_move(
+            LogicalPoint::new(3500.0, 1250.0),
+            LogicalPoint::new(3500.0, 1400.0),
+        );
+        assert_eq!(hdmi_bottom.output, Some(hdmi_id));
+        assert_eq!(hdmi_bottom.crossed_seam, None);
+        assert!((hdmi_bottom.position.y - 1259.0).abs() < EPS);
+        assert!((hdmi_bottom.position.y.round() - 1259.0).abs() < EPS);
+        assert!(
+            hdmi.spec
+                .logical_bounds
+                .contains_point(hdmi_bottom.position)
+        );
+
+        // Outer right edge of HDMI-A-1 (2560..4480): clamps to 4479.0 so rounding NEVER reaches 4480.
+        let hdmi_right = topo.map_cursor_move(
+            LogicalPoint::new(4470.0, 600.0),
+            LogicalPoint::new(4600.0, 600.0),
+        );
+        assert_eq!(hdmi_right.output, Some(hdmi_id));
+        assert!((hdmi_right.position.x - 4479.0).abs() < EPS);
+        assert!((hdmi_right.position.x.round() - 4479.0).abs() < EPS);
+
+        // Crossing bottom edge DP-1 (y=1439) -> HDMI-A-1 lands <= 1259.0 (never 1259.999.../1260).
+        let bottom_seam = topo.map_cursor_move(
+            LogicalPoint::new(2559.0, 1439.0),
+            LogicalPoint::new(2560.5, 1439.5),
+        );
+        assert_eq!(bottom_seam.output, Some(hdmi_id));
+        assert_eq!(bottom_seam.crossed_seam, Some((dp_id, hdmi_id)));
+        assert!(bottom_seam.position.y <= 1259.0);
+        assert!(bottom_seam.position.y.round() <= 1259.0);
+
+        // Slow sub-pixel motion across the internal DP-1 -> HDMI-A-1 seam never stalls at 2559.0.
+        let mut pos = LogicalPoint::new(2559.0, 720.0);
+        let mut crossed = false;
+        for _ in 0..5 {
+            let res = topo.map_cursor_move(pos, LogicalPoint::new(pos.x + 0.4, pos.y));
+            pos = res.position;
+            if res.crossed_seam == Some((dp_id, hdmi_id)) {
+                crossed = true;
+                assert_eq!(res.output, Some(hdmi_id));
+                break;
+            }
+        }
+        assert!(
+            crossed,
+            "sub-pixel motion must cross internal vertical seam"
+        );
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Nested Phase 2 development session harness for gwm.
+# Nested Phase 4A development session harness for gwm.
 # Launches `gwm --winit` with in-repo configs (never touches ~/.config/)
-# and optionally starts Waybar and Mako attached to the nested Wayland display.
+# and starts Quickshell + cliphist watchers attached to the nested Wayland display.
 
 set -euo pipefail
 
@@ -10,8 +10,8 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 PROFILE="debug"
 DO_BUILD=1
-SPAWN_WAYBAR=1
-SPAWN_MAKO=1
+SPAWN_QUICKSHELL=1
+SPAWN_CLIPHIST=1
 STATE_FILE=""
 ENABLE_AUTOSTART=0
 GWM_CONFIG="${REPO_ROOT}/configs/gwm/config.toml"
@@ -23,11 +23,11 @@ Usage: dev-session.sh [options]
 Options:
   --release             Build and run release binaries (default: debug)
   --no-build            Skip `cargo build --workspace`
-  --no-waybar           Do not launch Waybar
-  --no-mako             Do not launch Mako
+  --no-quickshell       Do not launch Quickshell
+  --no-cliphist         Do not launch cliphist clipboard watchers
   --config <path>       Override gwm config path (default: configs/gwm/config.toml)
   --state-file <path>   Override window memory state file path
-  --autostart           Pass --autostart to gwm
+  --autostart           Pass --autostart to gwm (skips duplicate harness launches)
   -h, --help            Show this help message
 EOF
 }
@@ -42,12 +42,12 @@ while [[ $# -gt 0 ]]; do
       DO_BUILD=0
       shift
       ;;
-    --no-waybar)
-      SPAWN_WAYBAR=0
+    --no-quickshell|--no-waybar|--no-mako)
+      SPAWN_QUICKSHELL=0
       shift
       ;;
-    --no-mako)
-      SPAWN_MAKO=0
+    --no-cliphist)
+      SPAWN_CLIPHIST=0
       shift
       ;;
     --config)
@@ -104,6 +104,14 @@ if [[ ! -x "${GWMCTL_BIN}" ]]; then
 fi
 
 export PATH="${BIN_DIR}:${REPO_ROOT}/configs/scripts:${PATH}"
+export XDG_CONFIG_DIRS="${REPO_ROOT}/configs/kde:${REPO_ROOT}/configs/gtk:${REPO_ROOT}/configs:${XDG_CONFIG_DIRS:-/etc/xdg}"
+export XDG_DATA_DIRS="${REPO_ROOT}/configs/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_CURRENT_DESKTOP="gwm:GNOME"
+export QT_QPA_PLATFORMTHEME="qt6ct"
+export QT_QPA_PLATFORM="wayland;xcb"
+export XCURSOR_THEME="macOS-White"
+export XCURSOR_SIZE="24"
+export XCURSOR_PATH="${REPO_ROOT}/configs/share/icons:/usr/share/icons"
 
 RUNTIME_BASE="${XDG_RUNTIME_DIR:-/tmp}"
 SOCK_DIR="${RUNTIME_BASE}/gwm"
@@ -146,7 +154,7 @@ if [[ "${ENABLE_AUTOSTART}" -eq 1 ]]; then
 fi
 
 echo "[dev-session] Starting gwm (${GWM_BIN} ${GWM_ARGS[*]})..."
-"${GWM_BIN}" "${GWM_ARGS[@]}" &
+(cd "${REPO_ROOT}" && "${GWM_BIN}" "${GWM_ARGS[@]}") &
 GWM_PID=$!
 
 # Wait for gwm to bind its IPC socket so we know its exact WAYLAND_DISPLAY and GWM_SOCKET.
@@ -183,27 +191,33 @@ export GWM_SOCKET="${DISCOVERED_SOCK}"
 
 echo "[dev-session] Connected: WAYLAND_DISPLAY=${WAYLAND_DISPLAY} GWM_SOCKET=${GWM_SOCKET}"
 
-if [[ "${SPAWN_WAYBAR}" -eq 1 ]]; then
-  if command -v waybar >/dev/null 2>&1; then
-    echo "[dev-session] Launching Waybar on HDMI-A-1..."
-    WAYLAND_DISPLAY="${NESTED_WAYLAND_DISPLAY}" GWM_SOCKET="${DISCOVERED_SOCK}" \
-      waybar \
-        -c "${REPO_ROOT}/configs/waybar/config.jsonc" \
-        -s "${REPO_ROOT}/configs/waybar/style.css" &
-    CHILD_PIDS+=("$!")
-  else
-    echo "[dev-session] Note: 'waybar' not found in PATH; skipping." >&2
+if [[ "${ENABLE_AUTOSTART}" -eq 0 ]]; then
+  if [[ "${SPAWN_QUICKSHELL}" -eq 1 ]]; then
+    if command -v quickshell >/dev/null 2>&1; then
+      echo "[dev-session] Launching Quickshell (configs/quickshell/shell.qml)..."
+      WAYLAND_DISPLAY="${NESTED_WAYLAND_DISPLAY}" \
+      GWM_SOCKET="${DISCOVERED_SOCK}" \
+      XDG_CURRENT_DESKTOP="gwm:GNOME" \
+      XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS}" \
+        quickshell -p "${REPO_ROOT}/configs/quickshell/shell.qml" &
+      CHILD_PIDS+=("$!")
+    else
+      echo "[dev-session] Note: 'quickshell' not found in PATH; skipping." >&2
+    fi
   fi
-fi
 
-if [[ "${SPAWN_MAKO}" -eq 1 ]]; then
-  if command -v mako >/dev/null 2>&1; then
-    echo "[dev-session] Launching Mako on HDMI-A-1..."
-    WAYLAND_DISPLAY="${NESTED_WAYLAND_DISPLAY}" GWM_SOCKET="${DISCOVERED_SOCK}" \
-      mako -c "${REPO_ROOT}/configs/mako/config" &
-    CHILD_PIDS+=("$!")
-  else
-    echo "[dev-session] Note: 'mako' not found in PATH; skipping." >&2
+  if [[ "${SPAWN_CLIPHIST}" -eq 1 ]]; then
+    if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
+      echo "[dev-session] Starting cliphist text & image watchers..."
+      WAYLAND_DISPLAY="${NESTED_WAYLAND_DISPLAY}" \
+        wl-paste --type text --watch cliphist store &
+      CHILD_PIDS+=("$!")
+      WAYLAND_DISPLAY="${NESTED_WAYLAND_DISPLAY}" \
+        wl-paste --type image --watch cliphist store &
+      CHILD_PIDS+=("$!")
+    else
+      echo "[dev-session] Note: 'wl-paste' or 'cliphist' not found in PATH; skipping." >&2
+    fi
   fi
 fi
 

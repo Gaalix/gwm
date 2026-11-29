@@ -9,3 +9,5 @@
 window_memory*.json
 .vscode/
 .idea/
+# Third-party downloaded cursor & icon themes (installed in-repo under configs/share/icons/)
+configs/share/icons/*/

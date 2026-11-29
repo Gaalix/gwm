@@ -5,8 +5,8 @@ use std::os::fd::OwnedFd;
 use std::process::Stdio;
 
 use gwm_core::{
-    IpcEvent, LogicalRect, LogicalSize, MonitorRole, PlacementRequest, WindowId, WindowMode,
-    WindowRecord, resolve_initial_placement,
+    IpcEvent, LogicalRect, LogicalSize, MonitorRole, PlacementRequest, PlacementSource, SsdLayout,
+    WindowId, WindowMode, WindowRecord, resolve_initial_placement,
 };
 use smithay::desktop::Window;
 use smithay::reexports::calloop::LoopHandle;
@@ -581,12 +581,21 @@ impl XwmHandler for CompositorState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, surface: X11Surface, property: WmWindowProperty) {
-        if !matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
+        if !matches!(
+            property,
+            WmWindowProperty::Title | WmWindowProperty::Class | WmWindowProperty::MotifHints
+        ) {
             return;
         }
         let Some(window_id) = find_window_id_by_x11_surface(self, &surface) else {
             return;
         };
+        if property == WmWindowProperty::MotifHints {
+            let has_ssd =
+                xwayland_window_wants_ssd(surface.is_override_redirect(), surface.is_decorated());
+            self.set_window_ssd(window_id, has_ssd);
+            return;
+        }
         let app_id = extract_app_id(&surface.class(), &surface.instance());
         let title = extract_title(&surface.title());
 
@@ -602,6 +611,7 @@ impl XwmHandler for CompositorState {
             }
         }
         if changed && let Some(snap) = self.window_snapshot(window_id) {
+            self.mark_window_outputs_dirty(window_id);
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
         }
     }
@@ -651,6 +661,20 @@ impl XwmHandler for CompositorState {
                 xid = surface.window_id(),
                 "failed pre-map X11 unfullscreen"
             );
+        }
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window_id) = find_window_id_by_x11_surface(self, &surface) {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.minimize_window(window_id, serial);
+        }
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window_id) = find_window_id_by_x11_surface(self, &surface) {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.raise_and_focus_window(window_id, serial);
         }
     }
 
@@ -1003,6 +1027,7 @@ macro_rules! delegate_xwm_backend {
                     xwm,
                     window,
                 );
+                ($on_dirty)(self);
             }
 
             fn unminimize_request(
@@ -1015,6 +1040,7 @@ macro_rules! delegate_xwm_backend {
                     xwm,
                     window,
                 );
+                ($on_dirty)(self);
             }
 
             fn resize_request(
@@ -1142,6 +1168,7 @@ fn remap_existing_x11_window(
 
 fn resolve_x11_initial_mode(
     placement_mode: WindowMode,
+    placement_source: PlacementSource,
     is_dialog: bool,
     surface: &X11Surface,
     role: MonitorRole,
@@ -1153,7 +1180,11 @@ fn resolve_x11_initial_mode(
         WindowMode::Fullscreen {
             vrr_eligible: role == MonitorRole::Primary,
         }
-    } else if surface.is_maximized() {
+    } else if crate::state::should_honor_precommit_maximize(
+        placement_source,
+        is_dialog,
+        surface.is_maximized(),
+    ) {
         WindowMode::Maximized
     } else {
         placement_mode
@@ -1217,8 +1248,13 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
     let Some(output_record) = state.core.topology.get(output_id) else {
         return;
     };
-    let mode =
-        resolve_x11_initial_mode(placement.mode, is_dialog, &surface, output_record.spec.role);
+    let mode = resolve_x11_initial_mode(
+        placement.mode,
+        placement.source,
+        is_dialog,
+        &surface,
+        output_record.spec.role,
+    );
 
     let record = WindowRecord {
         app_id,
@@ -1227,9 +1263,13 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
         mode,
         floating_rect: placement.floating_rect,
         is_dialog,
+        minimized: false,
     };
+    let has_ssd = xwayland_window_wants_ssd(surface.is_override_redirect(), surface.is_decorated());
     let initial_rect = record.effective_rect_on(output_record, SPLIT_GAP_PX);
+    let ssd_layout = SsdLayout::compute(initial_rect, has_ssd, mode);
     let window_id = state.core.windows.insert(record);
+    state.desktop.window_ssd.insert(window_id, has_ssd);
 
     if let Err(err) = surface.set_mapped(true) {
         warn!(
@@ -1240,15 +1280,16 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
     }
 
     let should_focus = !state.has_exclusive_layer_focus();
-    configure_x11_window(&surface, initial_rect, mode, should_focus);
+    configure_x11_window(&surface, ssd_layout.content_rect, mode, should_focus);
 
     let window = Window::new_x11_window(surface);
     window.user_data().insert_if_missing(|| window_id);
     state.desktop.windows.insert(window_id, window.clone());
-    state
-        .desktop
-        .space
-        .map_element(window.clone(), (initial_rect.x, initial_rect.y), true);
+    state.desktop.space.map_element(
+        window.clone(),
+        (ssd_layout.content_rect.x, ssd_layout.content_rect.y),
+        true,
+    );
     state.protocols.xwayland.raise_window(&window);
 
     if should_focus {
@@ -1256,20 +1297,10 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
         state.raise_and_focus_window(window_id, serial);
     }
     state.mark_output_dirty(output_id);
-
     if let Some(snap) = state.window_snapshot(window_id) {
         state.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
     }
-
-    debug!(
-        ?window_id,
-        ?output_id,
-        ?initial_rect,
-        ?mode,
-        source = ?placement.source,
-        is_dialog,
-        "mapped managed X11 window"
-    );
+    debug!(?window_id, ?output_id, ?initial_rect, ?mode, source = ?placement.source, is_dialog, "mapped managed X11 window");
 }
 
 fn map_override_redirect_x11_window(state: &mut CompositorState, surface: X11Surface) {
@@ -1354,12 +1385,25 @@ fn handle_managed_configure_request(
         return;
     };
 
+    let has_ssd = state.window_has_ssd(window_id);
     match mode {
         WindowMode::Floating(current) => {
-            let merged = merge_configure_request(current, x, y, w, h);
-            let clamped = state.core.topology.get(output_id).map_or(merged, |out| {
-                merged.clamp_position_within(out.usable_bounds)
-            });
+            let current_layout = SsdLayout::compute(current, has_ssd, mode);
+            let titlebar_h = current_layout.titlebar_height();
+            let merged_content = merge_configure_request(current_layout.content_rect, x, y, w, h);
+            let merged_outer = LogicalRect::new(
+                merged_content.x,
+                merged_content.y.saturating_sub(titlebar_h),
+                merged_content.w,
+                merged_content.h.saturating_add(titlebar_h),
+            );
+            let clamped = state
+                .core
+                .topology
+                .get(output_id)
+                .map_or(merged_outer, |out| {
+                    merged_outer.clamp_position_within(out.usable_bounds)
+                });
             if let Some(record) = state.core.windows.get_mut(window_id) {
                 record.floating_rect = clamped;
                 record.mode = WindowMode::Floating(clamped);
@@ -1368,7 +1412,8 @@ fn handle_managed_configure_request(
         }
         WindowMode::Maximized | WindowMode::Fullscreen { .. } | WindowMode::Snapped(_) => {
             // Re-assert compositor-owned bounds so X11 apps cannot escape maximized/snapped layout.
-            if let Err(err) = surface.configure(logical_rect_to_x11(effective_rect)) {
+            let content_rect = SsdLayout::compute(effective_rect, has_ssd, mode).content_rect;
+            if let Err(err) = surface.configure(logical_rect_to_x11(content_rect)) {
                 debug!(
                     ?err,
                     xid = surface.window_id(),
@@ -1510,6 +1555,16 @@ pub(crate) const fn is_override_redirect_window(
         )
 }
 
+/// Returns `true` when an `XWayland` window should receive `gwm`'s Obsidian SSD titlebar.
+///
+/// In Smithay 0.7, `X11Surface::is_decorated()` returns `true` when `_MOTIF_WM_HINTS` sets
+/// `MWM_HINTS_DECORATIONS` with `decorations == 0` (meaning the client draws its own CSD/frameless
+/// chrome and requests NO compositor decorations), and `false` for normal undecorated X11 windows.
+#[must_use]
+const fn xwayland_window_wants_ssd(is_override_redirect: bool, client_is_decorated: bool) -> bool {
+    !is_override_redirect && !client_is_decorated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1614,5 +1669,16 @@ mod tests {
             Some(WmWindowType::Dialog)
         ));
         assert!(!is_override_redirect_window(false, None));
+    }
+
+    #[test]
+    fn xwayland_motif_hints_polarity_disables_ssd_for_frameless_csd_clients() {
+        // Normal X11 window without MWM_HINTS decorations=0 -> Smithay is_decorated()==false -> SSD.
+        assert!(xwayland_window_wants_ssd(false, false));
+        // Frameless / custom-titlebar X11 app (MWM_HINTS decorations=0 -> is_decorated()==true) -> no SSD.
+        assert!(!xwayland_window_wants_ssd(false, true));
+        // Override-redirect popups/tooltips never get SSD regardless of Motif hints.
+        assert!(!xwayland_window_wants_ssd(true, false));
+        assert!(!xwayland_window_wants_ssd(true, true));
     }
 }

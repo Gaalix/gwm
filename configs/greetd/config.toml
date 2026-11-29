@@ -1,0 +1,10 @@
+# Reference greetd + tuigreet configuration for gwm (Phase 4B.4).
+# Installed to /etc/greetd/config.toml by configs/scripts/cutover-greetd.sh --apply.
+# Never modifies /etc automatically; supports one-command rollback to gdm3.
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "env FREETYPE_PROPERTIES='cff:no-stem-darkening=0 autofitter:no-stem-darkening=0' tuigreet --time --remember --remember-session --asterisks --sessions /usr/share/wayland-sessions --cmd /usr/local/bin/gwm-session"
+user = "_greetd"

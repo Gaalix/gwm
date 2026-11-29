@@ -1,16 +1,22 @@
 //! Input event processing: config-driven keybindings, layer keyboard/pointer routing,
 //! popup grab dismissal, and proportional seam edge-mapping.
 
-use gwm_core::{KeyAction, LogicalPoint, ModifierFlags, OutputId, OutputPresence, Topology};
+use gwm_core::{
+    KeyAction, LogicalPoint, ModifierFlags, OutputId, OutputPresence, SsdButton, SsdHit, Topology,
+    WindowId,
+};
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
-use smithay::desktop::PopupUngrabStrategy;
+use smithay::desktop::{PopupUngrabStrategy, find_popup_root_surface};
 use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, keysyms, xkb};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
+use smithay::wayland::compositor::get_parent;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 use tracing::debug;
 
@@ -23,6 +29,61 @@ use crate::window_ops;
 
 /// Linux input event code for the primary (left) mouse button (`BTN_LEFT`).
 const BTN_LEFT: u32 = 0x110;
+/// Maximum interval between two SSD titlebar left-clicks to trigger double-click maximize (ms).
+const TITLEBAR_DOUBLE_CLICK_MS: u32 = 350;
+
+/// Classification of a pointer click relative to an open `xdg_popup` tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupClickTarget {
+    /// Click landed on the popup itself (or one of its subsurfaces / nested child popups).
+    InsidePopup,
+    /// Click landed outside the popup (empty desktop, another window, or the parent bar itself).
+    OutsidePopup,
+}
+
+/// Returns `true` when a pointer button event should dismiss an open popup or popup grab.
+#[must_use]
+const fn should_dismiss_popup_on_click(
+    button_state: ButtonState,
+    target: PopupClickTarget,
+) -> bool {
+    matches!(
+        (button_state, target),
+        (ButtonState::Pressed, PopupClickTarget::OutsidePopup)
+    )
+}
+
+/// Resolves the popup tree's root surface (`xdg_toplevel` or `zwlr_layer_surface_v1`) when
+/// `surface` belongs to a tracked `xdg_popup` (including subsurfaces of that popup).
+///
+/// Returns `None` when `surface` is a parent bar/toplevel surface rather than a popup itself,
+/// so clicks on the parent bar outside an open context menu are classified as outside clicks.
+fn popup_root_for_clicked_surface(
+    state: &CompositorState,
+    surface: &WlSurface,
+) -> Option<WlSurface> {
+    let mut role_surface = surface.clone();
+    while let Some(parent) = get_parent(&role_surface) {
+        role_surface = parent;
+    }
+    let popup = state.protocols.popups.find_popup(&role_surface)?;
+    find_popup_root_surface(&popup).ok()
+}
+
+/// Returns `true` when clicking the same SSD titlebar within [`TITLEBAR_DOUBLE_CLICK_MS`].
+#[must_use]
+fn is_titlebar_double_click(
+    last_click: Option<(WindowId, u32)>,
+    window_id: WindowId,
+    time_msec: u32,
+) -> bool {
+    match last_click {
+        Some((prev_id, prev_time)) => {
+            prev_id == window_id && time_msec.wrapping_sub(prev_time) <= TITLEBAR_DOUBLE_CLICK_MS
+        }
+        None => false,
+    }
+}
 
 /// Layer-shell planes rendered above managed windows (checked first for pointer hit-testing).
 const FOREGROUND_LAYERS: [Layer; 2] = [Layer::Overlay, Layer::Top];
@@ -34,7 +95,96 @@ enum KeyboardAction {
     /// Highest-priority virtual terminal switch (`Ctrl+Alt+F1..F12` / `XF86Switch_VT_1..12`).
     SwitchVt(i32),
     DismissPopupGrab,
+    SwitcherStepForward,
+    SwitcherStepBackward,
+    SwitcherCommit,
+    SwitcherCancel,
+    SwitcherCloseSelected,
+    /// Consumes stray non-modifier keystrokes while the hold-`Alt` switcher is active.
+    Swallow,
     Compositor(KeyAction),
+}
+
+/// Pure navigation/lifecycle action for a pressed key while the hold-`Alt` switcher is active.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SwitcherKeyAction {
+    StepForward,
+    StepBackward,
+    Cancel,
+    CloseSelected,
+    Commit,
+}
+
+/// Returns `true` when releasing a key while the hold-`Alt` switcher is active drops `Alt`
+/// and must commit the highlighted selection.
+#[must_use]
+const fn should_commit_switcher_on_key_event(
+    switcher_active: bool,
+    key_state: KeyState,
+    alt_held: bool,
+) -> bool {
+    switcher_active && matches!(key_state, KeyState::Released) && !alt_held
+}
+
+/// Resolves a switcher control action for a pressed key (checking modified then base raw keysyms).
+#[must_use]
+fn switcher_key_action(
+    modified: Keysym,
+    raw_syms: &[Keysym],
+    shift_held: bool,
+) -> Option<SwitcherKeyAction> {
+    if let Some(action) = switcher_keysym_action(modified, shift_held) {
+        return Some(action);
+    }
+    for &raw in raw_syms {
+        if raw != modified
+            && let Some(action) = switcher_keysym_action(raw, shift_held)
+        {
+            return Some(action);
+        }
+    }
+    None
+}
+
+#[must_use]
+const fn switcher_keysym_action(keysym: Keysym, shift_held: bool) -> Option<SwitcherKeyAction> {
+    match keysym.raw() {
+        keysyms::KEY_Tab => Some(if shift_held {
+            SwitcherKeyAction::StepBackward
+        } else {
+            SwitcherKeyAction::StepForward
+        }),
+        keysyms::KEY_ISO_Left_Tab | keysyms::KEY_Left | keysyms::KEY_Up => {
+            Some(SwitcherKeyAction::StepBackward)
+        }
+        keysyms::KEY_Right | keysyms::KEY_Down => Some(SwitcherKeyAction::StepForward),
+        keysyms::KEY_Escape => Some(SwitcherKeyAction::Cancel),
+        keysyms::KEY_q | keysyms::KEY_Q | keysyms::KEY_Delete => {
+            Some(SwitcherKeyAction::CloseSelected)
+        }
+        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(SwitcherKeyAction::Commit),
+        _ => None,
+    }
+}
+
+#[must_use]
+const fn is_modifier_keysym(keysym: Keysym) -> bool {
+    matches!(
+        keysym.raw(),
+        keysyms::KEY_Shift_L
+            | keysyms::KEY_Shift_R
+            | keysyms::KEY_Control_L
+            | keysyms::KEY_Control_R
+            | keysyms::KEY_Alt_L
+            | keysyms::KEY_Alt_R
+            | keysyms::KEY_Meta_L
+            | keysyms::KEY_Meta_R
+            | keysyms::KEY_Super_L
+            | keysyms::KEY_Super_R
+            | keysyms::KEY_ISO_Level3_Shift
+            | keysyms::KEY_Caps_Lock
+            | keysyms::KEY_Num_Lock
+    )
 }
 
 /// Dispatches any Smithay [`InputEvent`] into [`CompositorState`] with an optional
@@ -45,13 +195,26 @@ pub(crate) fn process_input_event_with_scale<B: InputBackend>(
     physical_to_logical_scale: Option<f64>,
 ) {
     match event {
-        InputEvent::Keyboard { event } => handle_keyboard::<B>(state, &event),
-        InputEvent::PointerMotion { event } => handle_pointer_motion::<B>(state, &event),
+        InputEvent::Keyboard { event } => {
+            state.record_user_input();
+            handle_keyboard::<B>(state, &event);
+        }
+        InputEvent::PointerMotion { event } => {
+            state.record_user_input();
+            handle_pointer_motion::<B>(state, &event);
+        }
         InputEvent::PointerMotionAbsolute { event } => {
+            state.record_user_input();
             handle_pointer_motion_absolute::<B>(state, &event, physical_to_logical_scale);
         }
-        InputEvent::PointerButton { event } => handle_pointer_button::<B>(state, &event),
-        InputEvent::PointerAxis { event } => handle_pointer_axis::<B>(state, &event),
+        InputEvent::PointerButton { event } => {
+            state.record_user_input();
+            handle_pointer_button::<B>(state, &event);
+        }
+        InputEvent::PointerAxis { event } => {
+            state.record_user_input();
+            handle_pointer_axis::<B>(state, &event);
+        }
         _ => {}
     }
 }
@@ -74,6 +237,7 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
         return;
     };
 
+    let mut commit_switcher_on_release = false;
     let action = keyboard.input::<KeyboardAction, _>(
         state,
         keycode,
@@ -82,13 +246,19 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
         time,
         |comp_state, modifiers, handle| {
             comp_state.modifiers = *modifiers;
+            let switcher_active = comp_state.core.switcher.is_active();
+
             if key_state != KeyState::Pressed {
+                if should_commit_switcher_on_key_event(switcher_active, key_state, modifiers.alt) {
+                    commit_switcher_on_release = true;
+                }
                 return FilterResult::Forward;
             }
 
             let modified = handle.modified_sym();
-            // Highest priority: hardcoded VT switching ahead of exclusive layers, popup grabs,
-            // and user config bindings so a broken config or grab can never trap the user on TTY3.
+            // Highest priority: hardcoded VT switching ahead of exclusive layers, switcher,
+            // popup grabs, and user config bindings so a broken config or grab can never trap
+            // the user on TTY3.
             if let Some(vt) = crate::backend::udev::vt_number_for_keysym(modified.raw()) {
                 return FilterResult::Intercept(KeyboardAction::SwitchVt(vt));
             }
@@ -98,11 +268,18 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
                 }
             }
 
+            // Hold-Alt window switcher owns navigation, close, cancel, and commit keys while open.
+            if switcher_active {
+                return intercept_active_switcher_key(comp_state, modifiers, modified, &handle);
+            }
+
             if modified.raw() == keysyms::KEY_Escape
-                && comp_state
+                && (comp_state
                     .active_popup_grab
                     .as_ref()
                     .is_some_and(|grab| !grab.has_ended())
+                    || (comp_state.layer_focus.is_none()
+                        && layer_shell::has_open_layer_popups(comp_state)))
             {
                 return FilterResult::Intercept(KeyboardAction::DismissPopupGrab);
             }
@@ -121,9 +298,14 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
         },
     );
 
+    if commit_switcher_on_release {
+        state.switcher_commit(serial);
+    }
+
     if let Some(action) = action {
         match action {
             KeyboardAction::SwitchVt(vt) => {
+                state.switcher_cancel(serial);
                 pointer_constraints::deactivate_active_constraint(state);
                 state.pending_vt_switch = Some(vt);
             }
@@ -131,28 +313,87 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
                 pointer_constraints::deactivate_active_constraint(state);
                 dismiss_active_popup_grab(state, serial, time);
             }
+            KeyboardAction::SwitcherStepForward => state.switcher_step(false),
+            KeyboardAction::SwitcherStepBackward => state.switcher_step(true),
+            KeyboardAction::SwitcherCommit => state.switcher_commit(serial),
+            KeyboardAction::SwitcherCancel => state.switcher_cancel(serial),
+            KeyboardAction::SwitcherCloseSelected => state.switcher_close_selected(),
+            KeyboardAction::Swallow => {}
             KeyboardAction::Compositor(key_action) => state.execute_key_action(&key_action, serial),
         }
     }
 }
 
-fn dismiss_active_popup_grab(state: &mut CompositorState, serial: Serial, time: u32) {
-    let Some(mut grab) = state.active_popup_grab.take() else {
-        return;
-    };
-    let root_surface = grab.ungrab(PopupUngrabStrategy::All);
-    if let Some(pointer) = state.seat.get_pointer()
-        && pointer.is_grabbed()
+fn intercept_active_switcher_key(
+    comp_state: &CompositorState,
+    modifiers: &smithay::input::keyboard::ModifiersState,
+    modified: Keysym,
+    handle: &KeysymHandle<'_>,
+) -> FilterResult<KeyboardAction> {
+    if let Some(sw_action) = switcher_keysym_action(modified, modifiers.shift)
+        .or_else(|| switcher_key_action(modified, &handle.raw_syms(), modifiers.shift))
     {
-        pointer.unset_grab(state, serial, time);
+        return FilterResult::Intercept(match sw_action {
+            SwitcherKeyAction::StepForward => KeyboardAction::SwitcherStepForward,
+            SwitcherKeyAction::StepBackward => KeyboardAction::SwitcherStepBackward,
+            SwitcherKeyAction::Cancel => KeyboardAction::SwitcherCancel,
+            SwitcherKeyAction::CloseSelected => KeyboardAction::SwitcherCloseSelected,
+            SwitcherKeyAction::Commit => KeyboardAction::SwitcherCommit,
+        });
     }
-    if let Some(keyboard) = state.seat.get_keyboard() {
-        if keyboard.is_grabbed() {
-            keyboard.unset_grab(state);
+
+    let flags = ModifierFlags::NONE
+        .with_super(modifiers.logo)
+        .with_shift(modifiers.shift)
+        .with_alt(modifiers.alt)
+        .with_ctrl(modifiers.ctrl);
+    if let Some(action) = match_config_keybinding(comp_state, flags, handle) {
+        match action {
+            KeyAction::SwitcherNext => {
+                return FilterResult::Intercept(KeyboardAction::SwitcherStepForward);
+            }
+            KeyAction::SwitcherPrev => {
+                return FilterResult::Intercept(KeyboardAction::SwitcherStepBackward);
+            }
+            _ => {}
         }
-        keyboard.set_focus(state, root_surface, serial);
     }
-    debug!("dismissed active xdg popup grab via Escape");
+
+    if is_modifier_keysym(modified) || handle.raw_syms().iter().copied().any(is_modifier_keysym) {
+        return FilterResult::Forward;
+    }
+    FilterResult::Intercept(KeyboardAction::Swallow)
+}
+
+fn dismiss_active_popup_grab(state: &mut CompositorState, serial: Serial, time: u32) {
+    if let Some(mut grab) = state.active_popup_grab.take() {
+        let root_surface = grab.ungrab(PopupUngrabStrategy::All);
+        if let Some(pointer) = state.seat.get_pointer()
+            && pointer.is_grabbed()
+        {
+            pointer.unset_grab(state, serial, time);
+        }
+        if let Some(keyboard) = state.seat.get_keyboard() {
+            if keyboard.is_grabbed() {
+                keyboard.unset_grab(state);
+            }
+            let restore_window = root_surface
+                .as_ref()
+                .is_some_and(|root| layer_shell::is_non_focusable_layer_surface(state, root));
+            if restore_window {
+                if let Some(window_id) = state.core.windows.focused() {
+                    state.apply_focus_to_window(window_id, serial);
+                } else {
+                    keyboard.set_focus(state, None, serial);
+                }
+            } else {
+                keyboard.set_focus(state, root_surface, serial);
+            }
+        }
+        state.mark_all_outputs_dirty();
+        debug!("dismissed active xdg popup grab");
+    }
+    let _ = layer_shell::dismiss_layer_popups_outside(state, None);
 }
 
 /// Matches a pressed key against `state.config.keybindings`, preferring zero-allocation static
@@ -206,6 +447,8 @@ const fn keysym_static_name(keysym: Keysym) -> Option<&'static str> {
         keysyms::KEY_Right => Some("right"),
         keysyms::KEY_Up => Some("up"),
         keysyms::KEY_Down => Some("down"),
+        keysyms::KEY_bracketleft => Some("bracketleft"),
+        keysyms::KEY_bracketright => Some("bracketright"),
         keysyms::KEY_0 => Some("0"),
         keysyms::KEY_1 => Some("1"),
         keysyms::KEY_2 => Some("2"),
@@ -254,6 +497,13 @@ const fn keysym_static_name(keysym: Keysym) -> Option<&'static str> {
         keysyms::KEY_F10 => Some("f10"),
         keysyms::KEY_F11 => Some("f11"),
         keysyms::KEY_F12 => Some("f12"),
+        keysyms::KEY_XF86AudioRaiseVolume => Some("xf86audioraisevolume"),
+        keysyms::KEY_XF86AudioLowerVolume => Some("xf86audiolowervolume"),
+        keysyms::KEY_XF86AudioMute => Some("xf86audiomute"),
+        keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => Some("xf86audioplay"),
+        keysyms::KEY_XF86AudioNext => Some("xf86audionext"),
+        keysyms::KEY_XF86AudioPrev => Some("xf86audioprev"),
+        keysyms::KEY_Print | keysyms::KEY_Sys_Req => Some("print"),
         _ => None,
     }
 }
@@ -373,8 +623,8 @@ fn map_absolute_pointer(
     fallback: LogicalPoint,
     raw: LogicalPoint,
 ) -> LogicalPoint {
-    if topology.output_at(raw).is_some() {
-        return raw;
+    if let Some((_, record)) = topology.output_at(raw) {
+        return clamp_point_inside_output(raw, record.spec.logical_bounds);
     }
 
     // Prefer an active output whose horizontal span contains `raw.x` (e.g. dead space directly
@@ -407,8 +657,8 @@ fn map_absolute_pointer(
 fn clamp_point_inside_output(point: LogicalPoint, bounds: gwm_core::LogicalRect) -> LogicalPoint {
     let min_x = f64::from(bounds.x);
     let min_y = f64::from(bounds.y);
-    let max_x = f64::from(bounds.right()).next_down().max(min_x);
-    let max_y = f64::from(bounds.bottom()).next_down().max(min_y);
+    let max_x = f64::from(bounds.right().saturating_sub(1)).max(min_x);
+    let max_y = f64::from(bounds.bottom().saturating_sub(1)).max(min_y);
     LogicalPoint::new(point.x.clamp(min_x, max_x), point.y.clamp(min_y, max_y))
 }
 
@@ -465,16 +715,54 @@ fn dispatch_mapped_pointer_motion(
     state.pointer_location = position;
 
     if let Some((from_id, to_id)) = crossed_seam {
+        // Immediately dirty both the exited and entered outputs so the old output clears its
+        // cursor and the new output draws the post-seam-warp coordinates on the very same tick.
+        state.mark_output_dirty(from_id);
+        state.mark_output_dirty(to_id);
         debug!(?from_id, ?to_id, pos = ?position, "cursor crossed monitor seam");
     }
 
     // Active window move grabs suppress surface focus while receiving the already-mapped
     // compositor pointer coordinate so nested absolute motion is never double-mapped.
-    let under = if state.grab_owns_cursor_mapping {
-        None
+    let (under, compositor_cursor) = if state.grab_owns_cursor_mapping {
+        state.set_hovered_ssd_button(None);
+        (None, None)
+    } else if let Some((surface, origin, _)) =
+        layer_shell::surface_under_layers(state, position, &FOREGROUND_LAYERS)
+    {
+        state.set_hovered_ssd_button(None);
+        (Some((surface, origin)), None)
+    } else if let Some((window_id, hit)) = state.ssd_hit_under(position) {
+        match hit {
+            SsdHit::Button(btn) => {
+                state.set_hovered_ssd_button(Some((window_id, btn)));
+                (None, Some(CursorIcon::Pointer))
+            }
+            SsdHit::Titlebar => {
+                state.set_hovered_ssd_button(None);
+                (None, Some(CursorIcon::Default))
+            }
+            SsdHit::Client | SsdHit::None => {
+                state.set_hovered_ssd_button(None);
+                let hit = surface_under_pointer_z_order(state, position);
+                let fallback = hit.is_none().then_some(CursorIcon::Default);
+                (hit, fallback)
+            }
+        }
     } else {
-        surface_under_pointer_z_order(state, position)
+        state.set_hovered_ssd_button(None);
+        let hit = surface_under_pointer_z_order(state, position);
+        let fallback = hit.is_none().then_some(CursorIcon::Default);
+        (hit, fallback)
     };
+
+    if let Some(icon) = compositor_cursor {
+        let desired = CursorImageStatus::Named(icon);
+        if *state.cursor.status() != desired {
+            state.cursor.set_status(desired);
+            state.mark_pointer_outputs_dirty(position);
+        }
+    }
 
     if pointer.current_focus().as_ref() != under.as_ref().map(|(s, _)| s) {
         pointer_constraints::deactivate_active_constraint(state);
@@ -507,6 +795,61 @@ fn dispatch_mapped_pointer_motion(
     }
 }
 
+/// Handles popup click-outside dismissal on pointer press for both grabbed `xdg_popup`s and
+/// ungrabbed layer-shell `xdg_popup`s.
+///
+/// Returns `true` when an active popup grab was dismissed and the dismissal press should be
+/// consumed without forwarding an accidental click underneath.
+fn maybe_dismiss_popup_on_press(
+    state: &mut CompositorState,
+    pointer: &smithay::input::pointer::PointerHandle<CompositorState>,
+    was_grabbed: bool,
+    serial: Serial,
+    time: u32,
+) -> bool {
+    let pos = state.pointer_location;
+    let clicked_popup_root = surface_under_pointer_z_order(state, pos)
+        .and_then(|(surface, _)| popup_root_for_clicked_surface(state, &surface));
+
+    // Dismiss an active `xdg_popup` grab whenever the click lands outside its popup tree —
+    // including clicks on the parent layer-shell bar (same client) where Smithay's default
+    // `PopupPointerGrab` would otherwise keep the popup open.
+    if let Some(grab) = state.active_popup_grab.as_ref()
+        && !grab.has_ended()
+    {
+        let grab_root = grab.keyboard_grab_start_data().focus.as_ref();
+        let target = if clicked_popup_root.is_some() && clicked_popup_root.as_ref() == grab_root {
+            PopupClickTarget::InsidePopup
+        } else {
+            PopupClickTarget::OutsidePopup
+        };
+        if should_dismiss_popup_on_click(ButtonState::Pressed, target) {
+            dismiss_active_popup_grab(state, serial, time);
+            let under = surface_under_pointer_z_order(state, pos);
+            let focus_serial = SERIAL_COUNTER.next_serial();
+            if pointer.current_focus().as_ref() != under.as_ref().map(|(s, _)| s) {
+                pointer_constraints::deactivate_active_constraint(state);
+            }
+            pointer.motion(
+                state,
+                under,
+                &MotionEvent {
+                    location: to_smithay_point(pos),
+                    serial: focus_serial,
+                    time,
+                },
+            );
+            pointer.frame(state);
+            return true;
+        }
+    } else if !was_grabbed {
+        // Also dismiss ungrabbed layer-shell `xdg_popup`s (e.g. Quickshell `PopupWindow`s
+        // opened without an explicit grab) when clicking anywhere outside them on any output.
+        let _ = layer_shell::dismiss_layer_popups_outside(state, clicked_popup_root.as_ref());
+    }
+    false
+}
+
 fn handle_pointer_button<B: InputBackend>(
     state: &mut CompositorState,
     event: &B::PointerButtonEvent,
@@ -522,14 +865,27 @@ fn handle_pointer_button<B: InputBackend>(
 
     let was_grabbed = pointer.is_grabbed();
 
+    if button_state == ButtonState::Pressed
+        && maybe_dismiss_popup_on_press(state, &pointer, was_grabbed, serial, time)
+    {
+        return;
+    }
+
     if button_state == ButtonState::Pressed && !was_grabbed {
         let pos = state.pointer_location;
 
         if let Some((_, _, layer_surface)) =
             layer_shell::surface_under_layers(state, pos, &FOREGROUND_LAYERS)
         {
+            state.last_titlebar_click = None;
             apply_layer_click_focus(state, &layer_surface, serial);
+        } else if let Some((window_id, hit)) = state.ssd_hit_under(pos)
+            && matches!(hit, SsdHit::Button(_) | SsdHit::Titlebar)
+        {
+            handle_ssd_titlebar_press(state, window_id, hit, button, serial, time);
+            return;
         } else if let Some((window_id, _)) = state.window_under(pos) {
+            state.last_titlebar_click = None;
             state.raise_and_focus_window(window_id, serial);
 
             if state.modifiers.logo && button == BTN_LEFT {
@@ -539,7 +895,10 @@ fn handle_pointer_button<B: InputBackend>(
         } else if let Some((_, _, layer_surface)) =
             layer_shell::surface_under_layers(state, pos, &BACKGROUND_LAYERS)
         {
+            state.last_titlebar_click = None;
             apply_layer_click_focus(state, &layer_surface, serial);
+        } else {
+            state.last_titlebar_click = None;
         }
     }
 
@@ -583,6 +942,48 @@ fn handle_pointer_button<B: InputBackend>(
             },
         );
         pointer.frame(state);
+    }
+}
+
+fn handle_ssd_titlebar_press(
+    state: &mut CompositorState,
+    window_id: WindowId,
+    hit: SsdHit,
+    button: u32,
+    serial: Serial,
+    time: u32,
+) {
+    if button != BTN_LEFT {
+        state.last_titlebar_click = None;
+        state.raise_and_focus_window(window_id, serial);
+        return;
+    }
+
+    match hit {
+        SsdHit::Button(SsdButton::Close) => {
+            state.last_titlebar_click = None;
+            let _ = state.close_window(window_id);
+        }
+        SsdHit::Button(SsdButton::Maximize) => {
+            state.last_titlebar_click = None;
+            state.raise_and_focus_window(window_id, serial);
+            state.toggle_maximize(window_id);
+        }
+        SsdHit::Button(SsdButton::Minimize) => {
+            state.last_titlebar_click = None;
+            let _ = state.minimize_window(window_id, serial);
+        }
+        SsdHit::Titlebar => {
+            state.raise_and_focus_window(window_id, serial);
+            if is_titlebar_double_click(state.last_titlebar_click, window_id, time) {
+                state.last_titlebar_click = None;
+                state.toggle_maximize(window_id);
+            } else {
+                state.last_titlebar_click = Some((window_id, time));
+                window_ops::begin_compositor_move(state, window_id, button, serial);
+            }
+        }
+        SsdHit::Client | SsdHit::None => {}
     }
 }
 
@@ -646,7 +1047,7 @@ fn handle_pointer_axis<B: InputBackend>(state: &mut CompositorState, event: &B::
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::float_cmp))]
 mod tests {
-    use gwm_core::{GwmConfig, SnapPreset};
+    use gwm_core::{GwmConfig, OverlayKind, SnapPreset};
 
     use super::*;
 
@@ -656,7 +1057,10 @@ mod tests {
 
         assert_eq!(
             match_keysym(&cfg, ModifierFlags::SUPER, Keysym::new(keysyms::KEY_space)),
-            Some(KeyAction::SpawnLauncher)
+            Some(KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: None,
+            })
         );
         assert_eq!(
             match_keysym(
@@ -664,7 +1068,32 @@ mod tests {
                 ModifierFlags::SUPER.union(ModifierFlags::SHIFT),
                 Keysym::new(keysyms::KEY_space),
             ),
-            Some(KeyAction::SpawnPalette)
+            Some(KeyAction::ToggleOverlay {
+                overlay: OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            })
+        );
+        assert_eq!(
+            match_keysym(&cfg, ModifierFlags::SUPER, Keysym::new(keysyms::KEY_v)),
+            Some(KeyAction::ToggleOverlay {
+                overlay: OverlayKind::Clipboard,
+                mode: None,
+            })
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::SUPER.union(ModifierFlags::SHIFT),
+                Keysym::new(keysyms::KEY_E),
+            ),
+            Some(KeyAction::ToggleOverlay {
+                overlay: OverlayKind::PowerMenu,
+                mode: None,
+            })
+        );
+        assert_eq!(
+            match_keysym(&cfg, ModifierFlags::ALT, Keysym::new(keysyms::KEY_Tab)),
+            Some(KeyAction::SwitcherNext)
         );
         assert_eq!(
             match_keysym(
@@ -672,7 +1101,7 @@ mod tests {
                 ModifierFlags::ALT.union(ModifierFlags::SHIFT),
                 Keysym::new(keysyms::KEY_ISO_Left_Tab),
             ),
-            Some(KeyAction::FocusPrev)
+            Some(KeyAction::SwitcherPrev)
         );
         assert_eq!(
             match_keysym(&cfg, ModifierFlags::SUPER, Keysym::new(keysyms::KEY_1)),
@@ -686,11 +1115,169 @@ mod tests {
             ),
             Some(KeyAction::ReloadConfig)
         );
-        // Bare Escape is NOT hijacked as Quit so exclusive overlays (Fuzzel) receive it.
+        // Bare Escape is NOT hijacked as Quit so exclusive overlays receive it.
         assert_eq!(
             match_keysym(&cfg, ModifierFlags::NONE, Keysym::new(keysyms::KEY_Escape)),
             None
         );
+    }
+
+    #[test]
+    fn config_keybinding_matches_audio_media_and_screenshot_keys() {
+        let cfg = GwmConfig::default();
+
+        // Hardware audio/media and screenshot keys match via zero-allocation static table.
+        assert_eq!(
+            keysym_static_name(Keysym::new(keysyms::KEY_XF86AudioRaiseVolume)),
+            Some("xf86audioraisevolume")
+        );
+        assert_eq!(
+            keysym_static_name(Keysym::new(keysyms::KEY_Print)),
+            Some("print")
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioRaiseVolume)
+            ),
+            Some(KeyAction::AudioRaise)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioLowerVolume)
+            ),
+            Some(KeyAction::AudioLower)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioMute)
+            ),
+            Some(KeyAction::AudioMute)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioPlay)
+            ),
+            Some(KeyAction::MediaPlayPause)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioNext)
+            ),
+            Some(KeyAction::MediaNext)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::NONE,
+                Keysym::new(keysyms::KEY_XF86AudioPrev)
+            ),
+            Some(KeyAction::MediaPrev)
+        );
+        assert_eq!(
+            match_keysym(&cfg, ModifierFlags::NONE, Keysym::new(keysyms::KEY_Print)),
+            Some(KeyAction::ScreenshotOutput)
+        );
+        assert_eq!(
+            match_keysym(
+                &cfg,
+                ModifierFlags::SUPER.union(ModifierFlags::SHIFT),
+                Keysym::new(keysyms::KEY_S),
+            ),
+            Some(KeyAction::ScreenshotRegion)
+        );
+    }
+
+    #[test]
+    fn hold_alt_switcher_key_routing_and_release_commit_semantics() {
+        // Release commits ONLY when switcher is active, key is Released, and Alt is no longer held.
+        assert!(should_commit_switcher_on_key_event(
+            true,
+            KeyState::Released,
+            false
+        ));
+        assert!(!should_commit_switcher_on_key_event(
+            true,
+            KeyState::Released,
+            true
+        ));
+        assert!(!should_commit_switcher_on_key_event(
+            true,
+            KeyState::Pressed,
+            false
+        ));
+        assert!(!should_commit_switcher_on_key_event(
+            false,
+            KeyState::Released,
+            false
+        ));
+
+        // Navigation, close, cancel, and commit keys while switcher is active.
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Tab), &[], false),
+            Some(SwitcherKeyAction::StepForward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Tab), &[], true),
+            Some(SwitcherKeyAction::StepBackward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_ISO_Left_Tab), &[], true),
+            Some(SwitcherKeyAction::StepBackward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Right), &[], false),
+            Some(SwitcherKeyAction::StepForward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Down), &[], false),
+            Some(SwitcherKeyAction::StepForward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Left), &[], false),
+            Some(SwitcherKeyAction::StepBackward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Up), &[], false),
+            Some(SwitcherKeyAction::StepBackward)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Escape), &[], false),
+            Some(SwitcherKeyAction::Cancel)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_q), &[], false),
+            Some(SwitcherKeyAction::CloseSelected)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Q), &[], true),
+            Some(SwitcherKeyAction::CloseSelected)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Delete), &[], false),
+            Some(SwitcherKeyAction::CloseSelected)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_Return), &[], false),
+            Some(SwitcherKeyAction::Commit)
+        );
+        assert_eq!(
+            switcher_key_action(Keysym::new(keysyms::KEY_KP_Enter), &[], false),
+            Some(SwitcherKeyAction::Commit)
+        );
+        // Modifier keys are identified so they are forwarded instead of swallowed.
+        assert!(is_modifier_keysym(Keysym::new(keysyms::KEY_Alt_L)));
+        assert!(is_modifier_keysym(Keysym::new(keysyms::KEY_Shift_L)));
+        assert!(!is_modifier_keysym(Keysym::new(keysyms::KEY_a)));
     }
 
     #[test]
@@ -721,5 +1308,46 @@ mod tests {
             map_absolute_pointer(&topology, recovered, back_primary),
             back_primary
         );
+
+        // Bottom and right edges clamp strictly inside `[min, max - 1]` so cursor rounding
+        // never lands at `y == bottom` or `x == right` (off-screen).
+        let bottom_dp =
+            map_absolute_pointer(&topology, back_primary, LogicalPoint::new(640.0, 720.0));
+        assert!(bottom_dp.y <= 719.0);
+        let bottom_hdmi =
+            map_absolute_pointer(&topology, recovered, LogicalPoint::new(2240.0, 630.0));
+        assert!(bottom_hdmi.x <= 2239.0);
+        assert!(bottom_hdmi.y <= 629.0);
+    }
+
+    #[test]
+    fn titlebar_double_click_respects_window_identity_and_threshold() {
+        let w1 = WindowId::from_raw(1);
+        let w2 = WindowId::from_raw(2);
+        assert!(!is_titlebar_double_click(None, w1, 1000));
+        assert!(is_titlebar_double_click(Some((w1, 1000)), w1, 1250));
+        assert!(is_titlebar_double_click(Some((w1, 1000)), w1, 1350));
+        assert!(!is_titlebar_double_click(Some((w1, 1000)), w1, 1351));
+        assert!(!is_titlebar_double_click(Some((w1, 1000)), w2, 1100));
+    }
+
+    #[test]
+    fn popup_click_dismissal_triggers_only_on_outside_press() {
+        assert!(should_dismiss_popup_on_click(
+            ButtonState::Pressed,
+            PopupClickTarget::OutsidePopup
+        ));
+        assert!(!should_dismiss_popup_on_click(
+            ButtonState::Pressed,
+            PopupClickTarget::InsidePopup
+        ));
+        assert!(!should_dismiss_popup_on_click(
+            ButtonState::Released,
+            PopupClickTarget::OutsidePopup
+        ));
+        assert!(!should_dismiss_popup_on_click(
+            ButtonState::Released,
+            PopupClickTarget::InsidePopup
+        ));
     }
 }

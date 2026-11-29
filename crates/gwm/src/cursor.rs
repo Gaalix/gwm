@@ -18,7 +18,7 @@ use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceD
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Scale, Transform};
 use smithay::wayland::compositor::with_states;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 use xcursor::CursorTheme;
 use xcursor::parser::{Image as XCursorImage, parse_xcursor};
 
@@ -171,7 +171,7 @@ impl CursorState {
         let default_cursor = state.load_or_fallback(CursorIcon::Default);
         let used_fallback = default_cursor.is_fallback;
         state.cache.insert(CursorIcon::Default, default_cursor);
-        debug!(
+        info!(
             theme = %state.theme_name,
             size = state.nominal_size,
             used_fallback,
@@ -352,6 +352,177 @@ fn select_images_for_size(images: Vec<XCursorImage>, target_size: u32) -> Vec<XC
         .collect()
 }
 
+/// Extra CSS/Wayland and legacy X11/macOS/KDE cursor-name aliases consulted after
+/// `CursorIcon::name()` and `CursorIcon::alt_names()` so every Wayland `wp_cursor_shape_v1`
+/// state resolves cleanly in third-party `XCursor` themes (such as `macOS-White`, `WhiteSur`,
+/// or `Bibata`).
+#[must_use]
+pub(crate) const fn extra_cursor_aliases(icon: CursorIcon) -> &'static [&'static str] {
+    match icon {
+        CursorIcon::Default => &["left_ptr", "arrow", "top_left_arrow", "default"],
+        CursorIcon::ContextMenu => &["context-menu", "left_ptr", "default"],
+        CursorIcon::Help => &["help", "question_arrow", "whats_this", "left_ptr_help"],
+        CursorIcon::Pointer => &["pointer", "hand2", "pointing_hand", "hand1", "hand"],
+        CursorIcon::Progress => &["progress", "left_ptr_watch", "half-busy", "wait", "watch"],
+        CursorIcon::Wait => &["wait", "watch", "progress", "left_ptr_watch"],
+        CursorIcon::Cell => &["cell", "plus", "crosshair", "tcross"],
+        CursorIcon::Crosshair => &["crosshair", "cross", "tcross", "cross_reverse", "plus"],
+        CursorIcon::Text => &["text", "xterm", "ibeam"],
+        CursorIcon::VerticalText => &["vertical-text", "text", "xterm", "ibeam"],
+        CursorIcon::Alias => &["alias", "dnd-link", "link"],
+        CursorIcon::Copy => &["copy", "dnd-copy", "plus"],
+        CursorIcon::Move => &["move", "fleur", "all-scroll", "size_all", "dnd-move"],
+        CursorIcon::NoDrop => &[
+            "no-drop",
+            "dnd-no-drop",
+            "not-allowed",
+            "crossed_circle",
+            "forbidden",
+            "circle",
+        ],
+        CursorIcon::NotAllowed => &[
+            "not-allowed",
+            "crossed_circle",
+            "forbidden",
+            "no-drop",
+            "dnd-no-drop",
+            "circle",
+        ],
+        CursorIcon::Grab => &["grab", "openhand", "hand1", "hand", "dnd-none"],
+        CursorIcon::Grabbing => &["grabbing", "closedhand", "dnd-move", "move", "fleur"],
+        CursorIcon::AllScroll => &["all-scroll", "size_all", "fleur", "move"],
+        CursorIcon::AllResize => &["all-resize", "move", "fleur", "size_all", "all-scroll"],
+        CursorIcon::ZoomIn => &["zoom-in", "zoom_in", "plus"],
+        CursorIcon::ZoomOut => &["zoom-out", "zoom_out"],
+        CursorIcon::DndAsk => &["dnd-ask", "copy", "question_arrow", "help"],
+        resize => extra_resize_cursor_aliases(resize),
+    }
+}
+
+const fn extra_resize_cursor_aliases(icon: CursorIcon) -> &'static [&'static str] {
+    match icon {
+        CursorIcon::EResize => &[
+            "e-resize",
+            "right_side",
+            "ew-resize",
+            "sb_h_double_arrow",
+            "h_double_arrow",
+            "size_hor",
+        ],
+        CursorIcon::WResize => &[
+            "w-resize",
+            "left_side",
+            "ew-resize",
+            "sb_h_double_arrow",
+            "h_double_arrow",
+            "size_hor",
+        ],
+        CursorIcon::NResize => &[
+            "n-resize",
+            "top_side",
+            "ns-resize",
+            "sb_v_double_arrow",
+            "v_double_arrow",
+            "size_ver",
+        ],
+        CursorIcon::SResize => &[
+            "s-resize",
+            "bottom_side",
+            "ns-resize",
+            "sb_v_double_arrow",
+            "v_double_arrow",
+            "size_ver",
+        ],
+        CursorIcon::NeResize => &[
+            "ne-resize",
+            "top_right_corner",
+            "nesw-resize",
+            "fd_double_arrow",
+            "size_bdiag",
+        ],
+        CursorIcon::SwResize => &[
+            "sw-resize",
+            "bottom_left_corner",
+            "nesw-resize",
+            "fd_double_arrow",
+            "size_bdiag",
+        ],
+        CursorIcon::NwResize => &[
+            "nw-resize",
+            "top_left_corner",
+            "nwse-resize",
+            "bd_double_arrow",
+            "size_fdiag",
+        ],
+        CursorIcon::SeResize => &[
+            "se-resize",
+            "bottom_right_corner",
+            "nwse-resize",
+            "bd_double_arrow",
+            "size_fdiag",
+        ],
+        other => extra_bidirectional_resize_aliases(other),
+    }
+}
+
+const fn extra_bidirectional_resize_aliases(icon: CursorIcon) -> &'static [&'static str] {
+    match icon {
+        CursorIcon::EwResize => &[
+            "ew-resize",
+            "sb_h_double_arrow",
+            "h_double_arrow",
+            "size_hor",
+            "col-resize",
+            "e-resize",
+            "w-resize",
+        ],
+        CursorIcon::NsResize => &[
+            "ns-resize",
+            "sb_v_double_arrow",
+            "v_double_arrow",
+            "size_ver",
+            "row-resize",
+            "n-resize",
+            "s-resize",
+        ],
+        CursorIcon::NeswResize => &[
+            "nesw-resize",
+            "fd_double_arrow",
+            "size_bdiag",
+            "ne-resize",
+            "sw-resize",
+            "top_right_corner",
+            "bottom_left_corner",
+        ],
+        CursorIcon::NwseResize => &[
+            "nwse-resize",
+            "bd_double_arrow",
+            "size_fdiag",
+            "nw-resize",
+            "se-resize",
+            "top_left_corner",
+            "bottom_right_corner",
+        ],
+        CursorIcon::ColResize => &[
+            "col-resize",
+            "split_h",
+            "sb_h_double_arrow",
+            "h_double_arrow",
+            "ew-resize",
+            "size_hor",
+        ],
+        CursorIcon::RowResize => &[
+            "row-resize",
+            "split_v",
+            "sb_v_double_arrow",
+            "v_double_arrow",
+            "ns-resize",
+            "size_ver",
+        ],
+        _ => &["left_ptr", "default"],
+    }
+}
+
 fn load_icon_from_theme(
     theme: &CursorTheme,
     icon: CursorIcon,
@@ -359,6 +530,7 @@ fn load_icon_from_theme(
 ) -> Option<CachedCursor> {
     let icon_path = std::iter::once(icon.name())
         .chain(icon.alt_names().iter().copied())
+        .chain(extra_cursor_aliases(icon).iter().copied())
         .find_map(|name| theme.load_icon(name))?;
 
     let bytes = fs::read(&icon_path).ok()?;
@@ -569,5 +741,24 @@ mod tests {
         assert!(picked.iter().all(|img| img.size == 24));
         assert_eq!(picked[0].delay, 50);
         assert_eq!(picked[1].delay, 75);
+    }
+
+    #[test]
+    fn cursor_aliases_cover_all_interactive_resize_and_dnd_states() {
+        assert!(extra_cursor_aliases(CursorIcon::Default).contains(&"left_ptr"));
+        assert!(extra_cursor_aliases(CursorIcon::Pointer).contains(&"hand2"));
+        assert!(extra_cursor_aliases(CursorIcon::Text).contains(&"xterm"));
+        assert!(extra_cursor_aliases(CursorIcon::Move).contains(&"fleur"));
+        assert!(extra_cursor_aliases(CursorIcon::Grab).contains(&"openhand"));
+        assert!(extra_cursor_aliases(CursorIcon::Grabbing).contains(&"closedhand"));
+        assert!(extra_cursor_aliases(CursorIcon::Wait).contains(&"watch"));
+        assert!(extra_cursor_aliases(CursorIcon::Progress).contains(&"left_ptr_watch"));
+        assert!(extra_cursor_aliases(CursorIcon::NotAllowed).contains(&"crossed_circle"));
+        assert!(extra_cursor_aliases(CursorIcon::EwResize).contains(&"sb_h_double_arrow"));
+        assert!(extra_cursor_aliases(CursorIcon::NsResize).contains(&"sb_v_double_arrow"));
+        assert!(extra_cursor_aliases(CursorIcon::NwseResize).contains(&"bd_double_arrow"));
+        assert!(extra_cursor_aliases(CursorIcon::NeswResize).contains(&"fd_double_arrow"));
+        assert!(extra_cursor_aliases(CursorIcon::EResize).contains(&"ew-resize"));
+        assert!(extra_cursor_aliases(CursorIcon::SeResize).contains(&"nwse-resize"));
     }
 }

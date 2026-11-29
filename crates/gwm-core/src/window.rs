@@ -44,6 +44,8 @@ pub struct WindowRecord {
     pub floating_rect: LogicalRect,
     /// Whether this window is a transient child or fixed-size dialog (excluded from persistence).
     pub is_dialog: bool,
+    /// `true` when this window is currently minimized (hidden from rendering until restored).
+    pub minimized: bool,
 }
 
 impl WindowRecord {
@@ -138,6 +140,16 @@ impl WindowArena {
         self.focus_order.last().copied()
     }
 
+    /// Returns the most-recently-focused window that is not currently minimized, if any.
+    #[must_use]
+    pub fn focused_visible(&self) -> Option<WindowId> {
+        self.focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| self.windows.get(id).is_some_and(|w| !w.minimized))
+    }
+
     /// Moves `id` to the top of the focus stack.
     pub fn focus(&mut self, id: WindowId) -> Result<(), CoreError> {
         if !self.windows.contains_key(id) {
@@ -187,6 +199,27 @@ impl WindowArena {
         self.windows
             .iter()
             .filter(move |(_, record)| record.output == output_id)
+    }
+
+    /// Returns `true` if any visible (non-minimized) managed window assigned to `output_id`
+    /// is currently in [`WindowMode::Fullscreen`].
+    #[must_use]
+    pub fn has_fullscreen_on_output(&self, output_id: OutputId) -> bool {
+        self.windows_on_output(output_id).any(|(_, record)| {
+            !record.minimized && matches!(record.mode, WindowMode::Fullscreen { .. })
+        })
+    }
+
+    /// Returns `true` if any managed window on the primary output (`DP-1`) is currently in
+    /// [`WindowMode::Fullscreen`].
+    ///
+    /// Used by the compositor and shell for gaming-guard OSD routing (`HDMI-A-1` instead of
+    /// `DP-1`) while strictly excluding [`WindowMode::Maximized`].
+    #[must_use]
+    pub fn has_fullscreen_on_primary(&self, topology: &Topology) -> bool {
+        topology
+            .output_by_role(MonitorRole::Primary)
+            .is_some_and(|(id, _)| self.has_fullscreen_on_output(id))
     }
 
     /// Moves `win_id` to `target_output`, proportionally rescaling its floating geometry
@@ -316,6 +349,7 @@ mod tests {
             mode: WindowMode::Floating(r1),
             floating_rect: r1,
             is_dialog: false,
+            minimized: false,
         });
         assert_eq!(arena.focused(), Some(w1));
 
@@ -327,6 +361,7 @@ mod tests {
             mode: WindowMode::Maximized,
             floating_rect: r2,
             is_dialog: false,
+            minimized: false,
         });
         assert_eq!(arena.focused(), Some(w2));
 
@@ -362,6 +397,7 @@ mod tests {
             mode: WindowMode::Floating(rect),
             floating_rect: rect,
             is_dialog: false,
+            minimized: false,
         });
         assert_eq!(arena.focus_next(), Some(w1));
         assert_eq!(arena.focus_prev(), Some(w1));
@@ -373,6 +409,7 @@ mod tests {
             mode: WindowMode::Floating(rect),
             floating_rect: rect,
             is_dialog: false,
+            minimized: false,
         });
         let w3 = arena.insert(WindowRecord {
             app_id: Some(String::from("c")),
@@ -381,6 +418,7 @@ mod tests {
             mode: WindowMode::Floating(rect),
             floating_rect: rect,
             is_dialog: false,
+            minimized: false,
         });
         // Order: [w1, w2, w3] with w3 focused.
         assert_eq!(arena.focused(), Some(w3));
@@ -413,6 +451,7 @@ mod tests {
             mode: WindowMode::Floating(floating),
             floating_rect: floating,
             is_dialog: false,
+            minimized: false,
         };
         assert_eq!(rec.effective_rect(usable, full, 1), floating);
 
@@ -456,6 +495,7 @@ mod tests {
             mode: WindowMode::Floating(dp_rect),
             floating_rect: dp_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         // Maximized window on HDMI-A-1 with 10% inset floating bounds inside HDMI usable_bounds.
@@ -467,6 +507,7 @@ mod tests {
             mode: WindowMode::Maximized,
             floating_rect: hdmi_float,
             is_dialog: false,
+            minimized: false,
         });
 
         arena.swap_outputs(dp_id, hdmi_id, &topo).unwrap();
@@ -501,6 +542,7 @@ mod tests {
             },
             floating_rect: hdmi_float,
             is_dialog: false,
+            minimized: false,
         });
         arena.move_to_output(fs_win, dp_id, &topo).unwrap();
         assert_eq!(
@@ -525,6 +567,7 @@ mod tests {
             mode: WindowMode::Floating(dp_rect),
             floating_rect: dp_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         // Swap to HDMI-A-1 (960x540 at (1280, 90)): x = 1280 + 96 = 1376, y = 90 + 54 = 144.
@@ -557,6 +600,7 @@ mod tests {
             mode: WindowMode::Floating(rect),
             floating_rect: rect,
             is_dialog: false,
+            minimized: false,
         });
 
         topo.set_presence(hdmi_id, OutputPresence::DpmsParked)
@@ -589,6 +633,7 @@ mod tests {
             mode: WindowMode::Floating(oversized_hdmi),
             floating_rect: oversized_hdmi,
             is_dialog: false,
+            minimized: false,
         });
 
         arena.move_to_output(win, dp_id, &topo).unwrap();
@@ -596,5 +641,95 @@ mod tests {
         assert_eq!(rec.output, dp_id);
         assert_eq!(rec.floating_rect, dp_usable);
         assert_eq!(rec.mode, WindowMode::Floating(dp_usable));
+    }
+
+    #[test]
+    fn has_fullscreen_on_primary_distinguishes_fullscreen_from_maximized_and_secondary() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, _) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+
+        let mut arena = WindowArena::new();
+        assert!(!arena.has_fullscreen_on_primary(&topo));
+
+        let rect = LogicalRect::new(0, 0, 1280, 720);
+        // Maximized on primary must NEVER count as fullscreen.
+        arena.insert(WindowRecord {
+            app_id: Some(String::from("code")),
+            title: None,
+            output: dp_id,
+            mode: WindowMode::Maximized,
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        assert!(!arena.has_fullscreen_on_primary(&topo));
+
+        // Fullscreen on secondary must NOT set primary fullscreen flag.
+        arena.insert(WindowRecord {
+            app_id: Some(String::from("mpv")),
+            title: None,
+            output: hdmi_id,
+            mode: WindowMode::Fullscreen {
+                vrr_eligible: false,
+            },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        assert!(arena.has_fullscreen_on_output(hdmi_id));
+        assert!(!arena.has_fullscreen_on_primary(&topo));
+
+        // Fullscreen on primary flips the gaming-guard flag to true.
+        let game = arena.insert(WindowRecord {
+            app_id: Some(String::from("game")),
+            title: None,
+            output: dp_id,
+            mode: WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        assert!(arena.has_fullscreen_on_primary(&topo));
+
+        arena.remove(game);
+        assert!(!arena.has_fullscreen_on_primary(&topo));
+    }
+
+    #[test]
+    fn minimized_windows_are_skipped_by_focused_visible_and_fullscreen_guard() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let rect = LogicalRect::new(0, 0, 1280, 720);
+
+        let mut arena = WindowArena::new();
+        let w1 = arena.insert(WindowRecord {
+            app_id: Some(String::from("foot")),
+            title: None,
+            output: dp_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let w2 = arena.insert(WindowRecord {
+            app_id: Some(String::from("game")),
+            title: None,
+            output: dp_id,
+            mode: WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+
+        assert_eq!(arena.focused_visible(), Some(w2));
+        assert!(arena.has_fullscreen_on_primary(&topo));
+
+        arena.get_mut(w2).unwrap().minimized = true;
+        assert_eq!(arena.focused_visible(), Some(w1));
+        assert!(!arena.has_fullscreen_on_primary(&topo));
+
+        arena.get_mut(w1).unwrap().minimized = true;
+        assert_eq!(arena.focused_visible(), None);
     }
 }

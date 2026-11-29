@@ -547,6 +547,7 @@ mod tests {
             mode: gwm_core::WindowMode::Floating(dp_rect),
             floating_rect: dp_rect,
             is_dialog: false,
+            minimized: false,
         });
 
         send_request(
@@ -581,6 +582,581 @@ mod tests {
 
         loop_data.state.shutdown();
         assert!(!sock_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn setup_phase_4a_ipc_fixture(
+        label: &str,
+    ) -> (
+        PathBuf,
+        Display<CompositorState>,
+        EventLoop<'static, TestLoopData>,
+        TestLoopData,
+        gwm_core::WindowId,
+        gwm_core::WindowId,
+        String,
+        String,
+    ) {
+        let dir = unique_temp_dir(label);
+        let (state, display) = make_headless_state(&dir);
+        let sock_path = state.ipc_socket_path.clone();
+
+        let event_loop: EventLoop<'static, TestLoopData> = EventLoop::try_new().unwrap();
+        register_ipc_sources(
+            &event_loop.handle(),
+            &sock_path,
+            |data: &mut TestLoopData| &mut data.state,
+            |data: &mut TestLoopData| {
+                data.mutations += 1;
+            },
+        )
+        .unwrap();
+
+        let mut loop_data = TestLoopData {
+            state,
+            mutations: 0,
+        };
+        let (dp_id, dp_rec) = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .unwrap();
+        let dp_connector = dp_rec.spec.connector.clone();
+        let hdmi_connector = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Secondary)
+            .unwrap()
+            .1
+            .spec
+            .connector
+            .clone();
+
+        let rect = gwm_core::LogicalRect::new(50, 50, 640, 360);
+        let win_a = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
+            app_id: Some(String::from("foot")),
+            title: Some(String::from("Term A")),
+            output: dp_id,
+            mode: gwm_core::WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let win_b = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
+            app_id: Some(String::from("code")),
+            title: Some(String::from("Editor B")),
+            output: dp_id,
+            mode: gwm_core::WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+
+        (
+            dir,
+            display,
+            event_loop,
+            loop_data,
+            win_a,
+            win_b,
+            dp_connector,
+            hdmi_connector,
+        )
+    }
+
+    fn send_ok(
+        stream: &mut UnixStream,
+        reader: &mut BufReader<UnixStream>,
+        req: &IpcRequest,
+        event_loop: &mut EventLoop<'static, TestLoopData>,
+        data: &mut TestLoopData,
+    ) {
+        send_request(stream, req, event_loop, data);
+        assert_eq!(read_next_json::<IpcResponse>(reader), IpcResponse::Ok);
+    }
+
+    fn subscribe_client(
+        sock_path: &Path,
+        event_loop: &mut EventLoop<'static, TestLoopData>,
+        data: &mut TestLoopData,
+    ) -> (UnixStream, BufReader<UnixStream>, gwm_core::StateSnapshot) {
+        let (mut sub_stream, mut sub_reader) = connect_client(sock_path);
+        send_request(&mut sub_stream, &IpcRequest::Subscribe, event_loop, data);
+        let snapshot = match read_next_json::<IpcResponse>(&mut sub_reader) {
+            IpcResponse::Subscribed { snapshot } => snapshot,
+            other => panic!("expected Subscribed response, got {other:?}"),
+        };
+        (sub_stream, sub_reader, snapshot)
+    }
+
+    #[test]
+    fn phase_4a_ipc_overlay_and_gaming_guarded_osd() {
+        let (dir, _display, mut event_loop, mut loop_data, _, win_b, dp_connector, hdmi_connector) =
+            setup_phase_4a_ipc_fixture("phase4a-osd");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let (_sub_stream, mut sub_reader, snapshot) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+        assert!(snapshot.has_fullscreen_on_primary);
+        assert_eq!(snapshot.focused_window, Some(win_b.to_raw()));
+
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+
+        // TriggerOsd while primary has fullscreen -> routes to secondary connector.
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::TriggerOsd {
+                kind: gwm_core::OsdKind::Volume,
+                value: Some(65),
+                muted: Some(false),
+                label: Some(String::from("Speakers")),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert_eq!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::OsdRequested {
+                kind: gwm_core::OsdKind::Volume,
+                value: Some(65),
+                muted: Some(false),
+                label: Some(String::from("Speakers")),
+                target_output: hdmi_connector,
+            }
+        );
+
+        // ToggleMaximizeWindow on win_b exits fullscreen -> subsequent OSD routes to primary.
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::ToggleMaximizeWindow {
+                window_id: win_b.to_raw(),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::WindowChanged { .. }
+        ));
+
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::TriggerOsd {
+                kind: gwm_core::OsdKind::Mute,
+                value: None,
+                muted: Some(true),
+                label: None,
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert_eq!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::OsdRequested {
+                kind: gwm_core::OsdKind::Mute,
+                value: None,
+                muted: Some(true),
+                label: None,
+                target_output: dp_connector.clone(),
+            }
+        );
+
+        // ToggleOverlay broadcasts OverlayRequested on expected monitor.
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::ToggleOverlay {
+                overlay: gwm_core::OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert_eq!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::OverlayRequested {
+                overlay: gwm_core::OverlayKind::CommandPalette,
+                mode: Some(String::from("actions")),
+                target_output: dp_connector,
+            }
+        );
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_4a_ipc_targeted_window_ops() {
+        let (
+            dir,
+            _display,
+            mut event_loop,
+            mut loop_data,
+            win_a,
+            _win_b,
+            _dp_connector,
+            hdmi_connector,
+        ) = setup_phase_4a_ipc_fixture("phase4a-winops");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let (mut sub_stream, mut sub_reader) = connect_client(&sock_path);
+        send_request(
+            &mut sub_stream,
+            &IpcRequest::Subscribe,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcResponse>(&mut sub_reader),
+            IpcResponse::Subscribed { .. }
+        ));
+
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::MoveWindowToOutput {
+                window_id: win_a.to_raw(),
+                target: gwm_core::MonitorTarget::Secondary,
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_a.to_raw());
+                assert_eq!(window.output_connector, hdmi_connector);
+            }
+            other => panic!("expected WindowChanged after MoveWindowToOutput, got {other:?}"),
+        }
+
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::SnapWindow {
+                window_id: win_a.to_raw(),
+                preset: gwm_core::SnapPreset::DevSplitLeft,
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_a.to_raw());
+                assert_eq!(
+                    window.mode,
+                    gwm_core::WindowMode::Snapped(gwm_core::SnapPreset::DevSplitLeft)
+                );
+            }
+            other => panic!("expected WindowChanged after SnapWindow, got {other:?}"),
+        }
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_4a_ipc_switcher_select_and_cancel_lifecycle() {
+        let (dir, _display, mut event_loop, mut loop_data, win_a, win_b, _, _) =
+            setup_phase_4a_ipc_fixture("phase4a-switcher");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let (mut sub_stream, mut sub_reader) = connect_client(&sock_path);
+        send_request(
+            &mut sub_stream,
+            &IpcRequest::Subscribe,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcResponse>(&mut sub_reader),
+            IpcResponse::Subscribed { .. }
+        ));
+
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+
+        // Switcher step -> broadcast active, then SwitcherSelect commits & focuses win_a.
+        loop_data.state.switcher_step(false);
+        dispatch_rounds(&mut event_loop, &mut loop_data);
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::SwitcherStateChanged {
+                active,
+                windows,
+                selected_index,
+                ..
+            } => {
+                assert!(active);
+                assert_eq!(windows.len(), 2);
+                assert_eq!(windows[0].id, win_b.to_raw());
+                assert_eq!(windows[1].id, win_a.to_raw());
+                assert_eq!(selected_index, 1);
+            }
+            other => panic!("expected SwitcherStateChanged active, got {other:?}"),
+        }
+
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::SwitcherSelect {
+                window_id: win_a.to_raw(),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::SwitcherStateChanged { active: false, .. }
+        ));
+        assert_eq!(loop_data.state.core.windows.focused(), Some(win_a));
+        assert!(!loop_data.state.core.switcher.is_active());
+
+        // Switcher open then SwitcherCancel restores origin (win_a).
+        loop_data.state.switcher_step(false);
+        dispatch_rounds(&mut event_loop, &mut loop_data);
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::SwitcherStateChanged { active: true, .. }
+        ));
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::SwitcherCancel,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::SwitcherStateChanged { active: false, .. }
+        ));
+        assert_eq!(loop_data.state.core.windows.focused(), Some(win_a));
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_4a_ipc_minimize_and_focus_restore() {
+        let (dir, _display, mut event_loop, mut loop_data, win_a, win_b, _, _) =
+            setup_phase_4a_ipc_fixture("phase4a-minimize");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let (_sub_stream, mut sub_reader, _snap) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+
+        // Minimize win_b -> broadcasts WindowChanged(minimized=true) and shifts focus to win_a.
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::MinimizeWindow {
+                window_id: win_b.to_raw(),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_b.to_raw());
+                assert!(window.minimized);
+            }
+            other => panic!("expected WindowChanged(minimized=true), got {other:?}"),
+        }
+        assert!(loop_data.state.is_window_minimized(win_b));
+        assert_eq!(loop_data.state.core.windows.focused(), Some(win_a));
+
+        // FocusWindow on minimized win_b restores minimized=false and focuses win_b.
+        send_ok(
+            &mut req_stream,
+            &mut req_reader,
+            &IpcRequest::FocusWindow {
+                window_id: win_b.to_raw(),
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_b.to_raw());
+                assert!(!window.minimized);
+            }
+            other => panic!("expected WindowChanged(minimized=false), got {other:?}"),
+        }
+        assert!(!loop_data.state.is_window_minimized(win_b));
+        assert_eq!(loop_data.state.core.windows.focused(), Some(win_b));
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_4a_ipc_drag_snap_deduplication_and_commit() {
+        let (dir, _display, mut event_loop, mut loop_data, _, _, dp_connector, _) =
+            setup_phase_4a_ipc_fixture("phase4a-drag-snap");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+        let dp_id = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .unwrap()
+            .0;
+
+        let (_sub_stream, mut sub_reader, _snap) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+
+        // Broadcasts ONLY on state transitions (second open-desktop motion emits nothing).
+        loop_data
+            .state
+            .update_drag_snap(dp_id, gwm_core::LogicalPoint::new(640.0, 360.0));
+        loop_data
+            .state
+            .update_drag_snap(dp_id, gwm_core::LogicalPoint::new(650.0, 370.0));
+        loop_data
+            .state
+            .update_drag_snap(dp_id, gwm_core::LogicalPoint::new(5.0, 360.0));
+        let drop_zone = loop_data.state.finish_drag_snap();
+        assert_eq!(drop_zone, Some((dp_id, gwm_core::SnapDropZone::LeftHalf)));
+        dispatch_rounds(&mut event_loop, &mut loop_data);
+
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::DragSnapChanged {
+                active: true,
+                pill_visible: false,
+                hovered_zone: None,
+                ..
+            }
+        ));
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::DragSnapChanged {
+                active,
+                target_output,
+                hovered_zone,
+                preview_rect,
+                ..
+            } => {
+                assert!(active);
+                assert_eq!(target_output, dp_connector);
+                assert_eq!(hovered_zone, Some(gwm_core::SnapDropZone::LeftHalf));
+                assert!(preview_rect.is_some());
+            }
+            other => panic!("expected DragSnapChanged(LeftHalf), got {other:?}"),
+        }
+        assert!(matches!(
+            read_next_json::<IpcEvent>(&mut sub_reader),
+            IpcEvent::DragSnapChanged {
+                active: false,
+                pill_visible: false,
+                hovered_zone: None,
+                preview_rect: None,
+                ..
+            }
+        ));
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_4b_ipc_shader_state_and_output_telemetry_deduplication() {
+        let (dir, _display, mut event_loop, mut loop_data, _, _, dp_connector, _) =
+            setup_phase_4a_ipc_fixture("phase4b-shaders");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+        let dp_id = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .unwrap()
+            .0;
+
+        let (_sub_stream, mut sub_reader, snap) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+        assert!(snap.shaders.srgb_clamp);
+        assert!(!snap.shaders.oled_idle_dim);
+        assert!(
+            snap.outputs
+                .iter()
+                .all(|o| !o.direct_scanout_active && !o.vrr_active)
+        );
+
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+
+        // 1. GetShaderState returns current defaults.
+        send_request(
+            &mut req_stream,
+            &IpcRequest::GetShaderState,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcResponse>(&mut req_reader) {
+            IpcResponse::ShaderState { shaders } => {
+                assert!(shaders.srgb_clamp);
+                assert!(!shaders.oled_idle_dim);
+                assert!(!shaders.ips_sharpen);
+            }
+            other => panic!("expected ShaderState response, got {other:?}"),
+        }
+
+        // 2. SetShaderState toggles oled_idle_dim + ips_sharpen and broadcasts ShaderStateChanged.
+        send_request(
+            &mut req_stream,
+            &IpcRequest::SetShaderState {
+                patch: gwm_core::ShaderPatch {
+                    oled_idle_dim: Some(true),
+                    ips_sharpen: Some(true),
+                    ..gwm_core::ShaderPatch::default()
+                },
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcResponse>(&mut req_reader) {
+            IpcResponse::ShaderState { shaders } => {
+                assert!(shaders.srgb_clamp);
+                assert!(shaders.oled_idle_dim);
+                assert!(shaders.ips_sharpen);
+            }
+            other => panic!("expected updated ShaderState response, got {other:?}"),
+        }
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::ShaderStateChanged { shaders } => {
+                assert!(shaders.oled_idle_dim);
+                assert!(shaders.ips_sharpen);
+            }
+            other => panic!("expected ShaderStateChanged event, got {other:?}"),
+        }
+
+        // 3. update_output_telemetry broadcasts ONLY on transitions (deduplicates unchanged calls).
+        loop_data.state.update_output_telemetry(dp_id, false, false); // unchanged -> no event
+        loop_data.state.update_output_telemetry(dp_id, true, true); // changed -> 1 event
+        loop_data.state.update_output_telemetry(dp_id, true, true); // unchanged -> no event
+        loop_data.state.update_output_telemetry(dp_id, false, false); // changed -> 2nd event
+        dispatch_rounds(&mut event_loop, &mut loop_data);
+
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::OutputTelemetryChanged { output } => {
+                assert_eq!(output.connector, dp_connector);
+                assert!(output.direct_scanout_active);
+                assert!(output.vrr_active);
+            }
+            other => panic!("expected first OutputTelemetryChanged, got {other:?}"),
+        }
+        match read_next_json::<IpcEvent>(&mut sub_reader) {
+            IpcEvent::OutputTelemetryChanged { output } => {
+                assert!(!output.direct_scanout_active);
+                assert!(!output.vrr_active);
+            }
+            other => panic!("expected second OutputTelemetryChanged, got {other:?}"),
+        }
+
+        loop_data.state.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

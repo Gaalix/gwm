@@ -3,7 +3,8 @@
 
 use gwm_core::{LogicalPoint, LogicalRect, MonitorRole, OutputId};
 use smithay::desktop::{
-    LayerSurface as DesktopLayerSurface, WindowSurfaceType, layer_map_for_output,
+    LayerSurface as DesktopLayerSurface, PopupKind, PopupManager, WindowSurfaceType,
+    layer_map_for_output,
 };
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -51,6 +52,18 @@ impl WlrLayerShellHandler for CompositorState {
 
     fn new_popup(&mut self, parent: WlrLayerSurface, popup: PopupSurface) {
         constrain_layer_popup(self, &parent, &popup);
+        self.desktop
+            .pending_popup_grabs
+            .retain(|(p, _, _)| p.alive());
+        if let Some(idx) = self
+            .desktop
+            .pending_popup_grabs
+            .iter()
+            .position(|(p, _, _)| p.wl_surface() == popup.wl_surface())
+        {
+            let (pending_popup, seat, serial) = self.desktop.pending_popup_grabs.swap_remove(idx);
+            let _ = crate::protocols::install_popup_grab(self, pending_popup, &seat, serial);
+        }
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
@@ -209,6 +222,29 @@ pub(crate) fn surface_under_layers(
     None
 }
 
+/// Translates a global logical pointer coordinate into output-local space for `output_origin`.
+#[must_use]
+fn global_to_output_local_point(
+    output_origin: Point<i32, Logical>,
+    point: LogicalPoint,
+) -> Point<f64, Logical> {
+    Point::from((
+        point.x - f64::from(output_origin.x),
+        point.y - f64::from(output_origin.y),
+    ))
+}
+
+/// Computes the global logical surface origin passed to `PointerHandle::motion` for a layer-shell
+/// surface (or its `xdg_popup`) on an output located at `output_origin`.
+#[must_use]
+fn layer_surface_global_origin(
+    output_origin: Point<i32, Logical>,
+    layer_loc: Point<i32, Logical>,
+    surface_offset: Point<i32, Logical>,
+) -> Point<f64, Logical> {
+    (output_origin + layer_loc + surface_offset).to_f64()
+}
+
 fn surface_under_layers_on_output(
     state: &CompositorState,
     output_id: OutputId,
@@ -219,27 +255,134 @@ fn surface_under_layers_on_output(
     let output = state.desktop.outputs.get(output_id)?;
     let origin =
         Point::<i32, Logical>::from((record.spec.logical_bounds.x, record.spec.logical_bounds.y));
-    let local_in_output =
-        Point::<f64, Logical>::from((point.x - f64::from(origin.x), point.y - f64::from(origin.y)));
+    let local_in_output = global_to_output_local_point(origin, point);
 
     let map = layer_map_for_output(output);
+    let popup_mask = WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE;
+    let toplevel_mask = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
+
     for &layer_kind in layers {
-        let Some(layer_surface) = map.layer_under(layer_kind, local_in_output) else {
-            continue;
-        };
-        let Some(layer_geo) = map.layer_geometry(layer_surface) else {
-            continue;
-        };
-        let local_in_layer = local_in_output - layer_geo.loc.to_f64();
-        if let Some((wl_surface, surface_offset)) =
-            layer_surface.surface_under(local_in_layer, WindowSurfaceType::ALL)
-        {
-            let global_origin = (origin + layer_geo.loc + surface_offset).to_f64();
-            return Some((wl_surface, global_origin, layer_surface.clone()));
+        // Pass 1: hit-test all `xdg_popup` trees on this layer plane BEFORE sibling layer
+        // toplevels so popups parented to an earlier layer (e.g. `gwm-bar`) remain clickable
+        // above sibling surfaces mapped later on the same plane (e.g. `gwm-dismiss-scrim`).
+        for layer_surface in map.layers_on(layer_kind).rev() {
+            let Some(layer_geo) = map.layer_geometry(layer_surface) else {
+                continue;
+            };
+            let mut bbox = layer_surface.bbox_with_popups();
+            bbox.loc += layer_geo.loc;
+            if !bbox.to_f64().contains(local_in_output) {
+                continue;
+            }
+            let local_in_layer = local_in_output - layer_geo.loc.to_f64();
+            if let Some((wl_surface, surface_offset)) =
+                layer_surface.surface_under(local_in_layer, popup_mask)
+            {
+                let global_origin =
+                    layer_surface_global_origin(origin, layer_geo.loc, surface_offset);
+                return Some((wl_surface, global_origin, layer_surface.clone()));
+            }
+        }
+
+        // Pass 2: hit-test the layer surfaces themselves behind all popups on this plane.
+        for layer_surface in map.layers_on(layer_kind).rev() {
+            let Some(layer_geo) = map.layer_geometry(layer_surface) else {
+                continue;
+            };
+            let mut bbox = layer_surface.bbox();
+            bbox.loc += layer_geo.loc;
+            if !bbox.to_f64().contains(local_in_output) {
+                continue;
+            }
+            let local_in_layer = local_in_output - layer_geo.loc.to_f64();
+            if let Some((wl_surface, surface_offset)) =
+                layer_surface.surface_under(local_in_layer, toplevel_mask)
+            {
+                let global_origin =
+                    layer_surface_global_origin(origin, layer_geo.loc, surface_offset);
+                return Some((wl_surface, global_origin, layer_surface.clone()));
+            }
         }
     }
 
     None
+}
+
+/// Returns `true` when `wl_surface` is a mapped layer surface with `KeyboardInteractivity::None`
+/// (e.g. a top bar that should not retain keyboard focus after a popup grab is dismissed).
+#[must_use]
+pub(crate) fn is_non_focusable_layer_surface(
+    state: &CompositorState,
+    wl_surface: &WlSurface,
+) -> bool {
+    find_mapped_layer(state, wl_surface).is_some_and(|(_, layer)| {
+        layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None
+    })
+}
+
+/// Returns `true` when any mapped layer-shell surface currently has at least one live `xdg_popup`.
+#[must_use]
+pub(crate) fn has_open_layer_popups(state: &CompositorState) -> bool {
+    for output in state.desktop.outputs.values() {
+        let map = layer_map_for_output(output);
+        for layer in map.layers() {
+            if PopupManager::popups_for_surface(layer.wl_surface())
+                .next()
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Dismisses all live `xdg_popup` trees parented to mapped layer-shell surfaces except the tree
+/// rooted at `clicked_popup_root` (if any), sending `xdg_popup::popup_done` and marking affected
+/// outputs dirty.
+pub(crate) fn dismiss_layer_popups_outside(
+    state: &mut CompositorState,
+    clicked_popup_root: Option<&WlSurface>,
+) -> usize {
+    let mut to_dismiss: Vec<(OutputId, WlSurface, Vec<PopupKind>)> = Vec::new();
+    for (output_id, output) in &state.desktop.outputs {
+        let map = layer_map_for_output(output);
+        for layer in map.layers() {
+            let root = layer.wl_surface().clone();
+            if clicked_popup_root == Some(&root) {
+                continue;
+            }
+            let top_popups: Vec<PopupKind> = PopupManager::popups_for_surface(&root)
+                .filter_map(|(popup, _)| {
+                    matches!(
+                        &popup,
+                        PopupKind::Xdg(xdg) if xdg.get_parent_surface().as_ref() == Some(&root)
+                    )
+                    .then_some(popup)
+                })
+                .collect();
+            if !top_popups.is_empty() {
+                to_dismiss.push((output_id, root, top_popups));
+            }
+        }
+    }
+
+    let mut dismissed = 0;
+    for (output_id, root, popups) in to_dismiss {
+        for popup in popups {
+            if PopupManager::dismiss_popup(&root, &popup).is_ok() {
+                dismissed += 1;
+            }
+        }
+        state.mark_output_dirty(output_id);
+    }
+    if dismissed > 0 {
+        debug!(
+            dismissed,
+            "dismissed open layer-shell xdg_popup(s) on outside click"
+        );
+    }
+    dismissed
 }
 
 fn finalize_pending_layer(state: &mut CompositorState, pending: &PendingLayerSurface) {
@@ -501,24 +644,20 @@ fn restore_remaining_exclusive_layer_focus(
     }
 }
 
-fn constrain_layer_popup(state: &CompositorState, parent: &WlrLayerSurface, popup: &PopupSurface) {
-    let Some((output_id, desktop_layer)) = find_mapped_layer(state, parent.wl_surface()) else {
-        return;
-    };
-    let Some(output_record) = state.core.topology.get(output_id) else {
-        return;
-    };
-    let Some(output) = state.desktop.outputs.get(output_id) else {
-        return;
-    };
+/// Constrains a layer-parented `xdg_popup` to its owning output bounds when `root` is a mapped
+/// layer-shell surface. Returns `None` if `root` is not a mapped layer surface.
+pub(crate) fn constrain_layer_popup_for_root(
+    state: &CompositorState,
+    root: &WlSurface,
+    positioner: smithay::wayland::shell::xdg::PositionerState,
+) -> Option<Rectangle<i32, Logical>> {
+    let (output_id, desktop_layer) = find_mapped_layer(state, root)?;
+    let output_record = state.core.topology.get(output_id)?;
+    let output = state.desktop.outputs.get(output_id)?;
     let layer_geo = {
         let map = layer_map_for_output(output);
         map.layer_geometry(&desktop_layer)
-    };
-    let Some(layer_geo) = layer_geo else {
-        return;
-    };
-
+    }?;
     let output_size = (
         output_record.spec.logical_bounds.w,
         output_record.spec.logical_bounds.h,
@@ -527,9 +666,17 @@ fn constrain_layer_popup(state: &CompositorState, parent: &WlrLayerSurface, popu
         (-layer_geo.loc.x, -layer_geo.loc.y).into(),
         output_size.into(),
     );
+    Some(positioner.get_unconstrained_geometry(target))
+}
 
+fn constrain_layer_popup(state: &CompositorState, parent: &WlrLayerSurface, popup: &PopupSurface) {
+    let positioner = popup.with_pending_state(|pending| pending.positioner);
+    let Some(geometry) = constrain_layer_popup_for_root(state, parent.wl_surface(), positioner)
+    else {
+        return;
+    };
     popup.with_pending_state(|pending| {
-        pending.geometry = pending.positioner.get_unconstrained_geometry(target);
+        pending.geometry = geometry;
     });
 }
 
@@ -676,5 +823,37 @@ mod tests {
                 secondary
             ))
         );
+    }
+
+    #[test]
+    fn hdmi_vertical_offset_layer_popup_hit_matches_rendered_position() {
+        // Hardware HDMI-A-1 sits at global origin (2560, 180) beside DP-1 (2560x1440).
+        let hdmi_origin = Point::<i32, Logical>::from((2560, 180));
+        let bar_layer_loc = Point::<i32, Logical>::from((0, 0));
+        let popup_offset = Point::<i32, Logical>::from((120, 42));
+        let popup_geo_loc = Point::<i32, Logical>::from((0, 0));
+        let surface_offset = popup_offset - popup_geo_loc;
+
+        // Rendered output-local top-left of popup on HDMI-A-1 is `bar_layer_loc + surface_offset`.
+        let rendered_output_local = bar_layer_loc + surface_offset;
+        // Click 15px right, 28px down inside the rendered popup on HDMI-A-1.
+        let click_inside_popup = Point::<f64, Logical>::from((15.0, 28.0));
+        let global_cursor = LogicalPoint::new(
+            f64::from(hdmi_origin.x + rendered_output_local.x) + click_inside_popup.x,
+            f64::from(hdmi_origin.y + rendered_output_local.y) + click_inside_popup.y,
+        );
+
+        let local_in_output = global_to_output_local_point(hdmi_origin, global_cursor);
+        let local_in_layer = local_in_output - bar_layer_loc.to_f64();
+        let hit_local = local_in_layer - surface_offset.to_f64();
+        assert!((hit_local.x - click_inside_popup.x).abs() < 1e-9);
+        assert!((hit_local.y - click_inside_popup.y).abs() < 1e-9);
+
+        // `PointerHandle::motion` sends `global_cursor - global_origin` as surface-local coords.
+        let global_origin = layer_surface_global_origin(hdmi_origin, bar_layer_loc, surface_offset);
+        let delivered_x = global_cursor.x - global_origin.x;
+        let delivered_y = global_cursor.y - global_origin.y;
+        assert!((delivered_x - click_inside_popup.x).abs() < 1e-9);
+        assert!((delivered_y - click_inside_popup.y).abs() < 1e-9);
     }
 }

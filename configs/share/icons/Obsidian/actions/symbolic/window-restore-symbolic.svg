@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <style type="text/css" id="current-color-scheme">.ColorScheme-Text { color: #F2F2F7; }</style>
+  <!-- Front rounded square (full opacity, matches gwm SSD restore glyph) -->
+  <path fill-rule="evenodd" d="M3.9 5.2h5.4c.77 0 1.4.63 1.4 1.4v5.4c0 .77-.63 1.4-1.4 1.4H3.9c-.77 0-1.4-.63-1.4-1.4V6.6c0-.77.63-1.4 1.4-1.4Zm.2 1.35a.35.35 0 0 0-.35.35v4.8c0 .19.16.35.35.35h4.8c.19 0 .35-.16.35-.35V6.9a.35.35 0 0 0-.35-.35H4.1Z" class="ColorScheme-Text" fill="currentColor"/>
+  <!-- Offset back L-frame (full opacity, clearly distinct behind front square) -->
+  <path d="M6.7 2.5h5.4c.77 0 1.4.63 1.4 1.4v5.4c0 .77-.63 1.4-1.4 1.4h-1.4V9.35h1.1c.19 0 .35-.16.35-.35V4.2a.35.35 0 0 0-.35-.35H7.0a.35.35 0 0 0-.35.35v1.0H5.3V3.9c0-.77.63-1.4 1.4-1.4Z" class="ColorScheme-Text" fill="currentColor"/>
+</svg>

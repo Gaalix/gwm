@@ -166,6 +166,11 @@ deploy_binaries_and_configs() {
     run_cmd chmod 644 "${DEPLOY_CONFIGS}/dconf/gwm.db"
   fi
 
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/configs/share/icons/Obsidian" ]]; then
+    echo "[${tag}] Updating Obsidian icon cache -> ${DEPLOY_CONFIGS}/share/icons/Obsidian..."
+    run_cmd gtk-update-icon-cache -f -t "${DEPLOY_CONFIGS}/share/icons/Obsidian"
+  fi
+
   echo "[${tag}] Rewriting hardcoded repo paths -> ${DEPLOY_CONFIGS} inside deployed copies..."
   local deployed_file
   for deployed_file in "${rewrite_targets[@]}"; do

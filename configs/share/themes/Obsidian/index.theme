@@ -6,6 +6,6 @@ Encoding=UTF-8
 
 [X-GNOME-Metatheme]
 GtkTheme=Obsidian
-IconTheme=WhiteSur-dark
+IconTheme=Obsidian
 CursorTheme=macOS-White
 ButtonLayout=:minimize,maximize,close

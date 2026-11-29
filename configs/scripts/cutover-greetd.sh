@@ -28,13 +28,13 @@ usage() {
 Usage: sudo cutover-greetd.sh [--dry-run] (--apply | --sync | --rollback)
 
 Actions:
-  --apply       Full cutover: install release binaries + setcap cap_sys_nice+ep,
+  --apply       Full cutover: install release binaries + setcap cap_sys_nice,cap_ipc_lock+ep,
                 deploy self-contained configs to /usr/local/share/gwm/configs,
                 install /usr/share/wayland-sessions/gwm.desktop and /etc/greetd/config.toml,
                 wire pam_gnome_keyring.so in /etc/pam.d/greetd, ensure /etc/fstab auto-mount
                 for /run/media/gal-borinc/Second (with nofail), disable gdm3, enable greetd.
   --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run,
-                re-apply setcap cap_sys_nice+ep, and sync /usr/local/share/gwm/configs
+                re-apply setcap cap_sys_nice,cap_ipc_lock+ep, and sync /usr/local/share/gwm/configs
                 (does NOT touch systemd, /etc/greetd, PAM, or /etc/fstab).
   --rollback    Disable greetd and re-enable gdm3 (one-command return to GNOME/GDM).
   --dry-run     Print every action without modifying the host system.
@@ -139,8 +139,8 @@ deploy_binaries_and_configs() {
   run_cmd install -Dm755 "${session_src}" /usr/local/bin/gwm-session
   run_cmd install -Dm755 "${game_run_src}" /usr/local/bin/gwm-game-run
 
-  echo "[${tag}] Granting CAP_SYS_NICE to /usr/local/bin/gwm (for SCHED_RR RT priority)..."
-  run_cmd setcap cap_sys_nice+ep /usr/local/bin/gwm
+  echo "[${tag}] Granting CAP_SYS_NICE + CAP_IPC_LOCK to /usr/local/bin/gwm (for SCHED_RR RT priority + mlockall)..."
+  run_cmd setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/gwm
 
   echo "[${tag}] Deploying self-contained configs to ${DEPLOY_CONFIGS} (root NVMe)..."
   run_cmd install -d "${DEPLOY_CONFIGS}"

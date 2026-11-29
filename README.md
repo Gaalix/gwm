@@ -2,9 +2,6 @@
 
 A personal, single-machine Wayland compositor and desktop environment written in Rust on top of [Smithay](https://github.com/Smithay/smithay) `0.7`.
 
-> [!NOTE]
-> **Personal project — view only.** This repository is public purely so anyone curious can browse the code, architecture, and desktop configs. It is engineered specifically for one fixed desktop workstation, carries **no license** (all rights reserved), and does **not** accept issues, pull requests, or external contributions.
-
 ## Target Machine
 
 `gwm` intentionally hardcodes one known desktop workstation rather than carrying dynamic multi-GPU, laptop power-profile, or general-purpose settings abstractions:

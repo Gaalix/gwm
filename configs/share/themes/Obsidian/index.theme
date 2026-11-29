@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Obsidian
+Comment=gwm Crisp Obsidian OLED GTK theme (gwm-session scoped)
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Obsidian
+IconTheme=WhiteSur-dark
+CursorTheme=macOS-White
+ButtonLayout=:minimize,maximize,close

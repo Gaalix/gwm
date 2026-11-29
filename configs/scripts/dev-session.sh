@@ -112,6 +112,8 @@ export QT_QPA_PLATFORM="wayland;xcb"
 export XCURSOR_THEME="macOS-White"
 export XCURSOR_SIZE="24"
 export XCURSOR_PATH="${REPO_ROOT}/configs/share/icons:/usr/share/icons"
+export DCONF_PROFILE="${REPO_ROOT}/configs/dconf/profile"
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
 
 RUNTIME_BASE="${XDG_RUNTIME_DIR:-/tmp}"
 SOCK_DIR="${RUNTIME_BASE}/gwm"

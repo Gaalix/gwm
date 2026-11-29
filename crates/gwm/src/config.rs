@@ -132,6 +132,18 @@ pub(crate) fn spawn_command(
         cmd.env_remove("DISPLAY");
     }
 
+    // SAFETY: `pre_exec` executes in the forked child before `exec`, where only async-signal-safe
+    // operations are allowed. `crate::rt::reset_child_process_scheduling` performs only a
+    // lock-free `OnceLock::get` atomic read and direct `sched_setscheduler` + `sched_setaffinity`
+    // syscalls (zero heap allocations, mutexes, or logging).
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            crate::rt::reset_child_process_scheduling();
+            Ok(())
+        });
+    }
+
     let child = cmd.spawn().map_err(|err| {
         warn!(command = %trimmed, %err, "failed to spawn child command");
         CompositorError::Config(format!("failed to spawn `{trimmed}`: {err}"))

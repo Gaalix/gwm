@@ -67,13 +67,16 @@ headerbar button.titlebutton.maximize,
 headerbar button.titlebutton.close,
 .titlebar button.titlebutton.minimize,
 .titlebar button.titlebutton.maximize,
-.titlebar button.titlebutton.close {
+.titlebar button.titlebutton.close,
+window.csd headerbar button.titlebutton,
+window.csd .titlebar button.titlebutton {
     min-width: 28px;
     min-height: 24px;
     padding: 0;
     margin: 0 2px;
     border-radius: 6px;
     border: none;
+    outline: none;
     box-shadow: none;
     background: transparent;
     background-color: transparent;

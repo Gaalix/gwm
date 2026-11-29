@@ -142,5 +142,7 @@ env \
   XCURSOR_THEME="macOS-White" \
   XCURSOR_SIZE="24" \
   XCURSOR_PATH="${CHILD_XCURSOR_PATH}" \
+  DCONF_PROFILE="${REPO_ROOT}/configs/dconf/profile" \
+  ELECTRON_OZONE_PLATFORM_HINT="auto" \
   RUST_LOG="${RUST_LOG_VALUE}" \
   "${GWM_BIN}" "${GWM_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"

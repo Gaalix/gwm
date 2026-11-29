@@ -157,7 +157,14 @@ deploy_binaries_and_configs() {
     "${DEPLOY_CONFIGS}/ghostty/config"
     "${DEPLOY_CONFIGS}/qt6ct/qt6ct.conf"
     "${DEPLOY_CONFIGS}/share/applications/com.mitchellh.ghostty.desktop"
+    "${DEPLOY_CONFIGS}/dconf/profile"
   )
+
+  if command -v dconf >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/configs/dconf/gwm.d" ]]; then
+    echo "[${tag}] Compiling gwm-scoped dconf override database -> ${DEPLOY_CONFIGS}/dconf/gwm.db..."
+    run_cmd dconf compile "${DEPLOY_CONFIGS}/dconf/gwm.db" "${DEPLOY_CONFIGS}/dconf/gwm.d"
+    run_cmd chmod 644 "${DEPLOY_CONFIGS}/dconf/gwm.db"
+  fi
 
   echo "[${tag}] Rewriting hardcoded repo paths -> ${DEPLOY_CONFIGS} inside deployed copies..."
   local deployed_file

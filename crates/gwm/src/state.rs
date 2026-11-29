@@ -40,7 +40,8 @@ use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{
-    SurfaceCachedState, ToplevelStateSet, ToplevelSurface, XdgShellState, XdgToplevelSurfaceData,
+    SurfaceCachedState, ToplevelStateSet, ToplevelSurface, WmCapabilitySet, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -277,7 +278,10 @@ impl ProtocolState {
         let tearing_control = TearingControlState::new(display_handle);
         Self {
             compositor: WlCompositorState::new::<CompositorState>(display_handle),
-            xdg_shell: XdgShellState::new::<CompositorState>(display_handle),
+            xdg_shell: XdgShellState::new_with_capabilities::<CompositorState>(
+                display_handle,
+                TOPLEVEL_WM_CAPABILITIES,
+            ),
             layer_shell: WlrLayerShellState::new::<CompositorState>(display_handle),
             _xdg_decoration: XdgDecorationState::new::<CompositorState>(display_handle),
             shm: ShmState::new::<CompositorState>(display_handle, vec![]),
@@ -2897,6 +2901,20 @@ fn read_toplevel_attrs(surface: &WlSurface) -> ToplevelAttrs {
     })
 }
 
+/// Full `xdg_toplevel` v5+ `wm_capabilities` advertised to every Wayland client so modern
+/// GTK4/libadwaita, Electron, and Chromium CSD titlebars always enable Minimize, Maximize,
+/// Fullscreen, and `WindowMenu` controls.
+pub(crate) const TOPLEVEL_WM_CAPABILITIES: [xdg_toplevel::WmCapabilities; 4] = [
+    xdg_toplevel::WmCapabilities::WindowMenu,
+    xdg_toplevel::WmCapabilities::Maximize,
+    xdg_toplevel::WmCapabilities::Fullscreen,
+    xdg_toplevel::WmCapabilities::Minimize,
+];
+
+fn apply_toplevel_wm_capabilities(capabilities: &mut WmCapabilitySet) {
+    capabilities.replace(TOPLEVEL_WM_CAPABILITIES);
+}
+
 fn send_initial_toplevel_configure(
     window: &Window,
     initial_rect: LogicalRect,
@@ -2906,6 +2924,7 @@ fn send_initial_toplevel_configure(
 ) {
     if let Some(toplevel) = window.toplevel() {
         toplevel.with_pending_state(|state| {
+            apply_toplevel_wm_capabilities(&mut state.capabilities);
             state.size = Some((initial_rect.w.max(1), initial_rect.h.max(1)).into());
             state.bounds = Some((configure_bounds.w.max(1), configure_bounds.h.max(1)).into());
             set_xdg_state(&mut state.states, xdg_toplevel::State::Activated, activated);
@@ -3386,5 +3405,19 @@ mod tests {
         );
         assert!(drag_dirty.contains(primary_id));
         assert!(drag_dirty.contains(secondary_id));
+    }
+
+    #[test]
+    fn toplevel_wm_capabilities_advertises_all_window_controls() {
+        let mut caps = WmCapabilitySet::default();
+        assert!(!caps.contains(xdg_toplevel::WmCapabilities::Maximize));
+        assert!(!caps.contains(xdg_toplevel::WmCapabilities::Minimize));
+
+        apply_toplevel_wm_capabilities(&mut caps);
+
+        assert!(caps.contains(xdg_toplevel::WmCapabilities::WindowMenu));
+        assert!(caps.contains(xdg_toplevel::WmCapabilities::Maximize));
+        assert!(caps.contains(xdg_toplevel::WmCapabilities::Fullscreen));
+        assert!(caps.contains(xdg_toplevel::WmCapabilities::Minimize));
     }
 }

@@ -56,8 +56,23 @@ export QT_QPA_PLATFORM="wayland;xcb"
 export XCURSOR_THEME="macOS-White"
 export XCURSOR_SIZE="24"
 export XCURSOR_PATH="${DATA_ROOT}/configs/share/icons:/usr/share/icons"
+export DCONF_PROFILE="${DATA_ROOT}/configs/dconf/profile"
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
 export PATH="/usr/local/bin:${DATA_ROOT}/configs/scripts:${REPO_ROOT}/target/release:${PATH}"
 export RUST_LOG="${RUST_LOG:-info,gwm=info}"
+
+# Pre-seed systemd/D-Bus activation env synchronously before exec'ing gwm so
+# xdg-desktop-portal(-gtk) inherits DCONF_PROFILE & XDG_CONFIG_DIRS with zero race,
+# and stop any stale portal daemons from a prior session so they re-activate cleanly.
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS \
+    QT_QPA_PLATFORMTHEME XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH \
+    DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user stop xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr >/dev/null 2>&1 || true
+fi
 
 cd "${HOME}"
 exec "${GWM_BIN}" --udev --config "${GWM_CONFIG}" --autostart >>"${LOG_FILE}" 2>&1

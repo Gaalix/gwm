@@ -386,7 +386,10 @@ fn start_resize_grab_with_data(
         set_resizing_flag(toplevel, true);
     }
 
-    let constraints = window_resize_constraints(&window);
+    let titlebar_h = state
+        .window_ssd_layout(window_id)
+        .map_or(0, |layout| layout.titlebar_height());
+    let constraints = window_resize_constraints(&window, titlebar_h);
     let grab = ResizeWindowGrab {
         start_data,
         window_id,
@@ -405,19 +408,17 @@ fn start_resize_grab_with_data(
     state.mark_pointer_outputs_dirty(state.pointer_location);
 }
 
-/// Extracts optional min/max resize bounds for `window` (honoring X11 `WM_NORMAL_HINTS`).
-fn window_resize_constraints(window: &Window) -> ResizeConstraints {
-    if let Some(x11) = window.x11_surface() {
-        let min = x11.min_size();
-        let max = x11.max_size();
-        return ResizeConstraints {
-            min_width: min.map(|s| s.w).filter(|&w| w > 0),
-            min_height: min.map(|s| s.h).filter(|&h| h > 0),
-            max_width: max.map(|s| s.w).filter(|&w| w > 0),
-            max_height: max.map(|s| s.h).filter(|&h| h > 0),
-        };
+/// Extracts optional min/max outer-frame resize bounds for `window` (honoring both Wayland
+/// `xdg_toplevel` `min_size`/`max_size` and X11 `WM_NORMAL_HINTS`, offset by `titlebar_h` when
+/// server-side decorated).
+fn window_resize_constraints(window: &Window, titlebar_h: i32) -> ResizeConstraints {
+    let (min, max) = crate::state::window_min_max_sizes(window);
+    ResizeConstraints {
+        min_width: (min.w > 0).then_some(min.w),
+        min_height: (min.h > 0).then(|| min.h.saturating_add(titlebar_h)),
+        max_width: (max.w > 0).then_some(max.w),
+        max_height: (max.h > 0).then(|| max.h.saturating_add(titlebar_h)),
     }
-    ResizeConstraints::default()
 }
 
 /// Pushes an updated logical geometry to an `X11Surface` (skipping override-redirect windows)

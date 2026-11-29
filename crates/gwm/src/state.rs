@@ -9,8 +9,8 @@ use std::time::Instant;
 use gwm_core::{
     DpmsAction, GwmConfig, IpcEvent, IpcRequest, IpcResponse, KeyAction, LogicalPoint, LogicalRect,
     LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputId, OutputSnapshot,
-    OverlayKind, PlacementRequest, PlacementSource, ShaderState, SnapDropZone, SnapPreset,
-    SsdButton, SsdHit, SsdLayout, StateSnapshot, Topology, WindowArena, WindowId,
+    OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT, ShaderState, SnapDropZone,
+    SnapPreset, SsdButton, SsdHit, SsdLayout, StateSnapshot, Topology, WindowArena, WindowId,
     WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot, WindowSwitcherState,
     evaluate_drag_snap_on_output, resolve_initial_placement,
 };
@@ -201,6 +201,10 @@ pub(crate) struct DesktopState {
     /// Per-window server-side decoration flag (`true` for `zxdg_decoration_manager_v1` clients
     /// and decorated `XWayland` windows; `false` for pure CSD GTK4/libadwaita apps).
     pub(crate) window_ssd: SecondaryMap<WindowId, bool>,
+    /// Dialogs that were sent an unconstrained `size = None` initial configure and are awaiting
+    /// their first committed surface geometry `(cw, ch)` to adopt `(cw, ch + titlebar_h)` centered
+    /// over their optional parent window.
+    pub(crate) pending_dialog_sizes: SecondaryMap<WindowId, Option<WindowId>>,
     pub(crate) outputs: SecondaryMap<OutputId, Output>,
     pub(crate) pending_toplevels: Vec<PendingToplevel>,
     pub(crate) pending_layers: Vec<PendingLayerSurface>,
@@ -456,6 +460,7 @@ impl CompositorState {
                 space: Space::default(),
                 windows: SecondaryMap::new(),
                 window_ssd: SecondaryMap::new(),
+                pending_dialog_sizes: SecondaryMap::new(),
                 outputs: SecondaryMap::new(),
                 pending_toplevels: Vec::new(),
                 pending_layers: Vec::new(),
@@ -897,7 +902,10 @@ impl CompositorState {
     pub(crate) fn set_window_ssd(&mut self, window_id: WindowId, has_ssd: bool) {
         let prev = self.window_has_ssd(window_id);
         self.desktop.window_ssd.insert(window_id, has_ssd);
-        if prev != has_ssd && self.core.windows.get(window_id).is_some() {
+        if prev != has_ssd
+            && self.core.windows.get(window_id).is_some()
+            && !self.desktop.pending_dialog_sizes.contains_key(window_id)
+        {
             self.sync_window_to_space(window_id);
         }
     }
@@ -1148,10 +1156,159 @@ impl CompositorState {
                     toplevel.send_configure();
                 }
             }
+            self.maybe_adopt_dialog_natural_size(window_id, &window);
             return true;
         }
 
         false
+    }
+
+    /// Adopts a dialog's natural committed surface size (adding `SSD_TITLEBAR_HEIGHT` when
+    /// server-side decorated) centered over its parent without sending a shrinking configure.
+    ///
+    /// Also grows an already-mapped floating dialog's outer frame in place if Qt/GTK expands its
+    /// committed geometry or `min_size` (for example after switching tabs or loading async rows).
+    fn maybe_adopt_dialog_natural_size(&mut self, window_id: WindowId, window: &Window) {
+        let geom = window.geometry();
+        if geom.size.w <= 0 || geom.size.h <= 0 {
+            return;
+        }
+        let committed_content = LogicalSize::new(geom.size.w, geom.size.h);
+        let (min_size, _) = window_min_max_sizes(window);
+        let has_ssd = self.window_has_ssd(window_id);
+
+        if let Some(parent_window) = self.desktop.pending_dialog_sizes.remove(window_id) {
+            let Some((output_id, usable_bounds)) =
+                self.core.windows.get(window_id).and_then(|record| {
+                    self.core
+                        .topology
+                        .get(record.output)
+                        .map(|out| (record.output, out.usable_bounds))
+                })
+            else {
+                return;
+            };
+            let parent_rect = parent_window.and_then(|pid| self.window_outer_rect(pid));
+            let (adopted_rect, overflowed_usable) = adopt_dialog_natural_rect(
+                committed_content,
+                min_size,
+                has_ssd,
+                parent_rect,
+                usable_bounds,
+            );
+            let mode = WindowMode::Floating(adopted_rect);
+            if let Some(record) = self.core.windows.get_mut(window_id) {
+                record.floating_rect = adopted_rect;
+                record.mode = mode;
+            }
+            if overflowed_usable {
+                self.apply_window_rect(window_id, adopted_rect, mode);
+            } else {
+                let layout = SsdLayout::compute(adopted_rect, has_ssd, mode);
+                if !self.is_window_minimized(window_id) {
+                    self.desktop.space.map_element(
+                        window.clone(),
+                        (layout.content_rect.x, layout.content_rect.y),
+                        false,
+                    );
+                }
+                self.mark_output_dirty(output_id);
+            }
+            if let Some(snap) = self.window_snapshot(window_id) {
+                self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+            }
+            debug!(
+                ?window_id,
+                ?committed_content,
+                ?min_size,
+                ?adopted_rect,
+                has_ssd,
+                overflowed_usable,
+                "adopted natural committed dialog size"
+            );
+            return;
+        }
+
+        // Keep already-mapped floating dialogs from clipping if the toolkit dynamically expands
+        // its natural size or minimum layout size while not under an active user grab.
+        self.maybe_grow_mapped_dialog(window_id, window, committed_content, min_size, has_ssd);
+    }
+
+    fn maybe_grow_mapped_dialog(
+        &mut self,
+        window_id: WindowId,
+        window: &Window,
+        committed_content: LogicalSize,
+        min_size: LogicalSize,
+        has_ssd: bool,
+    ) {
+        if self.active_drag_window == Some(window_id) {
+            return;
+        }
+        let is_resizing = window.toplevel().is_some_and(|t| {
+            t.current_state()
+                .states
+                .contains(xdg_toplevel::State::Resizing)
+        });
+        if is_resizing {
+            return;
+        }
+        let Some((output_id, current_rect, usable_bounds)) =
+            self.core.windows.get(window_id).and_then(|record| {
+                if !record.is_dialog {
+                    return None;
+                }
+                let WindowMode::Floating(rect) = record.mode else {
+                    return None;
+                };
+                self.core
+                    .topology
+                    .get(record.output)
+                    .map(|out| (record.output, rect, out.usable_bounds))
+            })
+        else {
+            return;
+        };
+        let current_layout =
+            SsdLayout::compute(current_rect, has_ssd, WindowMode::Floating(current_rect));
+        let needed_content = clamp_content_size_to_min(committed_content, min_size);
+        if needed_content.w <= current_layout.content_rect.w
+            && needed_content.h <= current_layout.content_rect.h
+        {
+            return;
+        }
+
+        let titlebar_h = current_layout.titlebar_height();
+        let next_w = needed_content
+            .w
+            .max(current_rect.w)
+            .min(usable_bounds.w)
+            .max(1);
+        let next_h = needed_content
+            .h
+            .saturating_add(titlebar_h)
+            .max(current_rect.h)
+            .min(usable_bounds.h)
+            .max(1);
+        let grown = LogicalRect::new(current_rect.x, current_rect.y, next_w, next_h)
+            .clamp_position_within(usable_bounds);
+        let mode = WindowMode::Floating(grown);
+        if let Some(record) = self.core.windows.get_mut(window_id) {
+            record.floating_rect = grown;
+            record.mode = mode;
+        }
+        let next_layout = SsdLayout::compute(grown, has_ssd, mode);
+        if !self.is_window_minimized(window_id) {
+            self.desktop.space.map_element(
+                window.clone(),
+                (next_layout.content_rect.x, next_layout.content_rect.y),
+                false,
+            );
+        }
+        self.mark_output_dirty(output_id);
+        if let Some(snap) = self.window_snapshot(window_id) {
+            self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+        }
     }
 
     fn finalize_pending_toplevel(&mut self, pending: PendingToplevel) {
@@ -1203,29 +1360,28 @@ impl CompositorState {
             pending.requested_fullscreen,
         );
 
-        let Some(output_record) = self.core.topology.get(output_id) else {
+        let min_size = LogicalSize::new(attrs.min_size.w.max(0), attrs.min_size.h.max(0));
+        let Some((record, initial_rect, ssd_layout, content_bounds)) = self
+            .build_initial_toplevel_geometry(
+                attrs,
+                output_id,
+                mode,
+                placement.floating_rect,
+                is_dialog,
+                pending.has_ssd,
+                min_size,
+            )
+        else {
             return;
         };
-        let record = WindowRecord {
-            app_id: attrs.app_id,
-            title: attrs.title,
-            output: output_id,
-            mode,
-            floating_rect: placement.floating_rect,
-            is_dialog,
-            minimized: false,
-        };
-        let configure_bounds = if matches!(mode, WindowMode::Fullscreen { .. }) {
-            output_record.spec.logical_bounds
-        } else {
-            output_record.usable_bounds
-        };
-        let initial_rect = record.effective_rect_on(output_record, SPLIT_GAP_PX);
-        let ssd_layout = SsdLayout::compute(initial_rect, pending.has_ssd, mode);
-        let content_bounds =
-            subtract_titlebar_height(configure_bounds, ssd_layout.titlebar_height());
+        let effective_mode = record.mode;
         let window_id = self.core.windows.insert(record);
         self.desktop.window_ssd.insert(window_id, pending.has_ssd);
+        if is_dialog {
+            self.desktop
+                .pending_dialog_sizes
+                .insert(window_id, parent_window);
+        }
 
         let window = Window::new_wayland_window(pending.surface);
         window.user_data().insert_if_missing(|| window_id);
@@ -1237,11 +1393,13 @@ impl CompositorState {
         );
 
         let should_focus = !self.has_exclusive_layer_focus();
+        let initial_configure_size =
+            initial_toplevel_configure_size(is_dialog, ssd_layout.content_rect, min_size);
         send_initial_toplevel_configure(
             &window,
-            ssd_layout.content_rect,
+            initial_configure_size,
             content_bounds,
-            mode,
+            effective_mode,
             should_focus,
         );
 
@@ -1253,7 +1411,56 @@ impl CompositorState {
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
         }
-        debug!(?window_id, ?output_id, ?initial_rect, ?mode, source = ?placement.source, is_dialog, "finalized deferred initial xdg toplevel placement");
+        debug!(?window_id, ?output_id, ?initial_rect, mode = ?effective_mode, source = ?placement.source, is_dialog, "finalized deferred initial xdg toplevel placement");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_initial_toplevel_geometry(
+        &self,
+        attrs: ToplevelAttrs,
+        output_id: OutputId,
+        mode: WindowMode,
+        floating_rect: LogicalRect,
+        is_dialog: bool,
+        has_ssd: bool,
+        min_size: LogicalSize,
+    ) -> Option<(WindowRecord, LogicalRect, SsdLayout, LogicalRect)> {
+        let output_record = self.core.topology.get(output_id)?;
+        let configure_bounds = if matches!(mode, WindowMode::Fullscreen { .. }) {
+            output_record.spec.logical_bounds
+        } else {
+            output_record.usable_bounds
+        };
+        let adjusted_floating = enforce_min_outer_rect(
+            floating_rect,
+            min_size,
+            has_ssd,
+            WindowMode::Floating(floating_rect),
+        )
+        .clamp_position_within(output_record.usable_bounds);
+        let effective_mode = match mode {
+            WindowMode::Floating(_) => WindowMode::Floating(adjusted_floating),
+            other => other,
+        };
+        let record = WindowRecord {
+            app_id: attrs.app_id,
+            title: attrs.title,
+            output: output_id,
+            mode: effective_mode,
+            floating_rect: adjusted_floating,
+            is_dialog,
+            minimized: false,
+        };
+        let initial_rect = enforce_min_outer_rect(
+            record.effective_rect_on(output_record, SPLIT_GAP_PX),
+            min_size,
+            has_ssd,
+            effective_mode,
+        );
+        let ssd_layout = SsdLayout::compute(initial_rect, has_ssd, effective_mode);
+        let content_bounds =
+            subtract_titlebar_height(configure_bounds, ssd_layout.titlebar_height());
+        Some((record, initial_rect, ssd_layout, content_bounds))
     }
 
     fn apply_precommit_mode_overrides(
@@ -1338,8 +1545,13 @@ impl CompositorState {
                 .map(|output| output.usable_bounds)
             && (fixed_size.w < usable.w || fixed_size.h < usable.h)
         {
+            let titlebar_h = if self.window_has_ssd(window_id) {
+                SSD_TITLEBAR_HEIGHT
+            } else {
+                0
+            };
             let w = fixed_size.w.min(usable.w).max(1);
-            let h = fixed_size.h.min(usable.h).max(1);
+            let h = fixed_size.h.saturating_add(titlebar_h).min(usable.h).max(1);
             let centered = LogicalRect::new(
                 usable.x + (usable.w - w) / 2,
                 usable.y + (usable.h - h) / 2,
@@ -1477,6 +1689,7 @@ impl CompositorState {
 
         let _ = self.core.windows.remove(window_id);
         self.desktop.window_ssd.remove(window_id);
+        self.desktop.pending_dialog_sizes.remove(window_id);
         if self
             .hovered_ssd_button
             .is_some_and(|(id, _)| id == window_id)
@@ -2011,8 +2224,25 @@ impl CompositorState {
             return;
         };
 
-        let layout = SsdLayout::compute(rect, self.window_has_ssd(window_id), mode);
+        let has_ssd = self.window_has_ssd(window_id);
+        let (min_size, _) = window_min_max_sizes(&window);
+        let clamped_outer = enforce_min_outer_rect(rect, min_size, has_ssd, mode);
+        let effective_mode = match mode {
+            WindowMode::Floating(_) => WindowMode::Floating(clamped_outer),
+            other => other,
+        };
+        if clamped_outer != rect
+            && matches!(mode, WindowMode::Floating(_))
+            && let Some(record) = self.core.windows.get_mut(window_id)
+        {
+            record.floating_rect = clamped_outer;
+            record.mode = effective_mode;
+        }
+
+        let layout = SsdLayout::compute(clamped_outer, has_ssd, effective_mode);
         let content_rect = layout.content_rect;
+        let configured_content =
+            clamp_content_size_to_min(LogicalSize::new(content_rect.w, content_rect.h), min_size);
 
         self.mark_window_outputs_dirty(window_id);
         if !self.is_window_minimized(window_id) {
@@ -2021,8 +2251,8 @@ impl CompositorState {
                 .map_element(window.clone(), (content_rect.x, content_rect.y), false);
         }
         self.mark_rect_outputs_dirty(smithay::utils::Rectangle::new(
-            (rect.x, rect.y).into(),
-            (rect.w.max(1), rect.h.max(1)).into(),
+            (clamped_outer.x, clamped_outer.y).into(),
+            (clamped_outer.w.max(1), clamped_outer.h.max(1)).into(),
         ));
         self.mark_window_outputs_dirty(window_id);
 
@@ -2032,7 +2262,7 @@ impl CompositorState {
             .get(window_id)
             .and_then(|record| self.core.topology.get(record.output))
             .map(|out| {
-                let base = if matches!(mode, WindowMode::Fullscreen { .. }) {
+                let base = if matches!(effective_mode, WindowMode::Fullscreen { .. }) {
                     out.spec.logical_bounds
                 } else {
                     out.usable_bounds
@@ -2048,7 +2278,8 @@ impl CompositorState {
         let is_focused = self.core.windows.focused() == Some(window_id);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
-                state.size = Some((content_rect.w.max(1), content_rect.h.max(1)).into());
+                state.size =
+                    Some((configured_content.w.max(1), configured_content.h.max(1)).into());
                 if let Some(bounds) = configure_bounds {
                     state.bounds = Some((bounds.w.max(1), bounds.h.max(1)).into());
                 }
@@ -2061,19 +2292,25 @@ impl CompositorState {
                 set_xdg_state(
                     &mut state.states,
                     xdg_toplevel::State::Maximized,
-                    matches!(mode, WindowMode::Maximized),
+                    matches!(effective_mode, WindowMode::Maximized),
                 );
                 set_xdg_state(
                     &mut state.states,
                     xdg_toplevel::State::Fullscreen,
-                    matches!(mode, WindowMode::Fullscreen { .. }),
+                    matches!(effective_mode, WindowMode::Fullscreen { .. }),
                 );
             });
             if toplevel.is_initial_configure_sent() {
                 toplevel.send_configure();
             }
         } else if let Some(x11) = window.x11_surface() {
-            xwayland::configure_x11_window(x11, content_rect, mode, is_focused);
+            let x11_rect = LogicalRect::new(
+                content_rect.x,
+                content_rect.y,
+                configured_content.w,
+                configured_content.h,
+            );
+            xwayland::configure_x11_window(x11, x11_rect, effective_mode, is_focused);
         }
     }
 
@@ -2915,9 +3152,135 @@ fn apply_toplevel_wm_capabilities(capabilities: &mut WmCapabilitySet) {
     capabilities.replace(TOPLEVEL_WM_CAPABILITIES);
 }
 
+/// Reads the committed `(min_size, max_size)` hints of a Wayland `xdg_toplevel` or `X11Surface`.
+///
+/// Unconstrained axes are returned as `0`.
+pub(crate) fn window_min_max_sizes(window: &Window) -> (LogicalSize, LogicalSize) {
+    if let Some(toplevel) = window.toplevel() {
+        let cached = with_states(toplevel.wl_surface(), |states| {
+            *states.cached_state.get::<SurfaceCachedState>().current()
+        });
+        return (
+            LogicalSize::new(cached.min_size.w.max(0), cached.min_size.h.max(0)),
+            LogicalSize::new(cached.max_size.w.max(0), cached.max_size.h.max(0)),
+        );
+    }
+    if let Some(x11) = window.x11_surface() {
+        let min = x11.min_size().map_or(LogicalSize::new(0, 0), |s| {
+            LogicalSize::new(s.w.max(0), s.h.max(0))
+        });
+        let max = x11.max_size().map_or(LogicalSize::new(0, 0), |s| {
+            LogicalSize::new(s.w.max(0), s.h.max(0))
+        });
+        return (min, max);
+    }
+    (LogicalSize::new(0, 0), LogicalSize::new(0, 0))
+}
+
+/// Clamps a client content size so configured dimensions never shrink below `min_size`.
+#[must_use]
+pub(crate) fn clamp_content_size_to_min(
+    content: LogicalSize,
+    min_size: LogicalSize,
+) -> LogicalSize {
+    let w = if min_size.w > 0 {
+        content.w.max(min_size.w)
+    } else {
+        content.w
+    }
+    .max(1);
+    let h = if min_size.h > 0 {
+        content.h.max(min_size.h)
+    } else {
+        content.h
+    }
+    .max(1);
+    LogicalSize::new(w, h)
+}
+
+/// Enforces `min_size` on a window's outer bounding rectangle (accounting for `SSD_TITLEBAR_HEIGHT`
+/// when server-side decorated) so floating and snapped frames never squish a client below its
+/// minimum layout size.
+#[must_use]
+pub(crate) fn enforce_min_outer_rect(
+    rect: LogicalRect,
+    min_size: LogicalSize,
+    has_ssd: bool,
+    mode: WindowMode,
+) -> LogicalRect {
+    if !matches!(mode, WindowMode::Floating(_) | WindowMode::Snapped(_)) {
+        return rect;
+    }
+    let titlebar_h = SsdLayout::compute(rect, has_ssd, mode).titlebar_height();
+    let w = if min_size.w > 0 {
+        rect.w.max(min_size.w)
+    } else {
+        rect.w
+    }
+    .max(1);
+    let min_outer_h = if min_size.h > 0 {
+        min_size.h.saturating_add(titlebar_h)
+    } else {
+        0
+    };
+    let h = rect.h.max(min_outer_h).max(1);
+    LogicalRect::new(rect.x, rect.y, w, h)
+}
+
+/// Computes the `xdg_toplevel::configure` size argument for a newly mapped toplevel.
+///
+/// Dialogs (`is_dialog == true`) receive `None` (`0x0`), instructing Qt/GTK to compute their exact
+/// natural layout dimensions instead of crushing controls into a hardcoded placeholder box.
+/// Regular windows receive their resolved `content_rect` clamped to `>= min_size`.
+#[must_use]
+pub(crate) fn initial_toplevel_configure_size(
+    is_dialog: bool,
+    content_rect: LogicalRect,
+    min_size: LogicalSize,
+) -> Option<LogicalSize> {
+    if is_dialog {
+        None
+    } else {
+        Some(clamp_content_size_to_min(
+            LogicalSize::new(content_rect.w, content_rect.h),
+            min_size,
+        ))
+    }
+}
+
+/// Computes the outer frame rectangle for a dialog adopting its first natural committed surface
+/// size `(committed_content.w, committed_content.h)`, adding `SSD_TITLEBAR_HEIGHT` when server-side
+/// decorated, centered over `parent_rect` (or `usable_bounds`), and clamped inside `usable_bounds`.
+///
+/// The returned `bool` is `true` only if the dialog exceeded `usable_bounds` and therefore needs
+/// a follow-up clamped configure.
+#[must_use]
+pub(crate) fn adopt_dialog_natural_rect(
+    committed_content: LogicalSize,
+    min_size: LogicalSize,
+    has_ssd: bool,
+    parent_rect: Option<LogicalRect>,
+    usable_bounds: LogicalRect,
+) -> (LogicalRect, bool) {
+    let natural_content = clamp_content_size_to_min(committed_content, min_size);
+    let titlebar_h = if has_ssd { SSD_TITLEBAR_HEIGHT } else { 0 };
+    let outer_w = natural_content.w.min(usable_bounds.w).max(1);
+    let outer_h = natural_content
+        .h
+        .saturating_add(titlebar_h)
+        .min(usable_bounds.h)
+        .max(1);
+    let overflowed_usable =
+        outer_w < committed_content.w || outer_h.saturating_sub(titlebar_h) < committed_content.h;
+    let container = parent_rect.unwrap_or(usable_bounds);
+    let outer_rect = LogicalRect::centered_in(LogicalSize::new(outer_w, outer_h), container)
+        .clamp_position_within(usable_bounds);
+    (outer_rect, overflowed_usable)
+}
+
 fn send_initial_toplevel_configure(
     window: &Window,
-    initial_rect: LogicalRect,
+    initial_size: Option<LogicalSize>,
     configure_bounds: LogicalRect,
     mode: WindowMode,
     activated: bool,
@@ -2925,7 +3288,7 @@ fn send_initial_toplevel_configure(
     if let Some(toplevel) = window.toplevel() {
         toplevel.with_pending_state(|state| {
             apply_toplevel_wm_capabilities(&mut state.capabilities);
-            state.size = Some((initial_rect.w.max(1), initial_rect.h.max(1)).into());
+            state.size = initial_size.map(|size| (size.w.max(1), size.h.max(1)).into());
             state.bounds = Some((configure_bounds.w.max(1), configure_bounds.h.max(1)).into());
             set_xdg_state(&mut state.states, xdg_toplevel::State::Activated, activated);
             set_xdg_state(
@@ -3419,5 +3782,83 @@ mod tests {
         assert!(caps.contains(xdg_toplevel::WmCapabilities::Maximize));
         assert!(caps.contains(xdg_toplevel::WmCapabilities::Fullscreen));
         assert!(caps.contains(xdg_toplevel::WmCapabilities::Minimize));
+    }
+
+    #[test]
+    fn dialog_initial_configure_is_unconstrained_and_adopts_natural_size_with_ssd_titlebar() {
+        let usable = LogicalRect::new(0, 0, 2560, 1440);
+        let parent = LogicalRect::new(400, 100, 1400, 900);
+        let placeholder_content = LogicalRect::new(800, 350, 560, 328);
+
+        // Dialogs receive `size = None` (Wayland 0x0) so Qt/GTK computes natural row heights.
+        assert_eq!(
+            initial_toplevel_configure_size(true, placeholder_content, LogicalSize::new(420, 520)),
+            None
+        );
+
+        // When Dolphin's Properties dialog commits its natural 520x580 content geometry with SSD,
+        // outer rect adopts (520, 580 + 32 = 612) centered over Dolphin without shrinking back.
+        let (adopted, overflowed) = adopt_dialog_natural_rect(
+            LogicalSize::new(520, 580),
+            LogicalSize::new(460, 540),
+            true,
+            Some(parent),
+            usable,
+        );
+        assert!(!overflowed);
+        assert_eq!(adopted.w, 520);
+        assert_eq!(adopted.h, 580 + SSD_TITLEBAR_HEIGHT);
+        assert_eq!(adopted.x, parent.x + (parent.w - 520) / 2);
+        assert_eq!(
+            adopted.y,
+            parent.y + (parent.h - (580 + SSD_TITLEBAR_HEIGHT)) / 2
+        );
+
+        // CSD dialogs adopt exact (cw, ch) with zero extra titlebar height, clamped inside usable.
+        let tiny_usable = LogicalRect::new(2560, 36, 1920, 1044);
+        let (clamped, did_overflow) = adopt_dialog_natural_rect(
+            LogicalSize::new(2200, 1200),
+            LogicalSize::new(0, 0),
+            false,
+            None,
+            tiny_usable,
+        );
+        assert!(did_overflow);
+        assert_eq!(clamped, tiny_usable);
+    }
+
+    #[test]
+    fn min_size_clamps_configured_content_and_outer_ssd_frame() {
+        let cramped_outer = LogicalRect::new(100, 100, 400, 300);
+        let min_size = LogicalSize::new(520, 560);
+
+        let enforced_ssd = enforce_min_outer_rect(
+            cramped_outer,
+            min_size,
+            true,
+            WindowMode::Floating(cramped_outer),
+        );
+        assert_eq!(enforced_ssd.w, 520);
+        assert_eq!(enforced_ssd.h, 560 + SSD_TITLEBAR_HEIGHT);
+        let ssd_layout = SsdLayout::compute(enforced_ssd, true, WindowMode::Floating(enforced_ssd));
+        assert!(ssd_layout.content_rect.w >= min_size.w);
+        assert!(ssd_layout.content_rect.h >= min_size.h);
+
+        // Regular window initial configure clamps content_size >= min_size.
+        assert_eq!(
+            initial_toplevel_configure_size(false, LogicalRect::new(0, 0, 380, 260), min_size),
+            Some(LogicalSize::new(520, 560))
+        );
+
+        // Maximized outer frame stays monitor-sized while content size still honors min_size.
+        let maximized_rect = LogicalRect::new(0, 0, 2560, 1440);
+        assert_eq!(
+            enforce_min_outer_rect(maximized_rect, min_size, true, WindowMode::Maximized),
+            maximized_rect
+        );
+        assert_eq!(
+            clamp_content_size_to_min(LogicalSize::new(300, 400), min_size),
+            LogicalSize::new(520, 560)
+        );
     }
 }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=inode/directory;
+Actions=openInGhostty;
+X-KDE-Priority=TopLevel
+X-KDE-StartupNotify=false
+
+[Desktop Action openInGhostty]
+Name=Open in Ghostty
+Icon=com.mitchellh.ghostty
+Exec=/usr/bin/ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config --working-directory=%f --gtk-single-instance=false

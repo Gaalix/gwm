@@ -33,9 +33,10 @@ Actions:
                 install /usr/share/wayland-sessions/gwm.desktop and /etc/greetd/config.toml,
                 wire pam_gnome_keyring.so in /etc/pam.d/greetd, ensure /etc/fstab auto-mount
                 for /run/media/gal-borinc/Second (with nofail), disable gdm3, enable greetd.
-  --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run/gwm-terminal/gwm-shell,
-                re-apply setcap cap_sys_nice,cap_ipc_lock+ep, and sync /usr/local/share/gwm/configs
-                (does NOT touch systemd, /etc/greetd, PAM, or /etc/fstab).
+  --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run/
+                gwm-terminal/gwm-shell/gwm-audio-sync/gwm-audio-watcher, re-apply setcap
+                cap_sys_nice,cap_ipc_lock+ep, sync /usr/local/share/gwm/configs, and refresh
+                user PipeWire/WirePlumber audio symlinks (does NOT touch /etc/greetd, PAM, or /etc/fstab).
   --rollback    Disable greetd and re-enable gdm3 (one-command return to GNOME/GDM).
   --dry-run     Print every action without modifying the host system.
   -h, --help    Show this help message.
@@ -117,6 +118,8 @@ deploy_binaries_and_configs() {
   local game_run_src="${REPO_ROOT}/configs/scripts/gwm-game-run.sh"
   local terminal_src="${REPO_ROOT}/configs/scripts/gwm-terminal.sh"
   local shell_src="${REPO_ROOT}/configs/scripts/gwm-shell.sh"
+  local audio_sync_src="${REPO_ROOT}/configs/scripts/gwm-audio-sync.sh"
+  local audio_watcher_src="${REPO_ROOT}/configs/scripts/gwm-audio-watcher.py"
 
   local missing=0
   if ! command -v setcap >/dev/null 2>&1; then
@@ -124,7 +127,7 @@ deploy_binaries_and_configs() {
     missing=1
   fi
 
-  for file in "${gwm_bin}" "${gwmctl_bin}" "${session_src}" "${game_run_src}" "${terminal_src}" "${shell_src}"; do
+  for file in "${gwm_bin}" "${gwmctl_bin}" "${session_src}" "${game_run_src}" "${terminal_src}" "${shell_src}" "${audio_sync_src}" "${audio_watcher_src}"; do
     if [[ ! -f "${file}" ]]; then
       echo "error: required file not found: ${file}" >&2
       missing=1
@@ -142,6 +145,8 @@ deploy_binaries_and_configs() {
   run_cmd install -Dm755 "${game_run_src}" /usr/local/bin/gwm-game-run
   run_cmd install -Dm755 "${terminal_src}" /usr/local/bin/gwm-terminal
   run_cmd install -Dm755 "${shell_src}" /usr/local/bin/gwm-shell
+  run_cmd install -Dm755 "${audio_sync_src}" /usr/local/bin/gwm-audio-sync
+  run_cmd install -Dm755 "${audio_watcher_src}" /usr/local/bin/gwm-audio-watcher
 
   echo "[${tag}] Granting CAP_SYS_NICE + CAP_IPC_LOCK to /usr/local/bin/gwm (for SCHED_RR RT priority + mlockall)..."
   run_cmd setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/gwm
@@ -187,6 +192,65 @@ deploy_binaries_and_configs() {
       echo "[${tag}] warning: deployed file not found for path rewrite: ${deployed_file}" >&2
     fi
   done
+
+  sync_user_audio_configs "${tag}" "${audio_sync_src}"
+}
+
+sync_user_audio_configs() {
+  local tag="$1"
+  local audio_sync_src="$2"
+
+  if [[ ! -d "${REPO_ROOT}/configs/audio" ]]; then
+    echo "[${tag}] warning: ${REPO_ROOT}/configs/audio not found; skipping user audio config sync." >&2
+    return 0
+  fi
+
+  local target_user=""
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      target_user="${SUDO_USER}"
+    else
+      echo "[${tag}] warning: running as root without SUDO_USER; skipping per-user ~/.config audio sync (run gwm-audio-sync as your user)." >&2
+      return 0
+    fi
+  else
+    target_user="$(id -un)"
+  fi
+
+  local target_home target_uid
+  target_home="$(getent passwd "${target_user}" | cut -d: -f6)"
+  target_uid="$(id -u "${target_user}")"
+  if [[ -z "${target_home}" || -z "${target_uid}" ]]; then
+    echo "[${tag}] warning: could not resolve home/uid for user '${target_user}'; skipping audio sync." >&2
+    return 0
+  fi
+
+  echo "[${tag}] Syncing MMX 330 PRO audio configs for user '${target_user}' (${target_home}/.config)..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] runuser -u ${target_user} -- env HOME=${target_home} XDG_CONFIG_HOME=${target_home}/.config XDG_RUNTIME_DIR=/run/user/${target_uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${target_uid}/bus /usr/local/bin/gwm-audio-sync --source-dir ${DEPLOY_CONFIGS}/audio"
+    HOME="${target_home}" XDG_CONFIG_HOME="${target_home}/.config" \
+      bash "${audio_sync_src}" --dry-run --source-dir "${REPO_ROOT}/configs/audio"
+    return 0
+  fi
+
+  local runuser_bin=""
+  if command -v runuser >/dev/null 2>&1; then
+    runuser_bin="$(command -v runuser)"
+  elif [[ -x /usr/sbin/runuser ]]; then
+    runuser_bin="/usr/sbin/runuser"
+  fi
+
+  if [[ -n "${runuser_bin}" ]]; then
+    "${runuser_bin}" -u "${target_user}" -- env \
+      HOME="${target_home}" \
+      XDG_CONFIG_HOME="${target_home}/.config" \
+      XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
+      /usr/local/bin/gwm-audio-sync --source-dir "${DEPLOY_CONFIGS}/audio"
+  else
+    su -s /bin/bash "${target_user}" -c \
+      "HOME='${target_home}' XDG_CONFIG_HOME='${target_home}/.config' XDG_RUNTIME_DIR='/run/user/${target_uid}' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${target_uid}/bus' /usr/local/bin/gwm-audio-sync --source-dir '${DEPLOY_CONFIGS}/audio'"
+  fi
 }
 
 configure_second_drive_fstab() {

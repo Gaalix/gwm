@@ -133,7 +133,7 @@ PanelWindow {
                                 delegate: Rectangle {
                                     id: sinkItem
                                     required property var modelData
-                                    readonly property bool isDefault: modelData === AudioService.defaultSink
+                                    readonly property bool isDefault: AudioService.isDefaultSink(modelData)
 
                                     Layout.fillWidth: true
                                     implicitHeight: 28
@@ -157,7 +157,7 @@ PanelWindow {
                                             Layout.preferredHeight: 14
                                             Layout.alignment: Qt.AlignVCenter
                                             source: Theme.svgIcon(
-                                                sinkItem.isDefault ? "check" : "speaker",
+                                                AudioService.sinkIconName(sinkItem.modelData, sinkItem.isDefault),
                                                 sinkItem.isDefault ? Theme.accent : Theme.textMuted
                                             )
                                             sourceSize: Qt.size(28, 28)
@@ -308,7 +308,7 @@ PanelWindow {
                                 delegate: Rectangle {
                                     id: sourceItem
                                     required property var modelData
-                                    readonly property bool isDefault: modelData === AudioService.defaultSource
+                                    readonly property bool isDefault: AudioService.isDefaultSource(modelData)
 
                                     Layout.fillWidth: true
                                     implicitHeight: 26
@@ -332,7 +332,7 @@ PanelWindow {
                                             Layout.preferredHeight: 14
                                             Layout.alignment: Qt.AlignVCenter
                                             source: Theme.svgIcon(
-                                                sourceItem.isDefault ? "check" : "mic",
+                                                AudioService.sourceDeviceIconName(sourceItem.modelData, sourceItem.isDefault),
                                                 sourceItem.isDefault ? Theme.accent : Theme.textMuted
                                             )
                                             sourceSize: Qt.size(28, 28)

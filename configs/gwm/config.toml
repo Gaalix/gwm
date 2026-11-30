@@ -8,6 +8,7 @@
 autostart = [
   "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS QT_QPA_PLATFORMTHEME XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT",
   "/run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-shell.sh",
+  "/run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-audio-watcher.py",
   "wl-paste --type text --watch cliphist store",
   "wl-paste --type image --watch cliphist store",
 ]

@@ -1,0 +1,9 @@
+# Beyerdynamic MMX 330 PRO (STELLAR.45 open-back) — Harman Over-Ear PEQ Reference
+# Matches the builtin biquad stages in pipewire/20-mmx330-sinks.conf
+# Format: AutoEQ / Squiglink (also directly compatible with PipeWire param_eq)
+Preamp: -5.5 dB
+Filter 1: ON LSC Fc 105 Hz Gain 5.0 dB Q 0.700
+Filter 2: ON PK Fc 55 Hz Gain -1.5 dB Q 0.700
+Filter 3: ON PK Fc 2150 Hz Gain 2.0 dB Q 2.000
+Filter 4: ON PK Fc 5100 Hz Gain -3.5 dB Q 5.000
+Filter 5: ON PK Fc 8000 Hz Gain -4.5 dB Q 2.800

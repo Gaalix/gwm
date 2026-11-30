@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Steam / Lutris game launcher wrapper for dual-CCD AMD Ryzen CPUs (e.g. Ryzen 9 7900X).
-# Pins games to CCD 0 so CCD 1 remains isolated for the gwm compositor (SCHED_RR).
+# Pins games to CCD 0 so CCD 1 remains isolated for the gwm compositor (SCHED_RR),
+# registers the game PID for gwm-audio-watcher, and routes audio to the MMX 330 PRO
+# Game profile when available.
 #
 # Steam Launch Options example:
 #   /run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-game-run.sh %command%
@@ -70,6 +72,30 @@ if [[ $# -eq 0 ]]; then
 fi
 
 CCD0_CPUS="$(detect_ccd0_cpus)"
+
+# Register our PID so gwm-audio-watcher immediately enters Game profile.
+# Because we exec taskset (which execs the game), the exact PID $$ is preserved
+# for the game's lifetime and auto-pruned by the watcher when it exits.
+# The EXIT trap only fires if exec fails before replacing this process.
+GAMES_DIR="${XDG_RUNTIME_DIR:-/tmp}/gwm-games"
+PID_FILE=""
+if mkdir -p "${GAMES_DIR}" 2>/dev/null; then
+  PID_FILE="${GAMES_DIR}/$$.pid"
+  printf '%s\n' "$$" > "${PID_FILE}" 2>/dev/null || PID_FILE=""
+  if [[ -n "${PID_FILE}" ]]; then
+    trap 'rm -f "${PID_FILE}"' EXIT
+  fi
+fi
+
+# Hint PipeWire directly to the MMX 330 PRO Game sink when present (never break
+# audio if PipeWire or the virtual sink is unavailable).
+# Note: avoid `grep -q` under `set -o pipefail` so `pw-dump` never dies with SIGPIPE.
+GAME_AUDIO_NODE="effect_input.mmx330_game"
+if [[ -z "${PIPEWIRE_NODE:-}" ]] && command -v pw-dump >/dev/null 2>&1; then
+  if pw-dump Node 2>/dev/null | grep -F "\"node.name\": \"${GAME_AUDIO_NODE}\"" >/dev/null; then
+    export PIPEWIRE_NODE="${GAME_AUDIO_NODE}"
+  fi
+fi
 
 if command -v taskset >/dev/null 2>&1; then
   exec taskset -c "${CCD0_CPUS}" "$@"

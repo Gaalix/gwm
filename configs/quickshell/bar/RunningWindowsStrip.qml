@@ -1026,7 +1026,7 @@ Item {
                         implicitHeight: 28
                         iconName: "layout-left"
                         iconSize: 13
-                        label: "Snap 65%"
+                        label: "Snap 65% Left"
                         elevated: true
                         onClicked: {
                             if (contextPopup.win) {
@@ -1041,7 +1041,7 @@ Item {
                         implicitHeight: 28
                         iconName: "layout-right"
                         iconSize: 13
-                        label: "Snap 35%"
+                        label: "Snap 35% Right"
                         elevated: true
                         onClicked: {
                             if (contextPopup.win) {

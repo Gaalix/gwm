@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       DO_BUILD=0
       shift
       ;;
-    --no-quickshell|--no-waybar|--no-mako)
+    --no-quickshell)
       SPAWN_QUICKSHELL=0
       shift
       ;;

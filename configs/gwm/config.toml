@@ -21,9 +21,6 @@ mode = "tray"
 delay_ms = 1200
 
 [commands]
-# Legacy launcher/palette fields retained for backward compatibility; Phase 4A uses Quickshell overlays.
-launcher = "fuzzel --config configs/fuzzel/fuzzel.ini"
-palette = "configs/scripts/gwm-palette.sh"
 terminal = "ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config"
 
 # ---------------------------------------------------------------------------

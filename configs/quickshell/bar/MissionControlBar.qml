@@ -70,10 +70,17 @@ PanelWindow {
     }
 
     TextMetrics {
+        id: monoVolMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeXs
+        text: "Muted"
+    }
+
+    TextMetrics {
         id: monoTempMetrics
         font.family: Theme.fontMono
         font.pixelSize: Theme.fontSizeXs
-        text: "99\u00B0"
+        text: "100\u00B0C"
     }
 
     TextMetrics {
@@ -101,6 +108,7 @@ PanelWindow {
     }
 
     readonly property int pctSlotWidth: Math.ceil(Math.max(monoPctMetrics.width, monoPctMetrics.advanceWidth))
+    readonly property int volSlotWidth: Math.max(pctSlotWidth, Math.ceil(Math.max(monoVolMetrics.width, monoVolMetrics.advanceWidth)))
     readonly property int tempSlotWidth: Math.ceil(Math.max(monoTempMetrics.width, monoTempMetrics.advanceWidth))
     readonly property int dsSlotWidth: Math.ceil(Math.max(dsBadgeMetrics.width, dsBadgeMetrics.advanceWidth))
     readonly property int vrrSlotWidth: Math.ceil(Math.max(vrrBadgeMetrics.width, vrrBadgeMetrics.advanceWidth))
@@ -143,7 +151,7 @@ PanelWindow {
         // ---------------------------------------------------------------------
         MediaPill {
             id: mediaPill
-            visible: barContent.mediaAvailSpan >= 72
+            visible: MediaService.hasPlayer && barContent.mediaAvailSpan >= 72
             anchors.verticalCenter: parent.verticalCenter
             maxWidth: barContent.mediaIdealCenteredSpan >= 160
                 ? Math.min(340, barContent.mediaIdealCenteredSpan)
@@ -240,7 +248,7 @@ PanelWindow {
                         id: gpuVal
                         width: Math.max(root.tempSlotWidth, Math.ceil(implicitWidth))
                         horizontalAlignment: Text.AlignRight
-                        text: SystemMetrics.gpuTemp + "\u00B0"
+                        text: SystemMetrics.gpuTemp + "\u00B0C"
                         color: SystemMetrics.gpuTemp >= 82
                             ? Theme.danger
                             : (SystemMetrics.gpuTemp >= 72 ? Theme.warning : Theme.textSecondary)
@@ -320,10 +328,10 @@ PanelWindow {
                         Image {
                             anchors.verticalCenter: parent.verticalCenter
                             source: Theme.svgIcon(
-                                AudioService.volumeIconName,
+                                AudioService.muted ? "volume-mute" : AudioService.volumeIconName,
                                 ccBtn.isActive
                                     ? Theme.accent
-                                    : (AudioService.muted ? Theme.textMuted : Theme.textPrimary)
+                                    : (AudioService.muted ? Theme.danger : Theme.textPrimary)
                             )
                             width: 14
                             height: 14
@@ -333,12 +341,12 @@ PanelWindow {
 
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(root.pctSlotWidth, Math.ceil(implicitWidth))
+                            width: Math.max(root.volSlotWidth, Math.ceil(implicitWidth))
                             horizontalAlignment: Text.AlignRight
-                            text: AudioService.muted ? "0%" : (AudioService.volumePercent + "%")
+                            text: AudioService.muted ? "Muted" : (AudioService.volumePercent + "%")
                             color: ccBtn.isActive
                                 ? Theme.accent
-                                : (AudioService.muted ? Theme.textMuted : Theme.textSecondary)
+                                : (AudioService.muted ? Theme.danger : Theme.textSecondary)
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.fontSizeXs
                         }

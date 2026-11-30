@@ -10,14 +10,18 @@ set -euo pipefail
 SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SELF_DIR="$(cd -- "$(dirname -- "${SELF_PATH}")" && pwd)"
 
+if [[ -d "${SELF_DIR}/../../configs" ]]; then
+  REPO_ROOT="$(cd -- "${SELF_DIR}/../.." && pwd)"
+else
+  REPO_ROOT="${GWM_REPO_ROOT:-/run/media/gal-borinc/Second/projects/gwm}"
+fi
+
 if [[ -n "${GWM_DATA_ROOT:-}" && -f "${GWM_DATA_ROOT}/configs/ghostty/config" ]]; then
   GHOSTTY_CFG="${GWM_DATA_ROOT}/configs/ghostty/config"
 elif [[ -f "/usr/local/share/gwm/configs/ghostty/config" ]]; then
   GHOSTTY_CFG="/usr/local/share/gwm/configs/ghostty/config"
-elif [[ -f "${SELF_DIR}/../ghostty/config" ]]; then
-  GHOSTTY_CFG="$(cd -- "${SELF_DIR}/.." && pwd)/ghostty/config"
-elif [[ -f "/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config" ]]; then
-  GHOSTTY_CFG="/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config"
+elif [[ -f "${REPO_ROOT}/configs/ghostty/config" ]]; then
+  GHOSTTY_CFG="${REPO_ROOT}/configs/ghostty/config"
 else
   GHOSTTY_CFG=""
 fi

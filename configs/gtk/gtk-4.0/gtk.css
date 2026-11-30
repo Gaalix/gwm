@@ -47,15 +47,19 @@ window.csd.tiled {
     outline: none;
 }
 
-headerbar {
+headerbar,
+.titlebar {
+    min-height: 32px;
     margin-top: 0;
     padding-top: 0;
+    padding-bottom: 0;
     background-color: #0D0D10;
     color: #F2F2F7;
     box-shadow: inset 0 -1px rgba(255, 255, 255, 0.07);
 }
 
-headerbar:backdrop {
+headerbar:backdrop,
+.titlebar:backdrop {
     background-color: #09090C;
     color: #9A9AAA;
     box-shadow: inset 0 -1px rgba(255, 255, 255, 0.05);
@@ -75,7 +79,7 @@ windowcontrols > button.close {
     background: transparent;
     background-color: transparent;
     background-image: none;
-    color: #9A9AAA;
+    color: #D0D0DC;
 }
 
 windowcontrols > button > image,
@@ -104,17 +108,17 @@ windowcontrols > button:backdrop {
     background: transparent;
     background-color: transparent;
     box-shadow: none;
-    color: #636374;
+    color: #6E6E80;
 }
 
 windowcontrols > button:hover {
     background-color: rgba(255, 255, 255, 0.09);
-    color: #F2F2F7;
+    color: #FFFFFF;
 }
 
 windowcontrols > button:active {
     background-color: rgba(255, 255, 255, 0.14);
-    color: #F2F2F7;
+    color: #FFFFFF;
 }
 
 windowcontrols > button.close:hover {

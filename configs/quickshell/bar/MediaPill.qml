@@ -18,14 +18,16 @@ Rectangle {
     readonly property bool showPlayBtn: hasMedia && MediaService.canTogglePlaying
     readonly property string trackLabel: {
         if (!hasMedia)
-            return "Media";
+            return "";
         const title = MediaService.trackTitle || "Unknown";
         const artist = MediaService.trackArtist || "";
         return artist.length > 0 ? (title + " \u2014 " + artist) : title;
     }
 
     implicitHeight: 26
-    implicitWidth: Math.max(64, Math.min(maxWidth, pillRow.implicitWidth + pillRow.anchors.leftMargin + pillRow.anchors.rightMargin))
+    implicitWidth: hasMedia
+        ? Math.max(64, Math.min(maxWidth, pillRow.implicitWidth + pillRow.anchors.leftMargin + pillRow.anchors.rightMargin))
+        : 0
     radius: Theme.radiusXs
     color: active
         ? (pillMouse.containsPress
@@ -42,6 +44,7 @@ Rectangle {
     MouseArea {
         id: pillMouse
         anchors.fill: parent
+        enabled: root.hasMedia
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
 
@@ -59,6 +62,7 @@ Rectangle {
 
     RowLayout {
         id: pillRow
+        visible: root.hasMedia
         anchors.fill: parent
         anchors.leftMargin: Theme.spacingSm
         anchors.rightMargin: root.showPlayBtn ? Theme.spacingXs : Theme.spacingSm
@@ -83,7 +87,7 @@ Rectangle {
                     fillMode: Image.PreserveAspectCrop
                     asynchronous: true
                     mipmap: true
-                    visible: source.toString().length > 0 && status === Image.Ready
+                    visible: root.hasMedia && source.toString().length > 0 && status === Image.Ready
                 }
             }
 

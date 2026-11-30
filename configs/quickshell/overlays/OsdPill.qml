@@ -54,9 +54,9 @@ PanelWindow {
     exclusionMode: ExclusionMode.Ignore
 
     readonly property bool isMedia: osdKind === "media"
-    readonly property bool isMutedState: !isMedia && (osdMuted || osdKind === "mute" || osdValue === 0)
+    readonly property bool isMutedState: !isMedia && (osdMuted || osdKind === "mute")
     readonly property int effectivePercent: osdValue >= 0 ? osdValue : AudioService.volumePercent
-    readonly property bool isOverdrive: !isMedia && !osdMuted && effectivePercent > 100
+    readonly property bool isOverdrive: !isMedia && !isMutedState && effectivePercent > 100
 
     readonly property real progressFraction: {
         if (isMedia) {
@@ -64,7 +64,7 @@ PanelWindow {
                 return Math.max(0.0, Math.min(1.0, osdValue / 100.0));
             return MediaService.hasPlayer ? MediaService.progress : 0.0;
         }
-        if (osdMuted)
+        if (isMutedState)
             return 0.0;
         return Math.max(0.0, Math.min(1.0, effectivePercent / 100.0));
     }
@@ -82,7 +82,7 @@ PanelWindow {
                 return "play";
             return MediaService.isPlaying ? "play" : "pause";
         }
-        if (osdMuted || osdKind === "mute" || effectivePercent <= 0)
+        if (isMutedState || effectivePercent <= 0)
             return "volume-mute";
         if (effectivePercent < 34)
             return "volume-low";
@@ -110,7 +110,15 @@ PanelWindow {
     }
 
     readonly property string percentText: {
-        return osdMuted ? "0%" : (effectivePercent + "%");
+        return isMutedState ? "Muted" : (effectivePercent + "%");
+    }
+
+    TextMetrics {
+        id: osdReadoutMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeSm
+        font.weight: Font.Medium
+        text: "Muted"
     }
 
     function showOsd(kind, value, muted, label, targetOutput) {
@@ -273,10 +281,10 @@ PanelWindow {
                 }
             }
 
-            // Volume / Mute: right-aligned tabular mono percentage
+            // Volume / Mute: right-aligned tabular mono percentage or Muted state
             Text {
                 visible: !root.isMedia
-                Layout.preferredWidth: 36
+                Layout.preferredWidth: Math.max(48, Math.ceil(Math.max(osdReadoutMetrics.width, osdReadoutMetrics.advanceWidth)))
                 horizontalAlignment: Text.AlignRight
                 text: root.percentText
                 font.family: Theme.fontMono

@@ -50,7 +50,7 @@ headerbar,
     color: #F2F2F7;
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     box-shadow: none;
-    min-height: 36px;
+    min-height: 32px;
 }
 
 headerbar:backdrop,
@@ -60,6 +60,8 @@ headerbar:backdrop,
     border-bottom-color: rgba(255, 255, 255, 0.05);
 }
 
+/* Flat Obsidian titlebar controls (strip GNOME/Adwaita/Yaru 9999px round grey pill,
+   including Chromium/Electron synthetic headerbar.titlebar.default-decoration paths) */
 button.titlebutton,
 button.titlebutton:not(.appmenu),
 headerbar button.titlebutton,
@@ -96,7 +98,7 @@ window.csd .titlebar button.titlebutton:not(.appmenu) {
     background: transparent;
     background-color: transparent;
     background-image: none;
-    color: #9A9AAA;
+    color: #D0D0DC;
 }
 
 button.titlebutton:backdrop,
@@ -116,7 +118,7 @@ window.csd .titlebar button.titlebutton:backdrop {
     box-shadow: none;
     text-shadow: none;
     -gtk-icon-shadow: none;
-    color: #636374;
+    color: #6E6E80;
 }
 
 button.titlebutton:hover,
@@ -135,7 +137,7 @@ window.csd .titlebar button.titlebutton:hover {
     box-shadow: none;
     text-shadow: none;
     -gtk-icon-shadow: none;
-    color: #F2F2F7;
+    color: #FFFFFF;
 }
 
 button.titlebutton:active,
@@ -158,7 +160,7 @@ window.csd .titlebar button.titlebutton:active {
     box-shadow: none;
     text-shadow: none;
     -gtk-icon-shadow: none;
-    color: #F2F2F7;
+    color: #FFFFFF;
 }
 
 button.titlebutton.close:hover,

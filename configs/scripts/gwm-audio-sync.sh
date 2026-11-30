@@ -11,6 +11,12 @@ set -euo pipefail
 SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SELF_DIR="$(cd -- "$(dirname -- "${SELF_PATH}")" && pwd)"
 
+if [[ -d "${SELF_DIR}/../../configs" ]]; then
+  REPO_ROOT="$(cd -- "${SELF_DIR}/../.." && pwd)"
+else
+  REPO_ROOT="${GWM_REPO_ROOT:-/run/media/gal-borinc/Second/projects/gwm}"
+fi
+
 DEFAULT_SINK="effect_input.mmx330_music"
 DEFAULT_SOURCE="effect_output.mmx330_studio_mic"
 ALC4080_USB_VENDOR="0db0"
@@ -92,7 +98,7 @@ resolve_source_dir() {
   for candidate in \
     "${SELF_DIR}/../audio" \
     "/usr/local/share/gwm/configs/audio" \
-    "/run/media/gal-borinc/Second/projects/gwm/configs/audio"; do
+    "${REPO_ROOT}/configs/audio"; do
     if [[ -d "${candidate}" ]]; then
       readlink -f -- "${candidate}" 2>/dev/null || printf '%s' "${candidate}"
       return 0

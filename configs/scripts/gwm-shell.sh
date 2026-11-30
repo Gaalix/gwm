@@ -12,6 +12,12 @@ ulimit -Sn 65536 2>/dev/null || true
 SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SELF_DIR="$(cd -- "$(dirname -- "${SELF_PATH}")" && pwd)"
 
+if [[ -d "${SELF_DIR}/../../configs" ]]; then
+  REPO_ROOT="$(cd -- "${SELF_DIR}/../.." && pwd)"
+else
+  REPO_ROOT="${GWM_REPO_ROOT:-/run/media/gal-borinc/Second/projects/gwm}"
+fi
+
 if [[ $# -ge 1 && -n "${1}" ]]; then
   SHELL_QML="$1"
 elif [[ -f "${SELF_DIR}/../quickshell/shell.qml" ]]; then
@@ -19,7 +25,7 @@ elif [[ -f "${SELF_DIR}/../quickshell/shell.qml" ]]; then
 elif [[ -f "/usr/local/share/gwm/configs/quickshell/shell.qml" ]]; then
   SHELL_QML="/usr/local/share/gwm/configs/quickshell/shell.qml"
 else
-  SHELL_QML="/run/media/gal-borinc/Second/projects/gwm/configs/quickshell/shell.qml"
+  SHELL_QML="${REPO_ROOT}/configs/quickshell/shell.qml"
 fi
 
 if [[ ! -f "${SHELL_QML}" ]]; then

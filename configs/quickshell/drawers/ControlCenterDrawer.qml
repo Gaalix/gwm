@@ -29,6 +29,13 @@ PanelWindow {
         }
     }
 
+    TextMetrics {
+        id: micReadoutMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeXs
+        text: "Muted"
+    }
+
     Timer {
         id: focusTimer
         interval: 10
@@ -114,6 +121,7 @@ PanelWindow {
                         SectionHeader {
                             title: "Sound"
                             trailing: AudioService.muted ? "Muted" : (AudioService.volumePercent + "%")
+                            trailingColor: AudioService.muted ? Theme.danger : Theme.textSecondary
                         }
 
                         // Master Output Volume Slider
@@ -207,10 +215,10 @@ PanelWindow {
                             }
 
                             Text {
-                                Layout.preferredWidth: 40
+                                Layout.preferredWidth: Math.max(46, Math.ceil(Math.max(micReadoutMetrics.width, micReadoutMetrics.advanceWidth)))
                                 horizontalAlignment: Text.AlignRight
                                 text: AudioService.sourceMuted ? "Muted" : (AudioService.sourceVolumePercent + "%")
-                                color: AudioService.sourceMuted ? Theme.textMuted : Theme.textSecondary
+                                color: AudioService.sourceMuted ? Theme.danger : Theme.textSecondary
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.fontSizeXs
                             }
@@ -337,7 +345,7 @@ PanelWindow {
 
                                     Text {
                                         text: streamRow.sMuted ? "Muted" : (streamRow.sPct + "%")
-                                        color: Theme.textMuted
+                                        color: streamRow.sMuted ? Theme.danger : Theme.textMuted
                                         font.family: Theme.fontMono
                                         font.pixelSize: Theme.fontSizeXs
                                     }
@@ -634,6 +642,7 @@ PanelWindow {
     component SectionHeader: RowLayout {
         property string title: ""
         property string trailing: ""
+        property color trailingColor: Theme.textSecondary
 
         Layout.fillWidth: true
 
@@ -650,7 +659,7 @@ PanelWindow {
         Text {
             visible: parent.trailing.length > 0
             text: parent.trailing
-            color: Theme.textSecondary
+            color: parent.trailingColor
             font.family: Theme.fontMono
             font.pixelSize: Theme.fontSizeXs
         }

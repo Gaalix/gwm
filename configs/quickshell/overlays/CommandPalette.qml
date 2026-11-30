@@ -142,7 +142,7 @@ PanelWindow {
             title: "DPMS Sleep",
             meta: "Display",
             keywords: "dpms sleep display off oled standby screen",
-            svgIcon: "moon"
+            svgIcon: "monitor"
         },
         {
             id: "reload_config",

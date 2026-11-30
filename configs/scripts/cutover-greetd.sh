@@ -14,8 +14,13 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${SELF_PATH}")" && pwd)"
+if [[ -d "${SCRIPT_DIR}/../../configs" ]]; then
+  REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+else
+  REPO_ROOT="${GWM_REPO_ROOT:-/run/media/gal-borinc/Second/projects/gwm}"
+fi
 DEPLOY_ROOT="/usr/local/share/gwm"
 DEPLOY_CONFIGS="${DEPLOY_ROOT}/configs"
 SECOND_MOUNTPOINT="/run/media/gal-borinc/Second"

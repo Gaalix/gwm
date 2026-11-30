@@ -18,9 +18,9 @@ pub mod topology;
 pub mod window;
 
 pub use config::{
-    AccelProfile, CommandConfig, GwmConfig, IdleConfig, InputConfig, KeyAction, KeybindingSpec,
-    Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig, WindowRule,
-    default_keybindings,
+    AccelProfile, CommandConfig, DEFAULT_STARTUP_DELAY_MS, GwmConfig, IdleConfig, InputConfig,
+    KeyAction, KeybindingSpec, Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig,
+    StartupAppConfig, StartupAppMode, WindowRule, default_keybindings,
 };
 pub use decoration::{
     SSD_BORDER_WIDTH, SSD_BUTTON_RIGHT_INSET, SSD_BUTTON_WIDTH, SSD_CORNER_RADIUS,

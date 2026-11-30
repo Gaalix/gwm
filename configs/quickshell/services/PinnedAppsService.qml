@@ -26,6 +26,7 @@ Singleton {
     FileView {
         id: stateFile
         path: root.stateFilePath
+        preload: true
         printErrors: false
         onLoaded: {
             root._parseStoredJson(stateFile.text());

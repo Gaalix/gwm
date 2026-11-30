@@ -372,6 +372,7 @@ pub(crate) fn build_output_elements(
 
     let pass = output_shader_pass(state, output_id, Instant::now(), false);
     if matches!(pass, OutputShaderPass::None) {
+        cache.shaders.invalidate_output(output_id);
         return;
     }
 
@@ -422,6 +423,7 @@ pub(crate) fn prepare_combined_canvas_shader_elements(
     for (output_id, bounds, role) in outputs {
         let pass = output_shader_pass(state, output_id, now, false);
         if matches!(pass, OutputShaderPass::None) {
+            cache.shaders.invalidate_output(output_id);
             continue;
         }
         build_raw_output_elements(renderer, state, cache, output_id, scale, scratch_elements);

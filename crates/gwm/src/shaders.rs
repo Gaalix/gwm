@@ -31,6 +31,9 @@ use tracing::{debug, info, warn};
 pub(crate) const MIN_OLED_DIM_FACTOR: f32 = 0.2;
 /// Maximum allowed OLED idle dimming brightness multiplier (full brightness).
 pub(crate) const MAX_OLED_DIM_FACTOR: f32 = 1.0;
+/// History depth kept by each output's offscreen [`DamageBag`] so interleaved `wlr-screencopy`
+/// reads and triple-buffered `DrmCompositor` swapchains never lose incremental damage history.
+const OFFSCREEN_DAMAGE_HISTORY_LEN: usize = 8;
 
 /// Unified GLES 2.0/3.0 fragment shader for `DP-1` (WOLED):
 /// 1. Exact IEC 61966-2-1 sRGB -> linear light decode (safe on pure `#000000` black).
@@ -310,6 +313,18 @@ pub(crate) fn resolve_output_shader_pass(
     }
 }
 
+/// Returns `true` when the offscreen post-process quad must report full-output damage instead of
+/// incremental sub-rects (initial frame, recovery after `invalidate_output` / Direct Scanout
+/// bypass, or a shader uniform / pass transition).
+#[must_use]
+pub(crate) fn should_force_full_post_damage(
+    initialized: bool,
+    last_pass: OutputShaderPass,
+    next_pass: OutputShaderPass,
+) -> bool {
+    !initialized || last_pass != next_pass
+}
+
 /// Expands output-local physical damage rectangles by `1px` for 5-tap CAS sharpening (and `0px`
 /// for per-pixel OLED transforms), clamping strictly inside `[0..bounds.w, 0..bounds.h]`.
 #[must_use]
@@ -475,6 +490,23 @@ impl OutputShaderPipeline {
         self.targets.retain(|id, _| is_present(id));
     }
 
+    /// Invalidates `output_id`'s cached offscreen damage tracker and history when its shader pass
+    /// is bypassed (e.g. Direct Scanout on solo maximized/fullscreen `DP-1` or shader toggle off)
+    /// so re-entering a shader pass always performs a clean full-frame refresh with zero stale
+    /// offscreen FBO pixels.
+    pub(crate) fn invalidate_output(&mut self, output_id: OutputId) {
+        if let Some(target) = self.targets.get_mut(output_id)
+            && (target.initialized || !matches!(target.last_pass, OutputShaderPass::None))
+        {
+            let phys_size = Size::<i32, Physical>::from((target.size.w, target.size.h));
+            target.damage_tracker =
+                OutputDamageTracker::new(phys_size, target.scale, Transform::Normal);
+            target.damage_bag = DamageBag::new(OFFSCREEN_DAMAGE_HISTORY_LEN);
+            target.last_pass = OutputShaderPass::None;
+            target.initialized = false;
+        }
+    }
+
     /// Renders `elements` into `output_id`'s cached offscreen [`GlesTexture`] and returns a
     /// [`PostProcessElement`] applying `pass` placed at `dest_logical`.
     ///
@@ -536,6 +568,10 @@ impl OutputShaderPipeline {
         let rendered_damage = match render_res {
             Ok(damage) => damage,
             Err(err) => {
+                // Smithay resets `damage_tracker.last_state` on error; also reset our initialized
+                // flag so the next successful pass forces `age = 0` + full-output damage.
+                target_entry.initialized = false;
+                target_entry.last_pass = OutputShaderPass::None;
                 warn!(
                     ?output_id,
                     ?err,
@@ -545,7 +581,8 @@ impl OutputShaderPipeline {
             }
         };
 
-        let uniform_changed = !target_entry.initialized || target_entry.last_pass != pass;
+        let uniform_changed =
+            should_force_full_post_damage(target_entry.initialized, target_entry.last_pass, pass);
         target_entry.initialized = true;
         target_entry.last_pass = pass;
 
@@ -635,7 +672,7 @@ impl OutputShaderPipeline {
                         render_scale,
                         Transform::Normal,
                     ),
-                    damage_bag: DamageBag::default(),
+                    damage_bag: DamageBag::new(OFFSCREEN_DAMAGE_HISTORY_LEN),
                     last_pass: OutputShaderPass::None,
                     initialized: false,
                 },
@@ -847,5 +884,24 @@ mod tests {
             ),
             vec![Rectangle::new((0, 99).into(), (17, 26).into())]
         );
+
+        // Full-output refresh triggers on uninitialized targets (including after Direct Scanout
+        // invalidation) and shader pass changes, while steady-state frames stay incremental.
+        let oled_full = OutputShaderPass::Oled {
+            srgb_clamp: true,
+            dim_multiplier: 1.0,
+        };
+        let oled_dim = OutputShaderPass::Oled {
+            srgb_clamp: true,
+            dim_multiplier: 0.6,
+        };
+        assert!(should_force_full_post_damage(
+            false,
+            OutputShaderPass::None,
+            oled_full
+        ));
+        assert!(should_force_full_post_damage(false, oled_full, oled_full));
+        assert!(should_force_full_post_damage(true, oled_full, oled_dim));
+        assert!(!should_force_full_post_damage(true, oled_full, oled_full));
     }
 }

@@ -609,6 +609,10 @@ fn run_event_loop(
     );
 
     loop_data.state.run_autostart();
+    let startup_loop_handle = event_loop.handle();
+    loop_data
+        .state
+        .schedule_startup_apps(&startup_loop_handle, |data| &mut data.state);
     schedule_all_active_outputs(loop_data);
     flush_scheduled_outputs(loop_data);
 
@@ -2183,6 +2187,7 @@ fn prepare_output_frame_elements(
     );
 
     let post_element = if matches!(pass, OutputShaderPass::None) {
+        data.render_cache.shaders.invalidate_output(output_id);
         None
     } else {
         let dest_local = Rectangle::<i32, Logical>::new((0, 0).into(), (bounds.w, bounds.h).into());

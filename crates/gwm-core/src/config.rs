@@ -503,6 +503,47 @@ impl WindowRule {
     }
 }
 
+/// Default startup delay in milliseconds before launching a `[[startup_apps]]` entry,
+/// giving Quickshell time to register `org.kde.StatusNotifierWatcher` on D-Bus first.
+pub const DEFAULT_STARTUP_DELAY_MS: u64 = 1200;
+
+const fn default_startup_delay_ms() -> u64 {
+    DEFAULT_STARTUP_DELAY_MS
+}
+
+/// Launch mode for a user application configured under `[[startup_apps]]`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupAppMode {
+    /// Launch normally as a visible window.
+    #[default]
+    Open,
+    /// Launch into the system tray (delayed so `StatusNotifierWatcher` is ready; app uses its
+    /// native silent/tray flag such as `1password --silent`).
+    Tray,
+    /// Launch and automatically minimize its first mapped toplevel window (for apps without a
+    /// native silent tray flag).
+    Minimized,
+}
+
+/// Delayed user application entry configured under `[[startup_apps]]` in `config.toml`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StartupAppConfig {
+    /// Human-readable application label (used for logging and diagnostics).
+    pub name: String,
+    /// Shell command to execute when launching this application.
+    pub command: String,
+    /// Desired launch visibility mode (`open`, `tray`, or `minimized`).
+    #[serde(default)]
+    pub mode: StartupAppMode,
+    /// Delay in milliseconds after compositor startup before spawning (`1200` ms default).
+    #[serde(default = "default_startup_delay_ms")]
+    pub delay_ms: u64,
+    /// Optional Wayland `app_id` / X11 `WM_CLASS` matcher used by [`StartupAppMode::Minimized`].
+    #[serde(default)]
+    pub app_id: Option<String>,
+}
+
 /// Top-level `gwm` configuration parsed from `config.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -526,6 +567,9 @@ pub struct GwmConfig {
     pub keybindings: Vec<KeybindingSpec>,
     /// Shell commands launched on compositor startup (disabled by default in `--winit`).
     pub autostart: Vec<String>,
+    /// Delayed user applications launched after session/tray services settle (`[[startup_apps]]`).
+    #[serde(default)]
+    pub startup_apps: Vec<StartupAppConfig>,
     /// Static per-app placement rules evaluated before `window_memory.json`.
     pub window_rules: Vec<WindowRule>,
 }
@@ -540,6 +584,7 @@ impl Default for GwmConfig {
             runtime: RuntimeConfig::default(),
             keybindings: default_keybindings(),
             autostart: Vec::new(),
+            startup_apps: Vec::new(),
             window_rules: Vec::new(),
         }
     }
@@ -1239,5 +1284,56 @@ mlock = false
         };
         assert!((nan_cfg.clamped_oled_dim_factor() - 0.70).abs() < f32::EPSILON);
         assert!((nan_cfg.clamped_ips_sharpen_strength() - 0.35).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn startup_apps_schema_defaults_and_toml_roundtrip() {
+        let default_cfg = GwmConfig::default();
+        assert_eq!(default_cfg.startup_apps, Vec::new());
+
+        // Legacy configs omitting [[startup_apps]] parse cleanly with an empty list.
+        let legacy = GwmConfig::from_toml_str("[commands]\nterminal = \"foot\"\n").unwrap();
+        assert_eq!(legacy.startup_apps, Vec::new());
+
+        let toml_src = r#"
+[[startup_apps]]
+name = "1password"
+command = "1password --silent"
+mode = "tray"
+
+[[startup_apps]]
+name = "discord"
+command = "discord"
+mode = "minimized"
+delay_ms = 2500
+app_id = "discord"
+
+[[startup_apps]]
+name = "spotify"
+command = "spotify"
+"#;
+        let parsed = GwmConfig::from_toml_str(toml_src).unwrap();
+        assert_eq!(parsed.startup_apps.len(), 3);
+
+        assert_eq!(parsed.startup_apps[0].name, "1password");
+        assert_eq!(parsed.startup_apps[0].command, "1password --silent");
+        assert_eq!(parsed.startup_apps[0].mode, StartupAppMode::Tray);
+        assert_eq!(parsed.startup_apps[0].delay_ms, DEFAULT_STARTUP_DELAY_MS);
+        assert_eq!(parsed.startup_apps[0].app_id, None);
+
+        assert_eq!(parsed.startup_apps[1].name, "discord");
+        assert_eq!(parsed.startup_apps[1].command, "discord");
+        assert_eq!(parsed.startup_apps[1].mode, StartupAppMode::Minimized);
+        assert_eq!(parsed.startup_apps[1].delay_ms, 2500);
+        assert_eq!(parsed.startup_apps[1].app_id.as_deref(), Some("discord"));
+
+        assert_eq!(parsed.startup_apps[2].name, "spotify");
+        assert_eq!(parsed.startup_apps[2].mode, StartupAppMode::Open);
+        assert_eq!(parsed.startup_apps[2].delay_ms, DEFAULT_STARTUP_DELAY_MS);
+        assert_eq!(parsed.startup_apps[2].app_id, None);
+
+        let serialized = parsed.to_toml_string().unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
     }
 }

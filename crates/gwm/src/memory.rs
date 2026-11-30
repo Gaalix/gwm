@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gwm_core::WindowMemoryStore;
+use gwm_core::{ShaderPatch, ShaderState, WindowMemoryStore};
 use tracing::{debug, info, warn};
 
 use crate::error::CompositorError;
@@ -41,6 +41,96 @@ pub(crate) fn default_state_path(dev_mode: bool) -> PathBuf {
 /// Resolves the effective window memory file path from CLI options.
 pub(crate) fn resolve_state_path(explicit_path: Option<&Path>, dev_mode: bool) -> PathBuf {
     explicit_path.map_or_else(|| default_state_path(dev_mode), Path::to_path_buf)
+}
+
+/// Resolves the persisted shader state file (`shader_state[.dev].json`) beside `state_path`
+/// (which defaults to `$XDG_STATE_HOME/gwm/` or `$HOME/.local/state/gwm/`).
+#[must_use]
+pub(crate) fn resolve_shader_state_path(state_path: &Path, dev_mode: bool) -> PathBuf {
+    let filename = if dev_mode {
+        "shader_state.dev.json"
+    } else {
+        "shader_state.json"
+    };
+    state_path.with_file_name(filename)
+}
+
+/// Loads persisted [`ShaderState`] overrides from `path`, layering them over `defaults`.
+///
+/// Missing files yield `defaults`. Corrupt or unreadable files emit a `tracing::warn!`, back up
+/// the corrupt file beside the original, and fall back cleanly to `defaults`.
+#[must_use]
+pub(crate) fn load_shader_state(path: &Path, mut defaults: ShaderState) -> ShaderState {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            debug!(
+                path = %path.display(),
+                "shader state file does not exist yet; using config defaults"
+            );
+            return defaults;
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to read shader state file; using config defaults"
+            );
+            backup_corrupt_file(path);
+            return defaults;
+        }
+    };
+
+    match serde_json::from_str::<ShaderPatch>(&raw) {
+        Ok(persisted) => {
+            defaults.apply_patch(&persisted);
+            defaults.dp1_dim_current = 1.0;
+            info!(
+                path = %path.display(),
+                srgb_clamp = defaults.srgb_clamp,
+                ips_sharpen = defaults.ips_sharpen,
+                oled_idle_dim = defaults.oled_idle_dim,
+                "loaded persisted shader state"
+            );
+            defaults
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "corrupt shader state file; backing up and using config defaults"
+            );
+            backup_corrupt_file(path);
+            defaults
+        }
+    }
+}
+
+/// Atomically writes persistent [`ShaderState`] user toggles/parameters to `path`.
+pub(crate) fn write_shader_state_atomic(
+    path: &Path,
+    state: &ShaderState,
+) -> Result<(), CompositorError> {
+    let persisted = ShaderPatch {
+        srgb_clamp: Some(state.srgb_clamp),
+        oled_idle_dim: Some(state.oled_idle_dim),
+        oled_idle_timeout_secs: Some(state.oled_idle_timeout_secs),
+        oled_dim_factor: Some(state.oled_dim_factor),
+        ips_sharpen: Some(state.ips_sharpen),
+        ips_sharpen_strength: Some(state.ips_sharpen_strength),
+    };
+    let payload = serde_json::to_string_pretty(&persisted).map_err(|err| {
+        CompositorError::Memory(format!("failed to serialize shader state: {err}"))
+    })?;
+    write_payload_atomic(path, &payload, "shader_state.json")?;
+    debug!(
+        path = %path.display(),
+        srgb_clamp = state.srgb_clamp,
+        ips_sharpen = state.ips_sharpen,
+        oled_idle_dim = state.oled_idle_dim,
+        "atomically persisted shader state"
+    );
+    Ok(())
 }
 
 /// Loads `window_memory.json` from `path`.
@@ -128,6 +218,23 @@ fn backup_corrupt_file(path: &Path) {
 
 /// Atomically writes `store` to `path` via sibling `.tmp` -> `sync_all` -> `rename`.
 pub(crate) fn write_atomic(path: &Path, store: &WindowMemoryStore) -> Result<(), CompositorError> {
+    let payload = store.to_json_pretty().map_err(|err| {
+        CompositorError::Memory(format!("failed to serialize memory store: {err}"))
+    })?;
+    write_payload_atomic(path, &payload, "window_memory.json")?;
+    debug!(
+        path = %path.display(),
+        entries = store.len(),
+        "atomically persisted window memory store"
+    );
+    Ok(())
+}
+
+fn write_payload_atomic(
+    path: &Path,
+    payload: &str,
+    default_name: &str,
+) -> Result<(), CompositorError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -139,12 +246,8 @@ pub(crate) fn write_atomic(path: &Path, store: &WindowMemoryStore) -> Result<(),
         })?;
     }
 
-    let payload = store.to_json_pretty().map_err(|err| {
-        CompositorError::Memory(format!("failed to serialize memory store: {err}"))
-    })?;
-
     let file_name = path.file_name().map_or_else(
-        || String::from("window_memory.json"),
+        || String::from(default_name),
         |n| n.to_string_lossy().into_owned(),
     );
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
@@ -160,7 +263,7 @@ pub(crate) fn write_atomic(path: &Path, store: &WindowMemoryStore) -> Result<(),
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(CompositorError::Memory(format!(
-            "failed to write temporary memory file {}: {err}",
+            "failed to write temporary state file {}: {err}",
             tmp_path.display()
         )));
     }
@@ -173,12 +276,6 @@ pub(crate) fn write_atomic(path: &Path, store: &WindowMemoryStore) -> Result<(),
             path.display()
         )));
     }
-
-    debug!(
-        path = %path.display(),
-        entries = store.len(),
-        "atomically persisted window memory store"
-    );
     Ok(())
 }
 
@@ -429,6 +526,46 @@ mod tests {
         let path = dir.join("nonexistent.json");
         let loaded = load_memory_store(&path);
         assert!(loaded.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_state_atomic_roundtrip_and_missing_or_corrupt_fallback() {
+        let dir = unique_temp_dir("shader_state");
+        let memory_path = dir.join("window_memory.json");
+        let prod_path = resolve_shader_state_path(&memory_path, false);
+        let dev_path = resolve_shader_state_path(&memory_path, true);
+        assert_eq!(prod_path, dir.join("shader_state.json"));
+        assert_eq!(dev_path, dir.join("shader_state.dev.json"));
+
+        let defaults = ShaderState::default();
+        assert_eq!(load_shader_state(&prod_path, defaults), defaults);
+
+        let mut custom = defaults;
+        custom.srgb_clamp = false;
+        custom.ips_sharpen = true;
+        custom.ips_sharpen_strength = 0.42;
+        custom.oled_idle_dim = false;
+        custom.oled_idle_timeout_secs = 450;
+        custom.oled_dim_factor = 0.55;
+        // Ephemeral live dim multiplier should always reset to 1.0 on reload.
+        custom.dp1_dim_current = 0.6;
+
+        write_shader_state_atomic(&prod_path, &custom).unwrap();
+        let reloaded = load_shader_state(&prod_path, defaults);
+        assert!(!reloaded.srgb_clamp);
+        assert!(reloaded.ips_sharpen);
+        assert!((reloaded.ips_sharpen_strength - 0.42).abs() < 1e-5);
+        assert!(!reloaded.oled_idle_dim);
+        assert_eq!(reloaded.oled_idle_timeout_secs, 450);
+        assert!((reloaded.oled_dim_factor - 0.55).abs() < 1e-5);
+        assert!((reloaded.dp1_dim_current - 1.0).abs() < 1e-5);
+
+        // Corrupt JSON backs up cleanly and falls back to defaults.
+        fs::write(&prod_path, "{ corrupt shader json").unwrap();
+        let recovered = load_shader_state(&prod_path, defaults);
+        assert_eq!(recovered, defaults);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

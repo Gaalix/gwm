@@ -72,6 +72,57 @@ Singleton {
     }
 
     // -------------------------------------------------------------------------
+    // Persistent Radio Toggle State ($XDG_STATE_HOME/gwm/network_state.json)
+    // -------------------------------------------------------------------------
+    readonly property string stateFilePath: {
+        const xdgState = Quickshell.env("XDG_STATE_HOME");
+        if (xdgState && xdgState.length > 0)
+            return xdgState + "/gwm/network_state.json";
+        const home = Quickshell.env("HOME") || "/tmp";
+        return home + "/.local/state/gwm/network_state.json";
+    }
+
+    property bool _prefsLoaded: false
+    property bool _hasSavedBtPref: false
+    property bool _savedBtPowered: false
+    property bool _btPrefApplied: false
+    property bool _hasSavedWifiPref: false
+    property bool _savedWifiEnabled: false
+    property bool _wifiPrefApplied: false
+    property bool _nmProbed: false
+    property bool _btProbed: false
+    property string _queuedStateJson: ""
+    property bool _hasQueuedStateSave: false
+
+    FileView {
+        id: networkStateFile
+        path: root.stateFilePath
+        preload: true
+        printErrors: false
+        onLoaded: {
+            root._parseStoredNetworkState(networkStateFile.text());
+            root._prefsLoaded = true;
+            root._maybeApplySavedPrefs();
+        }
+        onLoadFailed: {
+            // Normal on first boot before user toggles Wi-Fi or Bluetooth.
+            root._prefsLoaded = true;
+        }
+    }
+
+    Process {
+        id: saveStateProc
+        onExited: {
+            if (root._hasQueuedStateSave) {
+                const nextJson = root._queuedStateJson;
+                root._queuedStateJson = "";
+                root._hasQueuedStateSave = false;
+                root._writeNetworkStateJson(nextJson);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Status Polling Processes
     // -------------------------------------------------------------------------
     Process {
@@ -260,17 +311,75 @@ Singleton {
         ethActionProc.running = true;
     }
 
-    function toggleWifi() {
-        if (wifiActionProc.running)
+    function _parseStoredNetworkState(raw) {
+        const text = (raw || "").trim();
+        if (text.length === 0)
             return;
-        if (!wifiAvailable) {
-            lastError = "No Wi-Fi adapter detected";
+        try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === "object") {
+                if (typeof parsed.bluetooth_powered === "boolean") {
+                    _hasSavedBtPref = true;
+                    _savedBtPowered = parsed.bluetooth_powered;
+                }
+                if (typeof parsed.wifi_enabled === "boolean") {
+                    _hasSavedWifiPref = true;
+                    _savedWifiEnabled = parsed.wifi_enabled;
+                }
+            }
+        } catch (e) {
+            console.warn("[NetworkService] Failed to parse network_state.json:", e);
+        }
+    }
+
+    function _persistNetworkState() {
+        const payload = {
+            bluetooth_powered: _hasSavedBtPref ? _savedBtPowered : bluetoothPowered,
+            wifi_enabled: _hasSavedWifiPref ? _savedWifiEnabled : wifiEnabled
+        };
+        const json = JSON.stringify(payload, null, 2) + "\n";
+        if (saveStateProc.running) {
+            _queuedStateJson = json;
+            _hasQueuedStateSave = true;
             return;
         }
+        _writeNetworkStateJson(json);
+    }
 
+    function _writeNetworkStateJson(jsonStr) {
+        saveStateProc.command = [
+            "sh", "-c",
+            "dir=\"$(dirname -- \"$1\")\" && mkdir -p -- \"$dir\" && tmp=\"$1.tmp.$$\" && printf '%s' \"$2\" > \"$tmp\" && mv -f -- \"$tmp\" \"$1\"",
+            "gwm-save-net-state",
+            root.stateFilePath,
+            jsonStr
+        ];
+        saveStateProc.running = true;
+    }
+
+    function _maybeApplySavedPrefs() {
+        if (!_prefsLoaded)
+            return;
+
+        if (_btProbed && !_btPrefApplied && _hasSavedBtPref && bluetoothAvailable) {
+            _btPrefApplied = true;
+            if (bluetoothPowered !== _savedBtPowered && !btActionProc.running)
+                _applyBluetoothPowered(_savedBtPowered);
+        }
+
+        if (_nmProbed && !_wifiPrefApplied && _hasSavedWifiPref && wifiAvailable) {
+            _wifiPrefApplied = true;
+            if (wifiEnabled !== _savedWifiEnabled && !wifiActionProc.running)
+                _applyWifiEnabled(_savedWifiEnabled);
+        }
+    }
+
+    function _applyWifiEnabled(targetEnabled) {
+        if (wifiActionProc.running || !wifiAvailable)
+            return;
         lastError = "";
         wifiBusy = true;
-        if (wifiEnabled) {
+        if (!targetEnabled) {
             wifiActionProc.scanAfter = false;
             wifiActionProc.command = ["nmcli", "radio", "wifi", "off"];
         } else {
@@ -281,6 +390,48 @@ Singleton {
             ];
         }
         wifiActionProc.running = true;
+    }
+
+    function _applyBluetoothPowered(targetPowered) {
+        if (btActionProc.running)
+            return;
+        lastError = "";
+        bluetoothBusy = true;
+        if (!targetPowered) {
+            btActionProc.command = ["bluetoothctl", "power", "off"];
+        } else {
+            // Unblock rfkill first; wait cleanly through BlueZ's off-enabling transition
+            // so we never hit org.bluez.Error.Busy or leave stale errors.
+            btActionProc.command = [
+                "sh", "-c",
+                "rfkill unblock bluetooth 2>/dev/null || true; "
+                + "for _ in 1 2 3 4 5 6 7 8; do "
+                + "  show=\"$(bluetoothctl show 2>/dev/null)\"; "
+                + "  if printf '%s\\n' \"$show\" | grep -q 'Powered: yes'; then exit 0; fi; "
+                + "  if ! printf '%s\\n' \"$show\" | grep -q 'PowerState: off-enabling'; then "
+                + "    if bluetoothctl power on >/dev/null 2>&1; then exit 0; fi; "
+                + "  fi; "
+                + "  sleep 0.25; "
+                + "done; "
+                + "bluetoothctl power on"
+            ];
+        }
+        btActionProc.running = true;
+    }
+
+    function toggleWifi() {
+        if (wifiActionProc.running)
+            return;
+        if (!wifiAvailable) {
+            lastError = "No Wi-Fi adapter detected";
+            return;
+        }
+        const target = !wifiEnabled;
+        _hasSavedWifiPref = true;
+        _savedWifiEnabled = target;
+        _wifiPrefApplied = true;
+        _persistNetworkState();
+        _applyWifiEnabled(target);
     }
 
     function refreshWifiScan() {
@@ -317,28 +468,12 @@ Singleton {
     function toggleBluetooth() {
         if (btActionProc.running)
             return;
-        lastError = "";
-        bluetoothBusy = true;
-        if (bluetoothPowered) {
-            btActionProc.command = ["bluetoothctl", "power", "off"];
-        } else {
-            // Unblock rfkill first; wait cleanly through BlueZ's off-enabling transition
-            // so we never hit org.bluez.Error.Busy or leave stale errors.
-            btActionProc.command = [
-                "sh", "-c",
-                "rfkill unblock bluetooth 2>/dev/null || true; "
-                + "for _ in 1 2 3 4 5 6 7 8; do "
-                + "  show=\"$(bluetoothctl show 2>/dev/null)\"; "
-                + "  if printf '%s\\n' \"$show\" | grep -q 'Powered: yes'; then exit 0; fi; "
-                + "  if ! printf '%s\\n' \"$show\" | grep -q 'PowerState: off-enabling'; then "
-                + "    if bluetoothctl power on >/dev/null 2>&1; then exit 0; fi; "
-                + "  fi; "
-                + "  sleep 0.25; "
-                + "done; "
-                + "bluetoothctl power on"
-            ];
-        }
-        btActionProc.running = true;
+        const target = !bluetoothPowered;
+        _hasSavedBtPref = true;
+        _savedBtPowered = target;
+        _btPrefApplied = true;
+        _persistNetworkState();
+        _applyBluetoothPowered(target);
     }
 
     function toggleBluetoothDevice(mac, currentlyConnected) {
@@ -474,6 +609,9 @@ Singleton {
             wifiSignal = 0;
             wifiNetworks = [];
         }
+
+        _nmProbed = true;
+        _maybeApplySavedPrefs();
     }
 
     function _parseWifiNetworks(raw) {
@@ -563,5 +701,8 @@ Singleton {
         }
         list.sort((a, b) => (a.connected === b.connected) ? a.name.localeCompare(b.name) : (a.connected ? -1 : 1));
         bluetoothDevices = list;
+
+        _btProbed = true;
+        _maybeApplySavedPrefs();
     }
 }

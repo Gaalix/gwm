@@ -12,6 +12,13 @@ autostart = [
   "wl-paste --type image --watch cliphist store",
 ]
 
+# Delayed user startup apps (launched after Quickshell registers StatusNotifierWatcher).
+[[startup_apps]]
+name = "1password"
+command = "1password --silent"
+mode = "tray"
+delay_ms = 1200
+
 [commands]
 # Legacy launcher/palette fields retained for backward compatibility; Phase 4A uses Quickshell overlays.
 launcher = "fuzzel --config configs/fuzzel/fuzzel.ini"

@@ -82,12 +82,17 @@ windowcontrols > button.close {
 windowcontrols > button > image,
 windowcontrols > button.minimize > image,
 windowcontrols > button.maximize > image,
-windowcontrols > button.close > image {
-    min-width: 28px;
-    min-height: 24px;
+windowcontrols > button.close > image,
+windowcontrols > button:hover > image,
+windowcontrols > button:active > image,
+windowcontrols > button:backdrop > image,
+windowcontrols > button.close:hover > image,
+windowcontrols > button.close:active > image {
+    min-width: 0;
+    min-height: 0;
     padding: 0;
     margin: 0;
-    border-radius: 6px;
+    border-radius: 0;
     border: none;
     box-shadow: none;
     background: transparent;
@@ -96,34 +101,29 @@ windowcontrols > button.close > image {
     color: inherit;
 }
 
-windowcontrols > button:backdrop,
-windowcontrols > button:backdrop > image {
+windowcontrols > button:backdrop {
     background: transparent;
     background-color: transparent;
     box-shadow: none;
     color: #636374;
 }
 
-windowcontrols > button:hover,
-windowcontrols > button:hover > image {
+windowcontrols > button:hover {
     background-color: rgba(255, 255, 255, 0.09);
     color: #F2F2F7;
 }
 
-windowcontrols > button:active,
-windowcontrols > button:active > image {
+windowcontrols > button:active {
     background-color: rgba(255, 255, 255, 0.14);
     color: #F2F2F7;
 }
 
-windowcontrols > button.close:hover,
-windowcontrols > button.close:hover > image {
+windowcontrols > button.close:hover {
     background-color: rgba(255, 95, 109, 0.22);
     color: #FF5F6D;
 }
 
-windowcontrols > button.close:active,
-windowcontrols > button.close:active > image {
+windowcontrols > button.close:active {
     background-color: rgba(255, 95, 109, 0.32);
     color: #FF5F6D;
 }

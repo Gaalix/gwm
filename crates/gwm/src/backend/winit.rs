@@ -168,6 +168,10 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
     );
 
     loop_data.state.run_autostart();
+    let startup_loop_handle = event_loop.handle();
+    loop_data
+        .state
+        .schedule_startup_apps(&startup_loop_handle, |data| &mut data.state);
     loop_data.backend.window().request_redraw();
 
     let run_result = event_loop

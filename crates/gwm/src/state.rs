@@ -4,21 +4,23 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gwm_core::{
     DpmsAction, GwmConfig, IpcEvent, IpcRequest, IpcResponse, KeyAction, LogicalPoint, LogicalRect,
     LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputId, OutputSnapshot,
     OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT, ShaderState, SnapDropZone,
-    SnapPreset, SsdButton, SsdHit, SsdLayout, StateSnapshot, Topology, WindowArena, WindowId,
-    WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot, WindowSwitcherState,
-    evaluate_drag_snap_on_output, resolve_initial_placement,
+    SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig, StartupAppMode, StateSnapshot,
+    Topology, WindowArena, WindowId, WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot,
+    WindowSwitcherState, evaluate_drag_snap_on_output, resolve_initial_placement,
 };
 use slotmap::SecondaryMap;
 use smithay::desktop::{LayerSurface, PopupGrab, PopupManager, Space, Window};
 use smithay::input::keyboard::{ModifiersState, XkbConfig};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
@@ -394,6 +396,11 @@ pub(crate) struct CompositorState {
     pub(crate) last_titlebar_click: Option<(WindowId, u32)>,
     /// Live per-output GLES shader toggle/strength state (`Milestone 4B.2`).
     pub(crate) shader_state: ShaderState,
+    /// Atomic persistence path for user-toggled shader state (`shader_state[.dev].json`).
+    pub(crate) shader_state_path: PathBuf,
+    /// One-shot `app_id` matchers registered by `[[startup_apps]]` with `mode = "minimized"` so
+    /// each launched app's first mapped toplevel starts cleanly minimized.
+    pub(crate) pending_auto_minimize: Vec<String>,
     /// Monotonic timestamp of the most recent user keyboard/pointer input (drives OLED idle dim).
     pub(crate) last_input_at: Instant,
     /// Live Direct Scanout & VRR telemetry per output (`Milestone 4B.1`).
@@ -431,6 +438,7 @@ impl CompositorState {
         let (config, config_path) = config::load_config(options.config_path.as_deref())?;
         let state_path =
             memory::resolve_state_path(options.state_file.as_deref(), options.dev_mode);
+        let shader_state_path = memory::resolve_shader_state_path(&state_path, options.dev_mode);
         let memory_store = memory::load_memory_store(&state_path);
         let memory_writer = MemoryWriter::new(state_path)?;
 
@@ -447,7 +455,10 @@ impl CompositorState {
             |(_, record)| record.spec.logical_bounds.center(),
         );
 
-        let shader_state = ShaderState::from_config(&config.shaders);
+        let shader_state = memory::load_shader_state(
+            &shader_state_path,
+            ShaderState::from_config(&config.shaders),
+        );
 
         let mut state = Self {
             core: CoreState {
@@ -497,6 +508,8 @@ impl CompositorState {
             hovered_ssd_button: None,
             last_titlebar_click: None,
             shader_state,
+            shader_state_path,
+            pending_auto_minimize: Vec::new(),
             last_input_at: Instant::now(),
             output_telemetry: SecondaryMap::new(),
             modifiers: ModifiersState::default(),
@@ -526,6 +539,88 @@ impl CompositorState {
         for cmd in &commands {
             self.spawn_shell_command(cmd);
         }
+    }
+
+    /// Schedules configured `[[startup_apps]]` via one-shot `calloop::timer::Timer` sources when
+    /// `--autostart` is enabled, spawning each entry after `delay_ms` through
+    /// [`Self::spawn_shell_command`] (with full-CPU/`SCHED_OTHER` child reset).
+    ///
+    /// Delaying tray apps (e.g. `1password --silent` by `1200ms`) guarantees `Quickshell` owns
+    /// `StatusNotifierWatcher` before the app registers its tray icon.
+    pub(crate) fn schedule_startup_apps<D: 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, D>,
+        get_state: impl Fn(&mut D) -> &mut Self + Copy + 'static,
+    ) {
+        if !self.autostart_enabled {
+            return;
+        }
+        let apps: Vec<StartupAppConfig> = self.config.startup_apps.clone();
+        for app in apps {
+            if app.command.trim().is_empty() {
+                warn!(name = %app.name, "skipping startup_apps entry with empty command");
+                continue;
+            }
+            if app.delay_ms == 0 {
+                self.launch_startup_app(&app);
+                continue;
+            }
+            let delay = Duration::from_millis(app.delay_ms);
+            let timer = Timer::from_duration(delay);
+            let name = app.name.clone();
+            let mode = app.mode;
+            let delay_ms = app.delay_ms;
+            if let Err(err) = loop_handle.insert_source(timer, move |_deadline, (), data| {
+                get_state(data).launch_startup_app(&app);
+                TimeoutAction::Drop
+            }) {
+                warn!(
+                    name = %name,
+                    ?mode,
+                    delay_ms,
+                    %err,
+                    "failed to register startup_apps timer"
+                );
+            } else {
+                info!(
+                    name = %name,
+                    ?mode,
+                    delay_ms,
+                    "scheduled startup app"
+                );
+            }
+        }
+    }
+
+    /// Spawns a single [`StartupAppConfig`] entry, recording a one-shot auto-minimize matcher
+    /// when `app.mode == StartupAppMode::Minimized`.
+    pub(crate) fn launch_startup_app(&mut self, app: &StartupAppConfig) {
+        if app.mode == StartupAppMode::Minimized {
+            let matcher = app
+                .app_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = app.name.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                });
+            if let Some(app_id) = matcher {
+                self.pending_auto_minimize.push(app_id.to_owned());
+                debug!(
+                    name = %app.name,
+                    app_id,
+                    "registered one-shot auto-minimize matcher for startup app"
+                );
+            }
+        }
+        info!(
+            name = %app.name,
+            mode = ?app.mode,
+            command = %app.command,
+            "launching startup app"
+        );
+        self.spawn_shell_command(&app.command);
     }
 
     /// Spawns a detached shell command with `WAYLAND_DISPLAY`, `GWM_SOCKET`, and optional
@@ -1361,7 +1456,7 @@ impl CompositorState {
         );
 
         let min_size = LogicalSize::new(attrs.min_size.w.max(0), attrs.min_size.h.max(0));
-        let Some((record, initial_rect, ssd_layout, content_bounds)) = self
+        let Some((mut record, initial_rect, ssd_layout, content_bounds)) = self
             .build_initial_toplevel_geometry(
                 attrs,
                 output_id,
@@ -1374,6 +1469,14 @@ impl CompositorState {
         else {
             return;
         };
+        let start_minimized = !is_dialog
+            && take_pending_auto_minimize(
+                &mut self.pending_auto_minimize,
+                record.app_id.as_deref(),
+            );
+        if start_minimized {
+            record.minimized = true;
+        }
         let effective_mode = record.mode;
         let window_id = self.core.windows.insert(record);
         self.desktop.window_ssd.insert(window_id, pending.has_ssd);
@@ -1386,17 +1489,46 @@ impl CompositorState {
         let window = Window::new_wayland_window(pending.surface);
         window.user_data().insert_if_missing(|| window_id);
         self.desktop.windows.insert(window_id, window.clone());
-        self.desktop.space.map_element(
-            window.clone(),
-            (ssd_layout.content_rect.x, ssd_layout.content_rect.y),
-            true,
-        );
-
-        let should_focus = !self.has_exclusive_layer_focus();
-        let initial_configure_size =
-            initial_toplevel_configure_size(is_dialog, ssd_layout.content_rect, min_size);
-        send_initial_toplevel_configure(
+        let should_focus = !start_minimized && !self.has_exclusive_layer_focus();
+        self.finish_new_toplevel_mapping(
+            window_id,
             &window,
+            output_id,
+            ssd_layout.content_rect,
+            content_bounds,
+            min_size,
+            effective_mode,
+            is_dialog,
+            start_minimized,
+            should_focus,
+        );
+        debug!(?window_id, ?output_id, ?initial_rect, mode = ?effective_mode, source = ?placement.source, is_dialog, start_minimized, "finalized deferred initial xdg toplevel placement");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_new_toplevel_mapping(
+        &mut self,
+        window_id: WindowId,
+        window: &Window,
+        output_id: OutputId,
+        content_rect: LogicalRect,
+        content_bounds: LogicalRect,
+        min_size: LogicalSize,
+        effective_mode: WindowMode,
+        is_dialog: bool,
+        start_minimized: bool,
+        should_focus: bool,
+    ) {
+        if !start_minimized {
+            self.desktop
+                .space
+                .map_element(window.clone(), (content_rect.x, content_rect.y), true);
+        }
+
+        let initial_configure_size =
+            initial_toplevel_configure_size(is_dialog, content_rect, min_size);
+        send_initial_toplevel_configure(
+            window,
             initial_configure_size,
             content_bounds,
             effective_mode,
@@ -1407,11 +1539,12 @@ impl CompositorState {
             let serial = SERIAL_COUNTER.next_serial();
             self.apply_focus_to_window(window_id, serial);
         }
-        self.mark_output_dirty(output_id);
+        if !start_minimized {
+            self.mark_output_dirty(output_id);
+        }
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
         }
-        debug!(?window_id, ?output_id, ?initial_rect, mode = ?effective_mode, source = ?placement.source, is_dialog, "finalized deferred initial xdg toplevel placement");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2657,7 +2790,10 @@ impl CompositorState {
     /// Reloads `config.toml` live; leaves existing configuration untouched on parse/IO error.
     pub(crate) fn reload_config(&mut self) -> Result<(), CompositorError> {
         let reloaded = config::reload_config(&self.config_path)?;
-        let next_shaders = ShaderState::from_config(&reloaded.shaders);
+        let next_shaders = memory::load_shader_state(
+            &self.shader_state_path,
+            ShaderState::from_config(&reloaded.shaders),
+        );
         let shaders_changed = self.shader_state != next_shaders;
         self.config = reloaded;
         self.shader_state = next_shaders;
@@ -2897,6 +3033,16 @@ impl CompositorState {
                 let changed = self.shader_state.apply_patch(&patch);
                 let shaders = self.effective_shader_state();
                 if changed {
+                    if let Err(err) = memory::write_shader_state_atomic(
+                        &self.shader_state_path,
+                        &self.shader_state,
+                    ) {
+                        warn!(
+                            path = %self.shader_state_path.display(),
+                            %err,
+                            "failed to persist shader state"
+                        );
+                    }
                     self.mark_all_outputs_dirty();
                     self.emit_ipc_event(&IpcEvent::ShaderStateChanged { shaders });
                 }
@@ -3225,6 +3371,24 @@ pub(crate) fn enforce_min_outer_rect(
     };
     let h = rect.h.max(min_outer_h).max(1);
     LogicalRect::new(rect.x, rect.y, w, h)
+}
+
+/// Consumes the first matching one-shot auto-minimize `app_id` entry (case-insensitive) for a
+/// newly mapping startup application.
+#[must_use]
+pub(crate) fn take_pending_auto_minimize(pending: &mut Vec<String>, app_id: Option<&str>) -> bool {
+    let Some(candidate) = app_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(idx) = pending
+        .iter()
+        .position(|entry| entry.eq_ignore_ascii_case(candidate))
+    {
+        pending.remove(idx);
+        true
+    } else {
+        false
+    }
 }
 
 /// Computes the `xdg_toplevel::configure` size argument for a newly mapped toplevel.
@@ -3860,5 +4024,23 @@ mod tests {
             clamp_content_size_to_min(LogicalSize::new(300, 400), min_size),
             LogicalSize::new(520, 560)
         );
+    }
+
+    #[test]
+    fn pending_auto_minimize_matches_case_insensitively_once() {
+        let mut pending = vec![String::from("1Password"), String::from("discord")];
+
+        assert!(!take_pending_auto_minimize(&mut pending, None));
+        assert!(!take_pending_auto_minimize(&mut pending, Some("")));
+        assert!(!take_pending_auto_minimize(&mut pending, Some("slack")));
+
+        // First window of 1Password consumes its one-shot entry case-insensitively.
+        assert!(take_pending_auto_minimize(&mut pending, Some("1password")));
+        // Second window is NOT auto-minimized.
+        assert!(!take_pending_auto_minimize(&mut pending, Some("1password")));
+        // Other entries remain untouched until matched.
+        assert_eq!(pending, vec![String::from("discord")]);
+        assert!(take_pending_auto_minimize(&mut pending, Some("Discord")));
+        assert_eq!(pending, Vec::<String>::new());
     }
 }

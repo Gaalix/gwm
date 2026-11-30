@@ -15,6 +15,7 @@ Item {
     property var activeMenuItem: null
     property var activeMenuAnchor: null
     property bool menuOpen: false
+    readonly property bool menuVisible: menuPopup.visible
 
     property var hoveredItem: null
     property var hoveredAnchor: null

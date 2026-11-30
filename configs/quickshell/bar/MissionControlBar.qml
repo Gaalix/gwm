@@ -12,7 +12,7 @@ PanelWindow {
     // "" | "media" | "notifications" | "calendar" | "control_center"
     property string activeDrawer: ""
 
-    readonly property bool hasContextMenuOpen: windowsStrip.contextOpen || trayStrip.menuOpen
+    readonly property bool hasContextMenuOpen: windowsStrip.contextOpen || trayStrip.menuVisible
 
     signal toggleDrawerRequested(string name)
     signal togglePowerMenuRequested()
@@ -64,10 +64,10 @@ PanelWindow {
         id: barContent
         anchors.fill: parent
 
-        // Clicking bare bar background while a context menu is open dismisses it immediately
+        // Clicking bare bar background while a context menu is open (or fetching) dismisses it immediately
         MouseArea {
             anchors.fill: parent
-            enabled: root.hasContextMenuOpen
+            enabled: root.hasContextMenuOpen || trayStrip.menuOpen
             acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
             onPressed: root.closeContextMenus()
         }

@@ -216,10 +216,10 @@ PanelWindow {
         Rectangle {
             id: container
             anchors.centerIn: parent
-            width: containerCol.implicitWidth + 24
-            height: containerCol.implicitHeight + 24
+            width: containerCol.implicitWidth + Theme.spacingMd * 2
+            height: containerCol.implicitHeight + Theme.spacingMd * 2
             radius: Theme.radiusXl
-            color: Theme.bgSurface
+            color: Theme.bgElevated
             border.width: Theme.borderWidth
             border.color: root.pendingConfirmAction !== null
                 ? Theme.withAlpha(Theme.danger, 0.45)
@@ -236,7 +236,7 @@ PanelWindow {
 
                 Row {
                     id: tileRow
-                    spacing: 8
+                    spacing: Theme.spacingSm
 
                     Repeater {
                         model: root.actions
@@ -249,24 +249,29 @@ PanelWindow {
 
                             readonly property bool isSelected: index === root.selectedIndex
                             readonly property bool isHovered: tileMouse.containsMouse
+                            readonly property bool isPressed: tileMouse.containsPress
                             readonly property bool isActive: isSelected || isHovered
                             readonly property bool isConfirming: root.pendingConfirmId === modelData.id
                             readonly property color activeTone: modelData.danger ? Theme.danger : Theme.accent
                             readonly property color activeFill: modelData.danger ? Theme.dangerSoft : Theme.accentSoft
+                            readonly property color activeHoverFill: modelData.danger ? Theme.dangerSoftHover : Theme.accentSoftHover
+                            readonly property color activePressedFill: modelData.danger ? Theme.dangerSoftPressed : Theme.accentSoftPressed
 
                             width: 92
                             height: 86
-                            radius: Theme.radiusLg
+                            radius: Theme.radiusMd
                             color: isConfirming
-                                ? Theme.withAlpha(Theme.danger, 0.24)
-                                : (isActive ? activeFill : "transparent")
+                                ? (isPressed ? Theme.dangerSoftPressed : Theme.dangerSoftHover)
+                                : (isPressed
+                                    ? activePressedFill
+                                    : (isHovered ? activeHoverFill : (isSelected ? activeFill : "transparent")))
                             border.width: (isConfirming || isSelected) ? 1 : 0
                             border.color: isConfirming
                                 ? Theme.danger
                                 : (isSelected
                                     ? (modelData.danger ? Theme.withAlpha(Theme.danger, 0.45) : Theme.accentMuted)
                                     : "transparent")
-                            scale: isSelected ? 1.02 : 1.0
+                            scale: isPressed ? 0.98 : (isSelected ? 1.02 : 1.0)
 
                             Behavior on color {
                                 ColorAnimation {
@@ -340,10 +345,10 @@ PanelWindow {
                     RowLayout {
                         anchors {
                             fill: parent
-                            leftMargin: 12
-                            rightMargin: 12
+                            leftMargin: Theme.spacingMd
+                            rightMargin: Theme.spacingMd
                         }
-                        spacing: 8
+                        spacing: Theme.spacingSm
 
                         Text {
                             Layout.fillWidth: true

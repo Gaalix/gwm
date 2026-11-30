@@ -205,7 +205,7 @@ PanelWindow {
         implicitWidth: root.isMedia ? 264 : 244
         implicitHeight: 44
         radius: Theme.radiusLg
-        color: Theme.bgSurface
+        color: Theme.bgElevated
         border.width: Theme.borderWidth
         border.color: Theme.borderDefault
         opacity: root.shown ? 1.0 : 0.0
@@ -231,9 +231,9 @@ PanelWindow {
             anchors {
                 fill: parent
                 leftMargin: 14
-                rightMargin: 16
+                rightMargin: Theme.spacingLg
             }
-            spacing: 12
+            spacing: Theme.spacingMd
 
             Image {
                 Layout.preferredWidth: 18
@@ -249,7 +249,7 @@ PanelWindow {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 5
                 radius: Theme.radiusPill
-                color: Qt.rgba(1.0, 1.0, 1.0, 0.10)
+                color: Theme.bgActive
                 clip: true
 
                 Rectangle {
@@ -309,7 +309,7 @@ PanelWindow {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 3
                     radius: Theme.radiusPill
-                    color: Qt.rgba(1.0, 1.0, 1.0, 0.10)
+                    color: Theme.bgActive
                     clip: true
 
                     Rectangle {

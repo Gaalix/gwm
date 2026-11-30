@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 Rectangle {
     id: root
@@ -14,6 +15,7 @@ Rectangle {
     signal clicked()
 
     readonly property bool hasMedia: MediaService.hasPlayer
+    readonly property bool showPlayBtn: hasMedia && MediaService.canTogglePlaying
     readonly property string trackLabel: {
         if (!hasMedia)
             return "Media";
@@ -23,11 +25,15 @@ Rectangle {
     }
 
     implicitHeight: 26
-    implicitWidth: Math.max(64, Math.min(maxWidth, pillRow.implicitWidth + 14))
+    implicitWidth: Math.max(64, Math.min(maxWidth, pillRow.implicitWidth + pillRow.anchors.leftMargin + pillRow.anchors.rightMargin))
     radius: Theme.radiusXs
     color: active
-        ? (pillMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-        : (pillMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+        ? (pillMouse.containsPress
+            ? Theme.accentSoftPressed
+            : (pillMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+        : (pillMouse.containsPress
+            ? Theme.bgPressed
+            : (pillMouse.containsMouse ? Theme.bgSurfaceHover : "transparent"))
 
     Behavior on color {
         ColorAnimation { duration: Theme.animFast }
@@ -54,9 +60,9 @@ Rectangle {
     RowLayout {
         id: pillRow
         anchors.fill: parent
-        anchors.leftMargin: 7
-        anchors.rightMargin: 7
-        spacing: 7
+        anchors.leftMargin: Theme.spacingSm
+        anchors.rightMargin: root.showPlayBtn ? Theme.spacingXs : Theme.spacingSm
+        spacing: 6
 
         // 18x18 Rounded Album Art or crisp Lucide music vector
         Item {
@@ -99,7 +105,7 @@ Rectangle {
 
         Text {
             Layout.fillWidth: true
-            Layout.maximumWidth: Math.max(24, root.maxWidth - (root.hasMedia && MediaService.canTogglePlaying ? 68 : 42))
+            Layout.maximumWidth: Math.max(24, root.maxWidth - (root.showPlayBtn ? 68 : 44))
             Layout.alignment: Qt.AlignVCenter
             text: root.trackLabel
             color: root.active
@@ -111,41 +117,17 @@ Rectangle {
             elide: Text.ElideRight
         }
 
-        // Inline Play/Pause icon button
-        Rectangle {
-            visible: root.hasMedia && MediaService.canTogglePlaying
+        // Inline Play/Pause icon button (>=24px hit area)
+        IconButton {
+            visible: root.showPlayBtn
             Layout.alignment: Qt.AlignVCenter
-            implicitWidth: 20
-            implicitHeight: 20
+            iconName: MediaService.isPlaying ? "pause" : "play"
+            size: 24
+            iconSize: 11
             radius: 5
-            color: playMouse.containsMouse ? Theme.bgActive : Theme.bgHoverTransparent
-
-            Behavior on color {
-                ColorAnimation { duration: Theme.animFast }
-            }
-
-            Image {
-                anchors.centerIn: parent
-                source: Theme.svgIcon(
-                    MediaService.isPlaying ? "pause" : "play",
-                    MediaService.isPlaying || playMouse.containsMouse ? Theme.accent : Theme.textSecondary
-                )
-                width: 11
-                height: 11
-                sourceSize: Qt.size(22, 22)
-                smooth: true
-            }
-
-            MouseArea {
-                id: playMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: mouse => {
-                    mouse.accepted = true;
-                    MediaService.playPause();
-                }
-            }
+            active: MediaService.isPlaying
+            elevated: false
+            onClicked: MediaService.playPause()
         }
     }
 }

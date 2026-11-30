@@ -6,6 +6,7 @@ import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 PanelWindow {
     id: root
@@ -50,7 +51,7 @@ PanelWindow {
         }
     }
 
-    visible: open && Quickshell.screens.length > 0
+    visible: drawerCard.effectivelyVisible && Quickshell.screens.length > 0
     color: "transparent"
 
     anchors {
@@ -62,43 +63,37 @@ PanelWindow {
 
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: root.open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-control-center"
 
     FocusScope {
         id: drawerFocus
         anchors.fill: parent
-        focus: root.visible
+        focus: root.open
         Keys.onEscapePressed: root.closeRequested()
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.open
             onClicked: root.closeRequested()
         }
 
         // Top-right Control Center Popover anchored under the Control Center trigger
-        Rectangle {
-            id: card
+        DrawerSurface {
+            id: drawerCard
+            shown: root.open
+            cardPadding: Theme.spacingMd
+
             anchors.top: parent.top
-            anchors.topMargin: Theme.barHeight + 8
+            anchors.topMargin: Theme.barHeight + Theme.spacingSm
             anchors.right: parent.right
             anchors.rightMargin: Math.min(168, Math.max(10, parent.width - width - 10))
-            width: Math.min(344, parent.width - 20)
-            height: Math.max(120, Math.min(parent.height - Theme.barHeight - 24, Math.ceil(contentCol.implicitHeight) + 28))
-            radius: Theme.radiusLg
-            color: Theme.bgSurface
-            border.width: Theme.borderWidth
-            border.color: Theme.borderDefault
-
-            MouseArea {
-                anchors.fill: parent
-                onClicked: mouse => mouse.accepted = true
-            }
+            width: Math.min(352, parent.width - 20)
+            height: Math.max(120, Math.min(parent.height - Theme.barHeight - 24, Math.ceil(contentCol.implicitHeight) + drawerCard.cardPadding * 2))
 
             Flickable {
                 id: ccFlick
                 anchors.fill: parent
-                anchors.margins: 14
                 contentWidth: width
                 contentHeight: contentCol.implicitHeight
                 clip: true
@@ -107,14 +102,14 @@ PanelWindow {
                 ColumnLayout {
                     id: contentCol
                     width: ccFlick.width
-                    spacing: 12
+                    spacing: Theme.spacingMd
 
                     // ---------------------------------------------------------
-                    // 1. Output Audio & Sink Switcher (Flat, zero nested boxes)
+                    // 1. Output Audio & Sink Switcher
                     // ---------------------------------------------------------
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: Theme.spacingSm
 
                         SectionHeader {
                             title: "Sound"
@@ -124,16 +119,18 @@ PanelWindow {
                         // Master Output Volume Slider
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 10
+                            spacing: Theme.spacingSm
 
-                            IconToggleBtn {
+                            IconButton {
                                 iconName: AudioService.volumeIconName
-                                active: false
+                                size: 28
+                                iconSize: 15
                                 danger: AudioService.muted
+                                elevated: true
                                 onClicked: AudioService.toggleMute()
                             }
 
-                            SlimSlider {
+                            Slider {
                                 Layout.fillWidth: true
                                 value: AudioService.volume
                                 muted: AudioService.muted
@@ -151,58 +148,17 @@ PanelWindow {
                             Repeater {
                                 model: AudioService.sinks
 
-                                delegate: Rectangle {
+                                delegate: MenuRow {
                                     id: sinkItem
                                     required property var modelData
                                     readonly property bool isDefault: AudioService.isDefaultSink(modelData)
 
                                     Layout.fillWidth: true
-                                    implicitHeight: 28
-                                    radius: Theme.radiusXs
-                                    color: isDefault
-                                        ? (sinkArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                                        : (sinkArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
-
-                                    Behavior on color {
-                                        ColorAnimation { duration: Theme.animFast }
-                                    }
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        spacing: 8
-
-                                        Image {
-                                            Layout.preferredWidth: 14
-                                            Layout.preferredHeight: 14
-                                            Layout.alignment: Qt.AlignVCenter
-                                            source: Theme.svgIcon(
-                                                AudioService.sinkIconName(sinkItem.modelData, sinkItem.isDefault),
-                                                sinkItem.isDefault ? Theme.accent : Theme.textMuted
-                                            )
-                                            sourceSize: Qt.size(28, 28)
-                                            smooth: true
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: AudioService.nodeLabel(sinkItem.modelData)
-                                            color: sinkItem.isDefault ? Theme.textPrimary : Theme.textSecondary
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeXs
-                                            font.weight: sinkItem.isDefault ? Font.Medium : Font.Normal
-                                            elide: Text.ElideRight
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: sinkArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: AudioService.setDefaultSink(sinkItem.modelData)
-                                    }
+                                    iconName: AudioService.sinkIconName(modelData, isDefault)
+                                    label: AudioService.nodeLabel(modelData)
+                                    active: isDefault
+                                    elevated: true
+                                    onClicked: AudioService.setDefaultSink(modelData)
                                 }
                             }
                         }
@@ -221,26 +177,28 @@ PanelWindow {
                     ColumnLayout {
                         visible: AudioService.defaultSource !== null || AudioService.sources.length > 0
                         Layout.fillWidth: true
-                        spacing: 7
+                        spacing: Theme.spacingSm
 
                         SectionHeader {
                             title: "Microphone"
                             trailing: ""
                         }
 
-                        // Microphone Volume Slider Row (Mute + SlimSlider + Mono %)
+                        // Microphone Volume Slider Row (Mute + Slider + Mono %)
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 10
+                            spacing: Theme.spacingSm
 
-                            IconToggleBtn {
+                            IconButton {
                                 iconName: AudioService.sourceIconName
-                                active: false
+                                size: 28
+                                iconSize: 15
                                 danger: AudioService.sourceMuted
+                                elevated: true
                                 onClicked: AudioService.toggleSourceMute()
                             }
 
-                            SlimSlider {
+                            Slider {
                                 Layout.fillWidth: true
                                 value: AudioService.sourceVolume
                                 muted: AudioService.sourceMuted
@@ -249,7 +207,7 @@ PanelWindow {
                             }
 
                             Text {
-                                Layout.preferredWidth: 36
+                                Layout.preferredWidth: 40
                                 horizontalAlignment: Text.AlignRight
                                 text: AudioService.sourceMuted ? "Muted" : (AudioService.sourceVolumePercent + "%")
                                 color: AudioService.sourceMuted ? Theme.textMuted : Theme.textSecondary
@@ -259,62 +217,19 @@ PanelWindow {
                         }
 
                         // Collapsible header when >2 input sources exist (keeps drawer compact)
-                        Rectangle {
+                        MenuRow {
                             visible: AudioService.sources.length > 2
                             Layout.fillWidth: true
-                            implicitHeight: 28
-                            radius: Theme.radiusXs
-                            color: micExpandArea.containsMouse ? Theme.bgHover : "transparent"
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 8
-                                anchors.rightMargin: 8
-                                spacing: 8
-
-                                Image {
-                                    Layout.preferredWidth: 14
-                                    Layout.preferredHeight: 14
-                                    Layout.alignment: Qt.AlignVCenter
-                                    source: Theme.svgIcon("mic", Theme.accent)
-                                    sourceSize: Qt.size(28, 28)
-                                    smooth: true
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: AudioService.defaultSource
-                                        ? AudioService.nodeLabel(AudioService.defaultSource)
-                                        : "Input Device"
-                                    color: Theme.textPrimary
-                                    font.family: Theme.fontSans
-                                    font.pixelSize: Theme.fontSizeXs
-                                    font.weight: Font.Medium
-                                    elide: Text.ElideRight
-                                }
-
-                                Image {
-                                    Layout.preferredWidth: 13
-                                    Layout.preferredHeight: 13
-                                    Layout.alignment: Qt.AlignVCenter
-                                    source: Theme.svgIcon("chevron-down", Theme.textMuted)
-                                    sourceSize: Qt.size(26, 26)
-                                    smooth: true
-                                    rotation: root.micExpanded ? 180 : 0
-
-                                    Behavior on rotation {
-                                        NumberAnimation { duration: Theme.animFast }
-                                    }
-                                }
-                            }
-
-                            MouseArea {
-                                id: micExpandArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.micExpanded = !root.micExpanded
-                            }
+                            iconName: "mic"
+                            label: AudioService.defaultSource
+                                ? AudioService.nodeLabel(AudioService.defaultSource)
+                                : "Input Device"
+                            active: root.micExpanded
+                            elevated: true
+                            showChevron: true
+                            chevronIcon: "chevron-down"
+                            chevronRotation: root.micExpanded ? 180 : 0
+                            onClicked: root.micExpanded = !root.micExpanded
                         }
 
                         // Input Device Selector (always shown for 1-2 sources; expanded on click for >2)
@@ -326,58 +241,17 @@ PanelWindow {
                             Repeater {
                                 model: AudioService.sources
 
-                                delegate: Rectangle {
+                                delegate: MenuRow {
                                     id: sourceItem
                                     required property var modelData
                                     readonly property bool isDefault: AudioService.isDefaultSource(modelData)
 
                                     Layout.fillWidth: true
-                                    implicitHeight: 26
-                                    radius: Theme.radiusXs
-                                    color: isDefault
-                                        ? (sourceArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                                        : (sourceArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
-
-                                    Behavior on color {
-                                        ColorAnimation { duration: Theme.animFast }
-                                    }
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        spacing: 8
-
-                                        Image {
-                                            Layout.preferredWidth: 14
-                                            Layout.preferredHeight: 14
-                                            Layout.alignment: Qt.AlignVCenter
-                                            source: Theme.svgIcon(
-                                                AudioService.sourceDeviceIconName(sourceItem.modelData, sourceItem.isDefault),
-                                                sourceItem.isDefault ? Theme.accent : Theme.textMuted
-                                            )
-                                            sourceSize: Qt.size(28, 28)
-                                            smooth: true
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: AudioService.nodeLabel(sourceItem.modelData)
-                                            color: sourceItem.isDefault ? Theme.textPrimary : Theme.textSecondary
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeXs
-                                            font.weight: sourceItem.isDefault ? Font.Medium : Font.Normal
-                                            elide: Text.ElideRight
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: sourceArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: AudioService.setDefaultSource(sourceItem.modelData)
-                                    }
+                                    iconName: AudioService.sourceDeviceIconName(modelData, isDefault)
+                                    label: AudioService.nodeLabel(modelData)
+                                    active: isDefault
+                                    elevated: true
+                                    onClicked: AudioService.setDefaultSource(modelData)
                                 }
                             }
                         }
@@ -396,7 +270,7 @@ PanelWindow {
                     ColumnLayout {
                         visible: AudioService.appStreams.length > 0
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: Theme.spacingSm
 
                         SectionHeader {
                             title: "Applications"
@@ -420,11 +294,11 @@ PanelWindow {
                                 readonly property string sIcon: Theme.resolveAppIcon(AudioService.nodeIcon(modelData), "")
 
                                 Layout.fillWidth: true
-                                spacing: 4
+                                spacing: Theme.spacingXs
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 7
+                                    spacing: Theme.spacingSm
 
                                     Item {
                                         implicitWidth: 14
@@ -465,24 +339,24 @@ PanelWindow {
                                         text: streamRow.sMuted ? "Muted" : (streamRow.sPct + "%")
                                         color: Theme.textMuted
                                         font.family: Theme.fontMono
-                                        font.pixelSize: 10
+                                        font.pixelSize: Theme.fontSizeXs
                                     }
                                 }
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    spacing: Theme.spacingSm
 
-                                    IconToggleBtn {
+                                    IconButton {
                                         iconName: streamRow.sMuted ? "volume-mute" : "volume-medium"
-                                        active: false
                                         danger: streamRow.sMuted
-                                        size: 22
+                                        size: 24
                                         iconSize: 13
+                                        elevated: true
                                         onClicked: AudioService.toggleNodeMute(streamRow.modelData)
                                     }
 
-                                    SlimSlider {
+                                    Slider {
                                         Layout.fillWidth: true
                                         value: streamRow.sVol
                                         muted: streamRow.sMuted
@@ -506,12 +380,12 @@ PanelWindow {
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: Theme.spacingSm
 
                         GridLayout {
                             Layout.fillWidth: true
                             columns: 3
-                            columnSpacing: 6
+                            columnSpacing: Theme.spacingSm
 
                             QuickToggleTile {
                                 iconName: NetworkService.ethernetConnected ? "ethernet" : "network-off"
@@ -594,27 +468,28 @@ PanelWindow {
                         ColumnLayout {
                             visible: NetworkService.wifiEnabled && root.wifiExpanded
                             Layout.fillWidth: true
-                            spacing: 2
+                            spacing: Theme.spacingXs
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                Layout.leftMargin: 4
-                                Layout.rightMargin: 2
-                                spacing: 6
+                                Layout.leftMargin: Theme.spacingXs
+                                spacing: Theme.spacingSm
 
                                 Text {
                                     text: NetworkService.wifiScanning ? "Scanning\u2026" : "Wi-Fi Networks"
                                     color: Theme.textMuted
                                     font.family: Theme.fontMono
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontSizeXs
                                 }
 
                                 Item { Layout.fillWidth: true }
 
-                                IconToggleBtn {
+                                IconButton {
                                     iconName: "reload"
-                                    size: 22
+                                    size: 24
                                     iconSize: 12
+                                    elevated: true
+                                    tooltip: "Rescan Wi-Fi"
                                     onClicked: NetworkService.refreshWifiScan()
                                 }
 
@@ -628,7 +503,7 @@ PanelWindow {
                             Text {
                                 visible: !NetworkService.wifiScanning && NetworkService.wifiNetworks.length === 0
                                 Layout.fillWidth: true
-                                Layout.leftMargin: 6
+                                Layout.leftMargin: Theme.spacingSm
                                 text: "No networks found"
                                 color: Theme.textMuted
                                 font.family: Theme.fontSans
@@ -638,74 +513,23 @@ PanelWindow {
                             Repeater {
                                 model: NetworkService.wifiNetworks.slice(0, 5)
 
-                                delegate: Rectangle {
+                                delegate: MenuRow {
                                     id: wifiRow
                                     required property var modelData
 
                                     Layout.fillWidth: true
-                                    implicitHeight: 28
-                                    radius: Theme.radiusXs
-                                    color: wifiRow.modelData.inUse
-                                        ? Theme.accentSoft
-                                        : (wifiRowArea.containsMouse ? Theme.bgHover : "transparent")
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        spacing: 7
-
-                                        Image {
-                                            Layout.preferredWidth: 13
-                                            Layout.preferredHeight: 13
-                                            Layout.alignment: Qt.AlignVCenter
-                                            source: Theme.svgIcon(
-                                                wifiRow.modelData.inUse ? "check" : "wifi",
-                                                wifiRow.modelData.inUse ? Theme.accent : Theme.textMuted
-                                            )
-                                            sourceSize: Qt.size(26, 26)
-                                            smooth: true
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: wifiRow.modelData.ssid || ""
-                                            color: wifiRow.modelData.inUse ? Theme.textPrimary : Theme.textSecondary
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeXs
-                                            font.weight: wifiRow.modelData.inUse ? Font.Medium : Font.Normal
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Image {
-                                            visible: (wifiRow.modelData.security || "").length > 0 && !wifiRow.modelData.inUse
-                                            Layout.preferredWidth: 11
-                                            Layout.preferredHeight: 11
-                                            Layout.alignment: Qt.AlignVCenter
-                                            source: Theme.svgIcon("lock", Theme.textMuted)
-                                            sourceSize: Qt.size(22, 22)
-                                            smooth: true
-                                        }
-
-                                        Text {
-                                            text: wifiRow.modelData.signal + "%"
-                                            color: wifiRow.modelData.inUse ? Theme.accent : Theme.textMuted
-                                            font.family: Theme.fontMono
-                                            font.pixelSize: 10
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: wifiRowArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            if (wifiRow.modelData.inUse) {
-                                                NetworkService.disconnectWifi();
-                                            } else {
-                                                NetworkService.connectWifi(wifiRow.modelData.ssid);
-                                            }
+                                    iconName: modelData.inUse ? "check" : "wifi"
+                                    iconSize: 13
+                                    label: modelData.ssid || ""
+                                    trailingIconName: ((modelData.security || "").length > 0 && !modelData.inUse) ? "lock" : ""
+                                    trailingText: modelData.signal + "%"
+                                    active: !!modelData.inUse
+                                    elevated: true
+                                    onClicked: {
+                                        if (modelData.inUse) {
+                                            NetworkService.disconnectWifi();
+                                        } else {
+                                            NetworkService.connectWifi(modelData.ssid);
                                         }
                                     }
                                 }
@@ -716,19 +540,18 @@ PanelWindow {
                         ColumnLayout {
                             visible: NetworkService.bluetoothPowered && root.btExpanded
                             Layout.fillWidth: true
-                            spacing: 2
+                            spacing: Theme.spacingXs
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                Layout.leftMargin: 4
-                                Layout.rightMargin: 2
-                                spacing: 6
+                                Layout.leftMargin: Theme.spacingXs
+                                spacing: Theme.spacingSm
 
                                 Text {
                                     text: "Bluetooth Devices"
                                     color: Theme.textMuted
                                     font.family: Theme.fontMono
-                                    font.pixelSize: 10
+                                    font.pixelSize: Theme.fontSizeXs
                                 }
 
                                 Item { Layout.fillWidth: true }
@@ -743,7 +566,7 @@ PanelWindow {
                             Text {
                                 visible: NetworkService.bluetoothDevices.length === 0
                                 Layout.fillWidth: true
-                                Layout.leftMargin: 6
+                                Layout.leftMargin: Theme.spacingSm
                                 text: "No paired devices"
                                 color: Theme.textMuted
                                 font.family: Theme.fontSans
@@ -753,55 +576,22 @@ PanelWindow {
                             Repeater {
                                 model: NetworkService.bluetoothDevices.slice(0, 4)
 
-                                delegate: Rectangle {
+                                delegate: MenuRow {
                                     id: btRow
                                     required property var modelData
 
                                     Layout.fillWidth: true
-                                    implicitHeight: 28
-                                    radius: Theme.radiusXs
-                                    color: btArea.containsMouse ? Theme.bgHover : "transparent"
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        spacing: 8
-
-                                        Rectangle {
-                                            implicitWidth: 6
-                                            implicitHeight: 6
-                                            radius: 3
-                                            color: btRow.modelData.connected ? Theme.accent : Theme.textMuted
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: btRow.modelData.name || btRow.modelData.mac
-                                            color: btRow.modelData.connected ? Theme.textPrimary : Theme.textSecondary
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeXs
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Text {
-                                            text: btRow.modelData.connected ? "Connected" : "Connect"
-                                            color: btRow.modelData.connected ? Theme.accent : Theme.textMuted
-                                            font.family: Theme.fontMono
-                                            font.pixelSize: 10
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: btArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: NetworkService.toggleBluetoothDevice(
-                                            btRow.modelData.mac,
-                                            btRow.modelData.connected
-                                        )
-                                    }
+                                    indicatorType: "dot"
+                                    dotColor: modelData.connected ? Theme.accent : Theme.textMuted
+                                    label: modelData.name || modelData.mac
+                                    trailingText: modelData.connected ? "Connected" : "Connect"
+                                    trailingTextColor: modelData.connected ? Theme.accent : Theme.textMuted
+                                    active: !!modelData.connected
+                                    elevated: true
+                                    onClicked: NetworkService.toggleBluetoothDevice(
+                                        modelData.mac,
+                                        modelData.connected
+                                    )
                                 }
                             }
                         }
@@ -819,7 +609,7 @@ PanelWindow {
                     GridLayout {
                         Layout.fillWidth: true
                         columns: 2
-                        columnSpacing: 8
+                        columnSpacing: Theme.spacingSm
 
                         ShaderToggleBtn {
                             label: "sRGB"
@@ -839,7 +629,7 @@ PanelWindow {
     }
 
     // -------------------------------------------------------------------------
-    // Inline Clean Components
+    // Inline Drawer-Specific Components
     // -------------------------------------------------------------------------
     component SectionHeader: RowLayout {
         property string title: ""
@@ -866,106 +656,6 @@ PanelWindow {
         }
     }
 
-    component IconToggleBtn: Rectangle {
-        id: itb
-        property string iconName: ""
-        property bool active: false
-        property bool danger: false
-        property int size: 28
-        property int iconSize: 15
-        signal clicked()
-
-        implicitWidth: size
-        implicitHeight: size
-        radius: Theme.radiusXs
-        color: itbArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface
-
-        Behavior on color {
-            ColorAnimation { duration: Theme.animFast }
-        }
-
-        Image {
-            anchors.centerIn: parent
-            source: Theme.svgIcon(
-                itb.iconName,
-                itb.danger
-                    ? Theme.danger
-                    : (itb.active ? Theme.accent : (itbArea.containsMouse ? Theme.textPrimary : Theme.textSecondary))
-            )
-            width: itb.iconSize
-            height: itb.iconSize
-            sourceSize: Qt.size(itb.iconSize * 2, itb.iconSize * 2)
-            smooth: true
-        }
-
-        MouseArea {
-            id: itbArea
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: itb.clicked()
-        }
-    }
-
-    component SlimSlider: Item {
-        id: sl
-        property real value: 0.0
-        property bool muted: false
-        property int trackHeight: 5
-        signal seekValue(real val)
-        signal wheelStep(real delta)
-
-        readonly property real clamped: Math.max(0.0, Math.min(1.0, isFinite(value) ? value : 0.0))
-
-        implicitHeight: 18
-
-        Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            height: sl.trackHeight
-            radius: sl.trackHeight / 2
-            color: Theme.bgActive
-
-            Rectangle {
-                width: parent.width * sl.clamped
-                height: parent.height
-                radius: parent.radius
-                color: sl.muted ? Theme.textMuted : Theme.accent
-            }
-        }
-
-        Rectangle {
-            visible: slArea.containsMouse || slArea.pressed
-            x: Math.max(0, Math.min(parent.width - width, parent.width * sl.clamped - width / 2))
-            anchors.verticalCenter: parent.verticalCenter
-            width: 11
-            height: 11
-            radius: 6
-            color: Theme.textPrimary
-        }
-
-        MouseArea {
-            id: slArea
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-
-            function apply(mx) {
-                if (width <= 0)
-                    return;
-                sl.seekValue(Math.max(0.0, Math.min(1.0, mx / width)));
-            }
-
-            onPressed: mouse => apply(mouse.x)
-            onPositionChanged: mouse => {
-                if (pressed)
-                    apply(mouse.x);
-            }
-            onWheel: wheel => sl.wheelStep(wheel.angleDelta.y > 0 ? 0.05 : -0.05)
-        }
-    }
-
     component QuickToggleTile: Rectangle {
         id: qt
         property string iconName: ""
@@ -978,12 +668,12 @@ PanelWindow {
         signal clicked()
 
         Layout.fillWidth: true
-        implicitHeight: 60
+        implicitHeight: 66
         radius: Theme.radiusSm
         opacity: busy ? 0.65 : 1.0
         color: active
-            ? (qtArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-            : (qtArea.containsMouse ? Theme.bgElevatedHover : Theme.bgElevated)
+            ? (qtArea.containsPress ? Theme.accentSoftPressed : (qtArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+            : (qtArea.containsPress ? Theme.bgInteractivePressed : (qtArea.containsMouse ? Theme.bgInteractiveHover : Theme.bgInteractive))
 
         Behavior on color {
             ColorAnimation { duration: Theme.animFast }
@@ -1000,12 +690,12 @@ PanelWindow {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 9
-            spacing: 4
+            anchors.margins: Theme.spacingSm
+            spacing: Theme.spacingXs
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 4
+                spacing: Theme.spacingXs
 
                 Image {
                     Layout.preferredWidth: 15
@@ -1059,7 +749,7 @@ PanelWindow {
                     text: qt.subtitle
                     color: qt.active ? Theme.accent : Theme.textMuted
                     font.family: Theme.fontSans
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontSizeXs
                     elide: Text.ElideRight
                 }
             }
@@ -1072,11 +762,13 @@ PanelWindow {
         property bool busy: false
         signal clicked()
 
-        implicitWidth: rpbRow.implicitWidth + 12
-        implicitHeight: 22
+        implicitWidth: rpbRow.implicitWidth + Theme.spacingMd
+        implicitHeight: 24
         radius: Theme.radiusXs
         opacity: busy ? 0.55 : 1.0
-        color: rpbArea.containsMouse ? Theme.dangerSoftOpaque : Theme.bgElevated
+        color: rpbArea.containsPress
+            ? Theme.dangerSoftPressed
+            : (rpbArea.containsMouse ? Theme.dangerSoftHover : Theme.bgInteractive)
 
         Behavior on color {
             ColorAnimation { duration: Theme.animFast }
@@ -1085,13 +777,13 @@ PanelWindow {
         Row {
             id: rpbRow
             anchors.centerIn: parent
-            spacing: 4
+            spacing: Theme.spacingXs
 
             Image {
                 anchors.verticalCenter: parent.verticalCenter
                 source: Theme.svgIcon(
                     "power",
-                    rpbArea.containsMouse ? Theme.danger : Theme.textSecondary
+                    (rpbArea.containsMouse || rpbArea.containsPress) ? Theme.danger : Theme.textSecondary
                 )
                 width: 11
                 height: 11
@@ -1102,9 +794,9 @@ PanelWindow {
             Text {
                 anchors.verticalCenter: parent.verticalCenter
                 text: rpb.label
-                color: rpbArea.containsMouse ? Theme.danger : Theme.textSecondary
+                color: (rpbArea.containsMouse || rpbArea.containsPress) ? Theme.danger : Theme.textSecondary
                 font.family: Theme.fontSans
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontSizeXs
                 font.weight: Font.Medium
             }
         }
@@ -1129,8 +821,8 @@ PanelWindow {
         implicitHeight: 32
         radius: Theme.radiusSm
         color: active
-            ? (stbArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-            : (stbArea.containsMouse ? Theme.bgElevatedHover : Theme.bgElevated)
+            ? (stbArea.containsPress ? Theme.accentSoftPressed : (stbArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+            : (stbArea.containsPress ? Theme.bgInteractivePressed : (stbArea.containsMouse ? Theme.bgInteractiveHover : Theme.bgInteractive))
 
         Behavior on color {
             ColorAnimation { duration: Theme.animFast }
@@ -1138,7 +830,7 @@ PanelWindow {
 
         Row {
             anchors.centerIn: parent
-            spacing: 6
+            spacing: Theme.spacingSm - 2
 
             Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
@@ -1153,7 +845,7 @@ PanelWindow {
                 text: stb.label
                 color: stb.active
                     ? Theme.accent
-                    : (stbArea.containsMouse ? Theme.textPrimary : Theme.textSecondary)
+                    : ((stbArea.containsMouse || stbArea.containsPress) ? Theme.textPrimary : Theme.textSecondary)
                 font.family: Theme.fontSans
                 font.pixelSize: Theme.fontSizeSm
                 font.weight: Font.Medium

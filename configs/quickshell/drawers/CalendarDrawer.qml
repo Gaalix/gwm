@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Layouts
 
 import "../theme"
+import "../components"
 
 PanelWindow {
     id: root
@@ -15,7 +16,7 @@ PanelWindow {
     property int calYear: nowDate.getFullYear()
     property int calMonth: nowDate.getMonth() // 0..11
 
-    visible: open && Quickshell.screens.length > 0
+    visible: drawerCard.effectivelyVisible && Quickshell.screens.length > 0
     color: "transparent"
 
     anchors {
@@ -27,7 +28,7 @@ PanelWindow {
 
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: root.open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-calendar-drawer"
 
     onOpenChanged: {
@@ -105,65 +106,86 @@ PanelWindow {
     FocusScope {
         id: drawerFocus
         anchors.fill: parent
-        focus: root.visible
+        focus: root.open
         Keys.onEscapePressed: root.closeRequested()
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.open
             onClicked: root.closeRequested()
         }
 
         // Top-right Compact Calendar Popover anchored directly under the Clock
-        Rectangle {
+        DrawerSurface {
+            id: drawerCard
+            shown: root.open
+            cardPadding: Theme.spacingMd
+
             anchors.top: parent.top
-            anchors.topMargin: Theme.barHeight + 8
+            anchors.topMargin: Theme.barHeight + Theme.spacingSm
             anchors.right: parent.right
             anchors.rightMargin: 10
             width: Math.min(284, parent.width - 20)
-            height: Math.ceil(calCol.implicitHeight) + 28
-            radius: Theme.radiusLg
-            color: Theme.bgSurface
-            border.width: Theme.borderWidth
-            border.color: Theme.borderDefault
-
-            MouseArea {
-                anchors.fill: parent
-                onClicked: mouse => mouse.accepted = true
-            }
+            height: Math.ceil(calCol.implicitHeight) + drawerCard.cardPadding * 2
 
             ColumnLayout {
                 id: calCol
                 anchors.fill: parent
-                anchors.margins: 14
-                spacing: 10
+                spacing: Theme.spacingSm + 2
 
                 // Month Year + < > arrows
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 4
+                    spacing: Theme.spacingXs
 
-                    Text {
+                    Rectangle {
                         Layout.fillWidth: true
-                        text: root.monthLabel
-                        color: Theme.textPrimary
-                        font.family: Theme.fontDisplay
-                        font.pixelSize: Theme.fontSizeMd
-                        font.weight: Font.DemiBold
+                        implicitHeight: 24
+                        radius: Theme.radiusXs
+                        color: monthArea.containsPress
+                            ? Theme.bgInteractivePressed
+                            : (monthArea.containsMouse ? Theme.bgElevatedHover : "transparent")
+
+                        Behavior on color {
+                            ColorAnimation { duration: Theme.animFast }
+                        }
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.spacingXs
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.spacingXs
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.monthLabel
+                            color: Theme.textPrimary
+                            font.family: Theme.fontDisplay
+                            font.pixelSize: Theme.fontSizeMd
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                        }
 
                         MouseArea {
+                            id: monthArea
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.jumpToday()
                         }
                     }
 
-                    NavBtn {
+                    IconButton {
                         iconName: "chevron-left"
+                        size: 24
+                        iconSize: 14
+                        elevated: true
                         onClicked: root.stepMonth(-1)
                     }
 
-                    NavBtn {
+                    IconButton {
                         iconName: "chevron-right"
+                        size: 24
+                        iconSize: 14
+                        elevated: true
                         onClicked: root.stepMonth(1)
                     }
                 }
@@ -189,7 +211,7 @@ PanelWindow {
                             text: modelData
                             color: Theme.textMuted
                             font.family: Theme.fontMono
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontSizeXs
                             font.weight: Font.Medium
                             horizontalAlignment: Text.AlignHCenter
                         }
@@ -220,7 +242,7 @@ PanelWindow {
                                 radius: 14
                                 color: cellWrap.modelData.isToday
                                     ? Theme.accent
-                                    : (cellHover.containsMouse && cellWrap.modelData.inMonth ? Theme.bgSurfaceHover : Theme.bgSurface)
+                                    : (cellHover.containsMouse && cellWrap.modelData.inMonth ? Theme.bgElevatedHover : "transparent")
 
                                 Behavior on color {
                                     ColorAnimation { duration: Theme.animFast }
@@ -248,41 +270,6 @@ PanelWindow {
                     }
                 }
             }
-        }
-    }
-
-    component NavBtn: Rectangle {
-        id: nb
-        property string iconName: ""
-        signal clicked()
-
-        implicitWidth: 24
-        implicitHeight: 24
-        radius: Theme.radiusXs
-        color: nbArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface
-
-        Behavior on color {
-            ColorAnimation { duration: Theme.animFast }
-        }
-
-        Image {
-            anchors.centerIn: parent
-            source: Theme.svgIcon(
-                nb.iconName,
-                nbArea.containsMouse ? Theme.textPrimary : Theme.textSecondary
-            )
-            width: 14
-            height: 14
-            sourceSize: Qt.size(28, 28)
-            smooth: true
-        }
-
-        MouseArea {
-            id: nbArea
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: nb.clicked()
         }
     }
 }

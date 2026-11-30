@@ -1,19 +1,19 @@
 import Quickshell
-import Quickshell.Services.Notifications
 import Quickshell.Wayland
-import Quickshell.Widgets
 import QtQuick
-import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 PanelWindow {
     id: root
 
     property var contextToastId: null
+    property var entryCache: ({})
+    property int syncTick: 0
 
-    visible: NotificationService.activeToasts.length > 0 && Quickshell.screens.length > 0
+    visible: (toastModel.count > 0 || NotificationService.activeToasts.length > 0) && Quickshell.screens.length > 0
     color: "transparent"
 
     anchors {
@@ -22,11 +22,11 @@ PanelWindow {
     }
 
     margins {
-        top: Theme.barHeight + 10
-        right: 12
+        top: Theme.barHeight + Theme.spacingSm + 2
+        right: Theme.spacingMd
     }
 
-    implicitWidth: 344
+    implicitWidth: 352
     implicitHeight: Math.max(1, Math.ceil(toastColumn.implicitHeight) + 2)
 
     exclusionMode: ExclusionMode.Ignore
@@ -34,18 +34,105 @@ PanelWindow {
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-notifications"
 
-    function resolveToastIcon(entry) {
-        if (!entry)
-            return "";
-        const raw = entry.appIcon || "";
-        if (raw.length > 0) {
-            if (raw.startsWith("file://") || raw.startsWith("image://") || raw.startsWith("/"))
-                return raw;
-            const resolved = Quickshell.iconPath(raw, true);
-            if (resolved && resolved.length > 0)
-                return resolved;
+    ListModel {
+        id: toastModel
+    }
+
+    function findModelIndex(key) {
+        for (let i = 0; i < toastModel.count; i++) {
+            if (toastModel.get(i).toastKey === key)
+                return i;
         }
-        return Theme.resolveAppIcon(entry.desktopEntry || entry.appName || "", "");
+        return -1;
+    }
+
+    function entryForKey(key, _tick) {
+        void _tick;
+        const active = NotificationService.activeToasts;
+        for (let i = 0; i < active.length; i++) {
+            if (active[i] && String(active[i].id) === key)
+                return active[i];
+        }
+        return entryCache[key] || null;
+    }
+
+    function syncToasts() {
+        const active = NotificationService.activeToasts || [];
+        const activeSet = ({});
+        const nextCache = Object.assign({}, entryCache);
+
+        for (let i = 0; i < active.length; i++) {
+            const entry = active[i];
+            if (!entry)
+                continue;
+            const key = String(entry.id);
+            activeSet[key] = entry;
+            nextCache[key] = entry;
+        }
+        entryCache = nextCache;
+
+        // Mark toasts that left NotificationService.activeToasts as exiting so they animate out smoothly.
+        for (let i = 0; i < toastModel.count; i++) {
+            const row = toastModel.get(i);
+            if (!activeSet[row.toastKey] && !row.exiting)
+                toastModel.setProperty(i, "exiting", true);
+        }
+
+        // Insert new toasts and reconcile order among active toasts without destroying existing delegates.
+        let activeSlot = 0;
+        for (let i = 0; i < active.length; i++) {
+            const entry = active[i];
+            if (!entry)
+                continue;
+            const key = String(entry.id);
+            const curIdx = findModelIndex(key);
+
+            let targetIdx = 0;
+            let seenNonExiting = 0;
+            while (targetIdx < toastModel.count) {
+                if (!toastModel.get(targetIdx).exiting) {
+                    if (seenNonExiting === activeSlot)
+                        break;
+                    seenNonExiting++;
+                }
+                targetIdx++;
+            }
+
+            if (curIdx === -1) {
+                toastModel.insert(targetIdx, { toastKey: key, exiting: false });
+            } else {
+                if (toastModel.get(curIdx).exiting)
+                    toastModel.setProperty(curIdx, "exiting", false);
+                if (curIdx !== targetIdx && targetIdx <= toastModel.count) {
+                    const dest = curIdx < targetIdx ? targetIdx - 1 : targetIdx;
+                    if (dest !== curIdx && dest >= 0 && dest < toastModel.count)
+                        toastModel.move(curIdx, dest, 1);
+                }
+            }
+            activeSlot++;
+        }
+
+        if (contextToastId !== null && !activeSet[String(contextToastId)])
+            contextToastId = null;
+
+        syncTick = syncTick + 1;
+    }
+
+    function finalizeExit(key) {
+        const idx = findModelIndex(key);
+        if (idx !== -1 && toastModel.get(idx).exiting)
+            toastModel.remove(idx, 1);
+
+        const active = NotificationService.activeToasts || [];
+        for (let i = 0; i < active.length; i++) {
+            if (active[i] && String(active[i].id) === key)
+                return;
+        }
+        if (entryCache[key] !== undefined) {
+            const nextCache = Object.assign({}, entryCache);
+            delete nextCache[key];
+            entryCache = nextCache;
+        }
     }
 
     function focusToastSourceApp(entry) {
@@ -71,337 +158,167 @@ PanelWindow {
         }
     }
 
+    Connections {
+        target: NotificationService
+        function onActiveToastsChanged() {
+            root.syncToasts();
+        }
+    }
+
+    Component.onCompleted: syncToasts()
+
     Column {
         id: toastColumn
         width: parent.width
-        spacing: 8
+        spacing: Theme.spacingSm
+
+        move: Transition {
+            NumberAnimation {
+                properties: "y"
+                duration: Theme.animSwitcher
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Repeater {
-            model: NotificationService.activeToasts
+            model: toastModel
 
-            delegate: Rectangle {
-                id: toastCard
-                required property var modelData
+            delegate: Item {
+                id: toastWrap
+                required property string toastKey
+                required property bool exiting
 
-                readonly property bool isCritical: modelData.urgency === NotificationUrgency.Critical
-                readonly property bool showContextStrip: root.contextToastId === modelData.id
-                readonly property string iconSrc: root.resolveToastIcon(modelData)
+                readonly property var entry: root.entryForKey(toastKey, root.syncTick)
+                property var rawToastId: null
+                property bool entered: false
+                readonly property bool shown: entered && !exiting
 
                 width: toastColumn.width
-                implicitHeight: cardInner.implicitHeight + 22
-                radius: Theme.radiusLg - 2
-                color: Theme.bgSurface
-                border.width: Theme.borderWidth
-                border.color: isCritical ? Theme.danger : Theme.borderDefault
+                implicitHeight: toastCard.implicitHeight
+                height: toastCard.implicitHeight
+                opacity: shown ? 1.0 : 0.0
+
+                Behavior on opacity {
+                    NumberAnimation {
+                        duration: Theme.animSwitcher
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
+                transform: Translate {
+                    x: toastWrap.shown ? 0 : 12
+
+                    Behavior on x {
+                        NumberAnimation {
+                            duration: Theme.animSwitcher
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                }
+
+                onEntryChanged: {
+                    if (entry)
+                        rawToastId = entry.id;
+                }
+
+                onExitingChanged: {
+                    if (exiting) {
+                        if (toastHover.hovered && rawToastId !== null)
+                            NotificationService.setToastHovered(rawToastId, false);
+                        exitTimer.restart();
+                    } else {
+                        exitTimer.stop();
+                    }
+                }
+
+                Timer {
+                    id: enterTimer
+                    interval: 1
+                    running: true
+                    repeat: false
+                    onTriggered: toastWrap.entered = true
+                }
+
+                Timer {
+                    id: exitTimer
+                    interval: Theme.animSwitcher + 10
+                    repeat: false
+                    onTriggered: {
+                        if (toastWrap.exiting)
+                            root.finalizeExit(toastWrap.toastKey);
+                    }
+                }
 
                 HoverHandler {
                     id: toastHover
-                    onHoveredChanged: NotificationService.setToastHovered(toastCard.modelData.id, hovered)
+                    enabled: !toastWrap.exiting
+                    onHoveredChanged: {
+                        const targetId = toastWrap.entry ? toastWrap.entry.id : toastWrap.rawToastId;
+                        if (targetId !== null)
+                            NotificationService.setToastHovered(targetId, hovered);
+                    }
+                }
+
+                Component.onCompleted: {
+                    if (entry)
+                        rawToastId = entry.id;
                 }
 
                 Component.onDestruction: {
-                    if (toastHover.hovered)
-                        NotificationService.setToastHovered(toastCard.modelData.id, false);
+                    if (toastHover.hovered && rawToastId !== null)
+                        NotificationService.setToastHovered(rawToastId, false);
                 }
 
-                // Subtle left urgency accent bar
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.topMargin: 10
-                    anchors.bottomMargin: 10
-                    anchors.leftMargin: 3
-                    width: 2
-                    radius: 1
-                    color: toastCard.isCritical ? Theme.danger : Theme.accent
-                }
+                NotificationCard {
+                    id: toastCard
+                    width: toastWrap.width
+                    entry: toastWrap.entry
+                    isToast: true
+                    interactive: !toastWrap.exiting
+                    manageContextStrip: false
+                    contextStripOpen: toastWrap.entry !== null && root.contextToastId === toastWrap.entry.id
 
-                MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-
-                    onClicked: mouse => {
-                        if (mouse.button === Qt.RightButton) {
-                            root.contextToastId = toastCard.showContextStrip ? null : toastCard.modelData.id;
+                    onClicked: {
+                        if (!toastWrap.entry)
+                            return;
+                        if (contextStripOpen) {
+                            root.contextToastId = null;
                         } else {
-                            if (toastCard.showContextStrip) {
-                                root.contextToastId = null;
-                            } else {
-                                root.focusToastSourceApp(toastCard.modelData);
-                                NotificationService.dismissToast(toastCard.modelData.id);
-                            }
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    id: cardInner
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 12
-                    anchors.topMargin: 11
-                    anchors.bottomMargin: 11
-                    spacing: 6
-
-                    // Header
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 7
-
-                        Item {
-                            implicitWidth: 16
-                            implicitHeight: 16
-
-                            IconImage {
-                                id: tIcon
-                                anchors.fill: parent
-                                implicitSize: 16
-                                source: toastCard.iconSrc
-                                mipmap: true
-                                asynchronous: true
-                                visible: toastCard.iconSrc.length > 0 && status === Image.Ready
-                            }
-
-                            Image {
-                                visible: !tIcon.visible
-                                anchors.centerIn: parent
-                                source: Theme.svgIcon("bell", toastCard.isCritical ? Theme.danger : Theme.textSecondary)
-                                width: 13
-                                height: 13
-                                sourceSize: Qt.size(26, 26)
-                                smooth: true
-                            }
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: toastCard.modelData.appName || "Notification"
-                            color: toastCard.isCritical ? Theme.danger : Theme.textSecondary
-                            font.family: Theme.fontSans
-                            font.pixelSize: Theme.fontSizeXs
-                            font.weight: Font.Medium
-                            elide: Text.ElideRight
-                        }
-
-                        Text {
-                            text: NotificationService.formatRelativeTime(toastCard.modelData.timestamp, NotificationService.timeTick)
-                            color: Theme.textMuted
-                            font.family: Theme.fontMono
-                            font.pixelSize: 10
-                        }
-
-                        Rectangle {
-                            implicitWidth: 20
-                            implicitHeight: 20
-                            radius: 5
-                            opacity: toastHover.hovered || closeToastArea.containsMouse ? 1.0 : 0.0
-                            color: closeToastArea.containsMouse ? Theme.bgActive : "transparent"
-
-                            Behavior on opacity {
-                                NumberAnimation { duration: Theme.animFast }
-                            }
-
-                            Image {
-                                anchors.centerIn: parent
-                                source: Theme.svgIcon(
-                                    "close",
-                                    closeToastArea.containsMouse ? Theme.textPrimary : Theme.textMuted
-                                )
-                                width: 11
-                                height: 11
-                                sourceSize: Qt.size(22, 22)
-                                smooth: true
-                            }
-
-                            MouseArea {
-                                id: closeToastArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: mouse => {
-                                    mouse.accepted = true;
-                                    if (root.contextToastId === toastCard.modelData.id)
-                                        root.contextToastId = null;
-                                    NotificationService.dismissToast(toastCard.modelData.id);
-                                }
-                            }
+                            root.focusToastSourceApp(toastWrap.entry);
+                            NotificationService.dismissToast(toastWrap.entry.id);
                         }
                     }
 
-                    // Body + Optional Preview Image
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 2
-
-                            Text {
-                                Layout.fillWidth: true
-                                visible: (toastCard.modelData.summary || "").length > 0
-                                text: toastCard.modelData.summary || ""
-                                color: Theme.textPrimary
-                                font.family: Theme.fontSans
-                                font.pixelSize: Theme.fontSizeMd
-                                font.weight: Font.DemiBold
-                                wrapMode: Text.WordWrap
-                                maximumLineCount: 2
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                visible: (toastCard.modelData.body || "").length > 0
-                                text: toastCard.modelData.body || ""
-                                color: Theme.textSecondary
-                                font.family: Theme.fontSans
-                                font.pixelSize: Theme.fontSizeSm
-                                wrapMode: Text.WordWrap
-                                maximumLineCount: 3
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        ClippingRectangle {
-                            visible: (toastCard.modelData.image || "").length > 0
-                            implicitWidth: 48
-                            implicitHeight: 48
-                            radius: Theme.radiusXs
-                            color: Theme.bgElevated
-
-                            Image {
-                                anchors.fill: parent
-                                source: toastCard.modelData.image || ""
-                                fillMode: Image.PreserveAspectCrop
-                                asynchronous: true
-                            }
-                        }
+                    onRightClicked: {
+                        if (!toastWrap.entry)
+                            return;
+                        root.contextToastId = contextStripOpen ? null : toastWrap.entry.id;
                     }
 
-                    // Notification Actions
-                    Flow {
-                        visible: !toastCard.showContextStrip && toastCard.modelData.actions && toastCard.modelData.actions.length > 0
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        Repeater {
-                            model: toastCard.modelData.actions || []
-
-                            delegate: Rectangle {
-                                id: toastActBtn
-                                required property var modelData
-                                height: 24
-                                width: toastActLbl.implicitWidth + 16
-                                radius: Theme.radiusXs
-                                color: toastActArea.containsMouse ? Theme.accentSoft : Theme.bgElevated
-
-                                Text {
-                                    id: toastActLbl
-                                    anchors.centerIn: parent
-                                    text: toastActBtn.modelData.text || "Open"
-                                    color: toastActArea.containsMouse ? Theme.accent : Theme.textPrimary
-                                    font.family: Theme.fontSans
-                                    font.pixelSize: Theme.fontSizeXs
-                                    font.weight: Font.Medium
-                                }
-
-                                MouseArea {
-                                    id: toastActArea
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: mouse => {
-                                        mouse.accepted = true;
-                                        NotificationService.invokeAction(toastCard.modelData, toastActBtn.modelData);
-                                    }
-                                }
-                            }
-                        }
+                    onDismissClicked: {
+                        if (!toastWrap.entry)
+                            return;
+                        if (root.contextToastId === toastWrap.entry.id)
+                            root.contextToastId = null;
+                        NotificationService.dismissToast(toastWrap.entry.id);
                     }
 
-                    // Right-Click Inline Mute / Dismiss Strip
-                    RowLayout {
-                        visible: toastCard.showContextStrip
-                        Layout.fillWidth: true
-                        Layout.topMargin: 2
-                        spacing: 6
+                    onDismissEntryClicked: {
+                        if (!toastWrap.entry)
+                            return;
+                        root.contextToastId = null;
+                        NotificationService.dismissEntry(toastWrap.entry);
+                    }
 
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: 28
-                            radius: Theme.radiusXs
-                            color: muteAppArea.containsMouse ? Theme.withAlpha(Theme.warning, 0.16) : Theme.bgElevated
+                    onActionClicked: action => {
+                        if (!toastWrap.entry)
+                            return;
+                        NotificationService.invokeAction(toastWrap.entry, action);
+                    }
 
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 6
-
-                                Image {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    source: Theme.svgIcon(
-                                        "bell-off",
-                                        muteAppArea.containsMouse ? Theme.warning : Theme.textSecondary
-                                    )
-                                    width: 12
-                                    height: 12
-                                    sourceSize: Qt.size(24, 24)
-                                    smooth: true
-                                }
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: "Mute " + (toastCard.modelData.appName || "App")
-                                    color: muteAppArea.containsMouse ? Theme.warning : Theme.textPrimary
-                                    font.family: Theme.fontSans
-                                    font.pixelSize: Theme.fontSizeXs
-                                    font.weight: Font.Medium
-                                }
-                            }
-
-                            MouseArea {
-                                id: muteAppArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: mouse => {
-                                    mouse.accepted = true;
-                                    root.contextToastId = null;
-                                    NotificationService.muteApp(toastCard.modelData.appName);
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            implicitWidth: 74
-                            implicitHeight: 28
-                            radius: Theme.radiusXs
-                            color: dismissCtxArea.containsMouse ? Theme.dangerSoft : Theme.bgElevated
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: "Dismiss"
-                                color: dismissCtxArea.containsMouse ? Theme.danger : Theme.textSecondary
-                                font.family: Theme.fontSans
-                                font.pixelSize: Theme.fontSizeXs
-                                font.weight: Font.Medium
-                            }
-
-                            MouseArea {
-                                id: dismissCtxArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: mouse => {
-                                    mouse.accepted = true;
-                                    root.contextToastId = null;
-                                    NotificationService.dismissEntry(toastCard.modelData);
-                                }
-                            }
-                        }
+                    onMuteAppClicked: appName => {
+                        root.contextToastId = null;
+                        NotificationService.muteApp(toastWrap.entry ? toastWrap.entry.appName : appName);
                     }
                 }
             }

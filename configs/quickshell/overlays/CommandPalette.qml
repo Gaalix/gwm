@@ -6,6 +6,7 @@ import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 PanelWindow {
     id: root
@@ -959,7 +960,7 @@ PanelWindow {
         height: Math.min(460, searchBarHeight + (hasBody ? (listContainer.preferredHeight + 1) : 0))
         readonly property bool hasBody: root.results.length > 0 || root.query.length > 0 || root.effectiveMode === "clipboard"
         radius: Theme.radiusLg
-        color: Theme.bgSurface
+        color: Theme.bgElevated
         border.width: Theme.borderWidth
         border.color: Theme.borderDefault
         clip: true
@@ -1080,10 +1081,16 @@ PanelWindow {
                     // Subtle Mode Label ONLY when in a non-default mode
                     Rectangle {
                         visible: root.modeLabel.length > 0
-                        Layout.preferredHeight: 22
+                        Layout.preferredHeight: 24
                         Layout.preferredWidth: modeChipText.implicitWidth + 14
                         radius: Theme.radiusXs
-                        color: Theme.accentSoft
+                        color: modeChipMouse.containsPress
+                            ? Theme.accentSoftPressed
+                            : (modeChipMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoft)
+
+                        Behavior on color {
+                            ColorAnimation { duration: Theme.animFast }
+                        }
 
                         Text {
                             id: modeChipText
@@ -1096,39 +1103,25 @@ PanelWindow {
                         }
 
                         MouseArea {
+                            id: modeChipMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.setModeTab("all")
                         }
                     }
 
-                    // Quiet Clear Button
-                    Rectangle {
+                    // Quiet Clear Button (>=24px hit area)
+                    IconButton {
                         visible: root.query.length > 0
-                        Layout.preferredWidth: 22
-                        Layout.preferredHeight: 22
-                        radius: Theme.radiusXs
-                        color: clearMouse.containsMouse ? Theme.bgHover : "transparent"
-
-                        Image {
-                            anchors.centerIn: parent
-                            width: 13
-                            height: 13
-                            source: Theme.svgIcon("close", clearMouse.containsMouse ? Theme.textPrimary : Theme.textMuted)
-                            sourceSize: Qt.size(26, 26)
-                            smooth: true
-                        }
-
-                        MouseArea {
-                            id: clearMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                root.query = "";
-                                root.selectedIndex = 0;
-                                searchInput.forceActiveFocus();
-                            }
+                        iconName: "close"
+                        size: 24
+                        iconSize: 13
+                        elevated: true
+                        onClicked: {
+                            root.query = "";
+                            root.selectedIndex = 0;
+                            searchInput.forceActiveFocus();
                         }
                     }
                 }
@@ -1190,12 +1183,20 @@ PanelWindow {
                         height: isCalcRow ? 62 : 42
                         radius: Theme.radiusSm
                         color: isConfirming
-                            ? Theme.dangerSoft
-                            : (isSelected
-                                ? Qt.rgba(1.0, 1.0, 1.0, 0.07)
-                                : (rowMouse.containsMouse ? Theme.bgHover : "transparent"))
+                            ? (rowMouse.containsPress
+                                ? Theme.dangerSoftPressed
+                                : (rowMouse.containsMouse ? Theme.dangerSoftHover : Theme.dangerSoft))
+                            : (rowMouse.containsPress
+                                ? Theme.bgPressed
+                                : (isSelected
+                                    ? Theme.bgElevatedHover
+                                    : (rowMouse.containsMouse ? Theme.bgHover : "transparent")))
                         border.width: isConfirming ? Theme.borderWidth : 0
                         border.color: isConfirming ? Theme.withAlpha(Theme.danger, 0.45) : "transparent"
+
+                        Behavior on color {
+                            ColorAnimation { duration: Theme.animFast }
+                        }
 
                         // Sleek 2px #5E9EFF left accent bar on active row
                         Rectangle {
@@ -1248,7 +1249,7 @@ PanelWindow {
                                     anchors.fill: parent
                                     visible: row.isClipRow && row.modelData.isImage
                                     radius: Theme.radiusXs
-                                    color: Theme.bgElevated
+                                    color: Theme.bgInteractive
                                     clip: true
 
                                     Image {
@@ -1322,7 +1323,7 @@ PanelWindow {
                                         anchors.centerIn: parent
                                         text: row.modelData.fallbackInitial || ""
                                         font.family: Theme.fontDisplay
-                                        font.pixelSize: 11
+                                        font.pixelSize: Theme.fontSizeXs
                                         font.weight: Font.DemiBold
                                         color: row.isSelected ? Theme.accent : Theme.textSecondary
                                     }
@@ -1361,71 +1362,34 @@ PanelWindow {
                             }
 
                             // Subtle Pin / Unpin Button for App Entries
-                            Rectangle {
-                                visible: row.isAppRow && (row.isPinned || row.isSelected || rowMouse.containsMouse || pinMouse.containsMouse)
-                                Layout.preferredWidth: 24
-                                Layout.preferredHeight: 24
-                                radius: Theme.radiusXs
-                                color: pinMouse.containsMouse
-                                    ? (row.isPinned ? Theme.accentSoft : Theme.bgHover)
-                                    : "transparent"
-
-                                Image {
-                                    anchors.centerIn: parent
-                                    width: 13
-                                    height: 13
-                                    source: Theme.svgIcon(
-                                        "pin",
-                                        row.isPinned
-                                            ? Theme.accent
-                                            : (pinMouse.containsMouse ? Theme.textPrimary : Theme.textMuted)
-                                    )
-                                    sourceSize: Qt.size(26, 26)
-                                    smooth: true
-                                }
-
-                                MouseArea {
-                                    id: pinMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: mouse => {
-                                        mouse.accepted = true;
-                                        if (row.modelData && row.modelData.appId) {
-                                            PinnedAppsService.togglePin(row.modelData.appId);
-                                            searchInput.forceActiveFocus();
-                                        }
+                            IconButton {
+                                id: pinBtn
+                                visible: row.isAppRow && (row.isPinned || row.isSelected || rowMouse.containsMouse || hovered)
+                                iconName: "pin"
+                                size: 24
+                                iconSize: 13
+                                active: row.isPinned
+                                elevated: true
+                                onClicked: {
+                                    if (row.modelData && row.modelData.appId) {
+                                        PinnedAppsService.togglePin(row.modelData.appId);
+                                        searchInput.forceActiveFocus();
                                     }
                                 }
                             }
 
                             // Hover / Selection Delete Icon for Clipboard Entries
-                            Rectangle {
-                                visible: row.isClipRow && (row.isSelected || rowMouse.containsMouse || delMouse.containsMouse)
-                                Layout.preferredWidth: 24
-                                Layout.preferredHeight: 24
-                                radius: Theme.radiusXs
-                                color: delMouse.containsMouse ? Theme.dangerSoft : "transparent"
-
-                                Image {
-                                    anchors.centerIn: parent
-                                    width: 14
-                                    height: 14
-                                    source: Theme.svgIcon("trash", delMouse.containsMouse ? Theme.danger : Theme.textMuted)
-                                    sourceSize: Qt.size(28, 28)
-                                    smooth: true
-                                }
-
-                                MouseArea {
-                                    id: delMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: mouse => {
-                                        mouse.accepted = true;
-                                        if (row.modelData && row.modelData.entry) {
-                                            ClipboardService.deleteEntry(row.modelData.entry);
-                                        }
+                            IconButton {
+                                id: delBtn
+                                visible: row.isClipRow && (row.isSelected || rowMouse.containsMouse || hovered)
+                                iconName: "trash"
+                                size: 24
+                                iconSize: 14
+                                hoverDanger: true
+                                elevated: true
+                                onClicked: {
+                                    if (row.modelData && row.modelData.entry) {
+                                        ClipboardService.deleteEntry(row.modelData.entry);
                                     }
                                 }
                             }

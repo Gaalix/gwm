@@ -82,8 +82,12 @@ Item {
                 height: 26
                 radius: Theme.radiusXs
                 color: isMenuOwner
-                    ? (iconArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                    : (iconArea.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+                    ? (iconArea.containsPress
+                        ? Theme.accentSoftPressed
+                        : (iconArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+                    : (iconArea.containsPress
+                        ? Theme.bgPressed
+                        : (iconArea.containsMouse ? Theme.bgSurfaceHover : "transparent"))
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
@@ -212,7 +216,7 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: Theme.radiusSm
-            color: Theme.bgSurface
+            color: Theme.bgElevated
             border.width: Theme.borderWidth
             border.color: Theme.borderDefault
 

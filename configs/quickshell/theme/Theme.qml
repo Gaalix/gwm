@@ -11,14 +11,16 @@ Singleton {
     // -------------------------------------------------------------------------
     readonly property color bgCanvas: "#000000"
     readonly property color bgSurface: "#0D0D10"
-    readonly property color bgSurfaceHover: "#16161C"
+    readonly property color bgSurfaceHover: "#1F1F27"
     readonly property color bgElevated: "#14141A"
-    readonly property color bgElevatedHover: "#1D1D26"
+    readonly property color bgElevatedHover: "#22222C"
     readonly property color bgInteractive: "#1B1B23"
     readonly property color bgInteractiveHover: "#242430"
+    readonly property color bgInteractivePressed: "#2B2B39"
     readonly property color bgHoverTransparent: Qt.rgba(1.0, 1.0, 1.0, 0.0)
-    readonly property color bgHover: Qt.rgba(1.0, 1.0, 1.0, 0.06)
-    readonly property color bgActive: Qt.rgba(1.0, 1.0, 1.0, 0.09)
+    readonly property color bgHover: Qt.rgba(1.0, 1.0, 1.0, 0.085)
+    readonly property color bgActive: Qt.rgba(1.0, 1.0, 1.0, 0.13)
+    readonly property color bgPressed: Qt.rgba(1.0, 1.0, 1.0, 0.13)
     readonly property color bgScrim: Qt.rgba(0.0, 0.0, 0.0, 0.56)
 
     // Whisper-quiet translucent hairlines (avoid harsh bright boxes)
@@ -31,19 +33,25 @@ Singleton {
     readonly property color accentSoft: Qt.rgba(94 / 255, 158 / 255, 255 / 255, 0.14)
     readonly property color accentSoftOpaque: "#152236"
     readonly property color accentSoftHover: "#1C2F4C"
+    readonly property color accentSoftPressed: "#22385B"
     readonly property color accentMuted: Qt.rgba(94 / 255, 158 / 255, 255 / 255, 0.32)
     readonly property color accentHover: "#7AB0FF"
 
     readonly property color textPrimary: "#F2F2F7"
     readonly property color textSecondary: "#9A9AAA"
-    readonly property color textMuted: "#636374"
+    readonly property color textMuted: "#7E7E90"
     readonly property color textOnAccent: "#06090F"
 
     readonly property color danger: "#FF5F6D"
     readonly property color dangerSoft: Qt.rgba(1.0, 95 / 255, 109 / 255, 0.14)
     readonly property color dangerSoftOpaque: "#2A141A"
     readonly property color dangerSoftHover: "#3A1B23"
+    readonly property color dangerSoftPressed: "#47202A"
     readonly property color warning: "#F5B851"
+    readonly property color warningSoft: Qt.rgba(245 / 255, 184 / 255, 81 / 255, 0.14)
+    readonly property color warningSoftOpaque: "#2B2214"
+    readonly property color warningSoftHover: "#382C19"
+    readonly property color warningSoftPressed: "#45361F"
     readonly property color success: "#4ADE80"
 
     // -------------------------------------------------------------------------

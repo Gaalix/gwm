@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 Item {
     id: root
@@ -20,7 +21,7 @@ Item {
     property bool pickerOpen: false
 
     // Hover tooltip state (inactive pills only)
-    property var hoveredGroup: null
+    property string hoveredGroupKey: ""
     property var hoveredAnchor: null
     property bool tooltipVisible: false
 
@@ -104,17 +105,68 @@ Item {
         return groups;
     }
 
+    readonly property var appGroupsByKey: {
+        const map = ({});
+        const list = appGroups || [];
+        for (let i = 0; i < list.length; i++) {
+            map[list[i].key] = list[i];
+        }
+        return map;
+    }
+
+    readonly property var hoveredGroup: hoveredGroupKey.length > 0
+        ? (appGroupsByKey[hoveredGroupKey] || null)
+        : null
+
     readonly property var activePickerGroup: {
         if (!pickerOpen || pickerGroupKey.length === 0)
             return null;
-        for (let i = 0; i < appGroups.length; i++) {
-            if (appGroups[i].key === pickerGroupKey)
-                return appGroups[i];
-        }
-        return null;
+        return appGroupsByKey[pickerGroupKey] || null;
     }
 
+    // Keyed ListModel synced in-place by group key so delegates persist across title/focus changes
+    ListModel {
+        id: groupKeysModel
+    }
+
+    function syncGroupKeysModel() {
+        const groups = appGroups || [];
+        const desired = ({});
+        for (let i = 0; i < groups.length; i++) {
+            desired[groups[i].key] = true;
+        }
+        for (let i = groupKeysModel.count - 1; i >= 0; i--) {
+            if (!desired[groupKeysModel.get(i).groupKey]) {
+                groupKeysModel.remove(i);
+            }
+        }
+        for (let i = 0; i < groups.length; i++) {
+            const key = groups[i].key;
+            if (i < groupKeysModel.count && groupKeysModel.get(i).groupKey === key) {
+                continue;
+            }
+            let existingIdx = -1;
+            for (let j = i + 1; j < groupKeysModel.count; j++) {
+                if (groupKeysModel.get(j).groupKey === key) {
+                    existingIdx = j;
+                    break;
+                }
+            }
+            if (existingIdx !== -1) {
+                groupKeysModel.move(existingIdx, i, 1);
+            } else {
+                groupKeysModel.insert(i, { groupKey: key });
+            }
+        }
+    }
+
+    Component.onCompleted: syncGroupKeysModel()
+
     onAppGroupsChanged: {
+        syncGroupKeysModel();
+        if (hoveredGroupKey.length > 0 && (!hoveredGroup || hoveredGroup.isFocused)) {
+            hideTooltip();
+        }
         if (pickerOpen && activePickerGroup === null) {
             pickerOpen = false;
             pickerGroupKey = "";
@@ -122,17 +174,19 @@ Item {
         }
         if (contextMenuOpen && contextWindow) {
             const wins = GwmIpc.windows || [];
-            let stillAlive = false;
+            let refreshedWin = null;
             for (let i = 0; i < wins.length; i++) {
                 if (wins[i] && wins[i].id === contextWindow.id) {
-                    stillAlive = true;
+                    refreshedWin = wins[i];
                     break;
                 }
             }
-            if (!stillAlive) {
+            if (!refreshedWin) {
                 contextMenuOpen = false;
                 contextWindow = null;
                 contextAnchor = null;
+            } else {
+                contextWindow = refreshedWin;
             }
         }
     }
@@ -164,7 +218,7 @@ Item {
     function hideTooltip() {
         tooltipDelay.stop();
         tooltipVisible = false;
-        hoveredGroup = null;
+        hoveredGroupKey = "";
         hoveredAnchor = null;
     }
 
@@ -269,30 +323,44 @@ Item {
             spacing: 3
 
             Repeater {
-                model: root.appGroups
+                model: groupKeysModel
 
                 delegate: Rectangle {
                     id: groupPill
-                    required property var modelData
+                    required property string groupKey
 
-                    readonly property bool isFocused: !!modelData.isFocused
-                    readonly property bool allMin: !!modelData.allMinimized
-                    readonly property int winCount: modelData.count || 1
-                    readonly property string iconSource: Theme.resolveAppIcon(modelData.appId || "", "")
-                    readonly property string activeTitle: root.shortTitle(modelData.activeWindow, modelData.appName)
-                    readonly property bool isMenuTarget: (root.contextMenuOpen && root.contextWindow && modelData.activeWindow && root.contextWindow.id === modelData.activeWindow.id)
-                        || (root.pickerOpen && root.pickerGroupKey === modelData.key)
+                    readonly property var groupData: root.appGroupsByKey[groupKey] || null
+                    readonly property bool isFocused: !!(groupData && groupData.isFocused)
+                    readonly property bool allMin: !!(groupData && groupData.allMinimized)
+                    readonly property int winCount: groupData ? (groupData.count || 1) : 1
+                    readonly property string iconSource: groupData ? Theme.resolveAppIcon(groupData.appId || "", "") : ""
+                    readonly property string activeTitle: groupData
+                        ? root.shortTitle(groupData.activeWindow, groupData.appName)
+                        : ""
+                    readonly property bool isMenuTarget: (root.contextMenuOpen && root.contextWindow && groupData && groupData.activeWindow && root.contextWindow.id === groupData.activeWindow.id)
+                        || (root.pickerOpen && root.pickerGroupKey === groupKey)
 
                     height: 26
                     width: isFocused
-                        ? Math.min(188, Math.max(76, activeRow.implicitWidth + 16))
+                        ? Math.min(188, Math.max(76, activeRow.implicitWidth + Theme.spacingLg))
                         : 30
                     radius: Theme.radiusXs
+                    clip: true
                     opacity: allMin ? (pillMouse.containsMouse || isMenuTarget ? 0.78 : 0.48) : 1.0
                     color: isFocused
-                        ? (pillMouse.containsMouse || isMenuTarget ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                        : (pillMouse.containsMouse || isMenuTarget ? Theme.bgSurfaceHover : Theme.bgSurface)
+                        ? (pillMouse.containsPress
+                            ? Theme.accentSoftPressed
+                            : (pillMouse.containsMouse || isMenuTarget ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+                        : (pillMouse.containsPress
+                            ? Theme.bgPressed
+                            : (pillMouse.containsMouse || isMenuTarget ? Theme.bgSurfaceHover : "transparent"))
 
+                    Behavior on width {
+                        NumberAnimation {
+                            duration: Theme.animNormal
+                            easing.type: Easing.OutCubic
+                        }
+                    }
                     Behavior on color {
                         ColorAnimation { duration: Theme.animFast }
                     }
@@ -305,8 +373,8 @@ Item {
                         id: activeRow
                         visible: groupPill.isFocused
                         anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
+                        anchors.leftMargin: Theme.spacingSm
+                        anchors.rightMargin: Theme.spacingSm
                         spacing: 6
 
                         Item {
@@ -350,8 +418,8 @@ Item {
                         Rectangle {
                             visible: groupPill.winCount > 1
                             Layout.alignment: Qt.AlignVCenter
-                            implicitWidth: Math.max(15, countTxt.implicitWidth + 6)
-                            implicitHeight: 15
+                            implicitWidth: Math.max(17, countTxt.implicitWidth + Theme.spacingSm)
+                            implicitHeight: 17
                             radius: 4
                             color: Theme.accentMuted
 
@@ -361,7 +429,7 @@ Item {
                                 text: String(groupPill.winCount)
                                 color: Theme.textPrimary
                                 font.family: Theme.fontMono
-                                font.pixelSize: 9
+                                font.pixelSize: Theme.fontSizeXs
                                 font.weight: Font.DemiBold
                             }
                         }
@@ -401,13 +469,13 @@ Item {
                         visible: groupPill.isFocused
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.bottom: parent.bottom
-                        width: Math.min(22, parent.width - 20)
+                        width: Math.min(22, Math.max(8, parent.width - 20))
                         height: 2
                         radius: 1
                         color: Theme.accent
                     }
 
-                    // Inactive group: subtle 3.5px bottom indicator dot(s) (1 for single, 2 for multi-window)
+                    // Inactive group: subtle 3.5px neutral bottom indicator dot(s) (1 for single, 2 for multi-window)
                     Row {
                         visible: !groupPill.isFocused
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -419,10 +487,8 @@ Item {
                             width: 3.5
                             height: 3.5
                             radius: 2
-                            color: groupPill.modelData.hasPrimaryOutput && !groupPill.allMin
-                                ? Theme.accent
-                                : Theme.textMuted
-                            opacity: groupPill.allMin ? 0.65 : 0.85
+                            color: groupPill.allMin ? Theme.textMuted : Theme.textSecondary
+                            opacity: groupPill.allMin ? 0.55 : 0.9
                         }
 
                         Rectangle {
@@ -430,19 +496,17 @@ Item {
                             width: 3.5
                             height: 3.5
                             radius: 2
-                            color: groupPill.modelData.hasPrimaryOutput && !groupPill.allMin
-                                ? Theme.accent
-                                : Theme.textMuted
-                            opacity: groupPill.allMin ? 0.55 : 0.72
+                            color: groupPill.allMin ? Theme.textMuted : Theme.textSecondary
+                            opacity: groupPill.allMin ? 0.45 : 0.72
                         }
                     }
 
                     Component.onCompleted: {
-                        if (root.pickerOpen && root.pickerGroupKey === groupPill.modelData.key && root.pickerAnchor === root) {
+                        if (root.pickerOpen && root.pickerGroupKey === groupPill.groupKey && root.pickerAnchor === root) {
                             root.pickerAnchor = groupPill;
                         }
                         if (root.contextMenuOpen && root.contextWindow && root.contextAnchor === root) {
-                            const wins = groupPill.modelData ? (groupPill.modelData.windows || []) : [];
+                            const wins = groupPill.groupData ? (groupPill.groupData.windows || []) : [];
                             for (let i = 0; i < wins.length; i++) {
                                 if (wins[i] && wins[i].id === root.contextWindow.id) {
                                     root.contextAnchor = groupPill;
@@ -472,8 +536,8 @@ Item {
                         cursorShape: Qt.PointingHandCursor
 
                         onEntered: {
-                            if (!groupPill.isFocused && !root.contextOpen) {
-                                root.hoveredGroup = groupPill.modelData;
+                            if (!groupPill.isFocused && !root.contextOpen && groupPill.groupData) {
+                                root.hoveredGroupKey = groupPill.groupKey;
                                 root.hoveredAnchor = groupPill;
                                 tooltipDelay.restart();
                             }
@@ -487,7 +551,7 @@ Item {
 
                         onClicked: mouse => {
                             root.hideTooltip();
-                            const grp = groupPill.modelData;
+                            const grp = groupPill.groupData;
                             if (!grp || !grp.activeWindow)
                                 return;
 
@@ -527,12 +591,27 @@ Item {
                 return grp.appName + " \u00B7 " + grp.count + " windows";
             return root.shortTitle(grp.activeWindow, grp.appName);
         }
+        readonly property string outputText: {
+            if (!grp)
+                return "";
+            const wins = grp.windows || [];
+            const seen = ({});
+            const outs = [];
+            for (let i = 0; i < wins.length; i++) {
+                const conn = (wins[i] && wins[i].output_connector) ? String(wins[i].output_connector).trim() : "";
+                if (conn.length > 0 && !seen[conn]) {
+                    seen[conn] = true;
+                    outs.push(conn);
+                }
+            }
+            return outs.join(" \u00B7 ");
+        }
 
         visible: root.tooltipVisible && !root.contextOpen && grp !== null && root.hoveredAnchor !== null && tipText.length > 0
         color: "transparent"
 
-        implicitWidth: Math.min(260, Math.ceil(tipLabel.implicitWidth) + 18)
-        implicitHeight: Math.ceil(tipLabel.implicitHeight) + 12
+        implicitWidth: Math.min(300, Math.ceil(tipRow.implicitWidth) + Theme.spacingLg + 2)
+        implicitHeight: Math.ceil(tipRow.implicitHeight) + Theme.spacingMd
 
         // Guard PopupAnchor::setItem against nullptr (Quickshell 0.3.0 SIGSEGV on null item).
         anchor {
@@ -553,23 +632,38 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: Theme.radiusSm
-            color: Theme.bgSurface
+            color: Theme.bgElevated
             border.width: Theme.borderWidth
             border.color: Theme.borderDefault
 
-            Text {
-                id: tipLabel
+            RowLayout {
+                id: tipRow
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.leftMargin: 9
-                anchors.rightMargin: 9
+                anchors.leftMargin: Theme.spacingSm + 1
+                anchors.rightMargin: Theme.spacingSm + 1
                 anchors.verticalCenter: parent.verticalCenter
-                text: hoverTooltip.tipText
-                color: Theme.textPrimary
-                font.family: Theme.fontSans
-                font.pixelSize: Theme.fontSizeXs
-                font.weight: Font.Medium
-                elide: Text.ElideRight
+                spacing: Theme.spacingSm
+
+                Text {
+                    id: tipLabel
+                    Layout.fillWidth: true
+                    text: hoverTooltip.tipText
+                    color: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    visible: hoverTooltip.outputText.length > 0
+                    Layout.alignment: Qt.AlignVCenter
+                    text: hoverTooltip.outputText
+                    color: Theme.textMuted
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fontSizeXs
+                }
             }
         }
     }
@@ -586,8 +680,8 @@ Item {
         color: "transparent"
         grabFocus: true
 
-        implicitWidth: 276
-        implicitHeight: Math.max(56, Math.min(340, Math.ceil(pickerCol.implicitHeight) + 12))
+        implicitWidth: 288
+        implicitHeight: Math.max(56, Math.min(340, Math.ceil(pickerCol.implicitHeight) + Theme.spacingMd))
 
         // Guard PopupAnchor::setItem against nullptr (Quickshell 0.3.0 SIGSEGV on null item).
         anchor {
@@ -629,7 +723,7 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 radius: Theme.radiusMd
-                color: Theme.bgSurface
+                color: Theme.bgElevated
                 border.width: Theme.borderWidth
                 border.color: Theme.borderDefault
 
@@ -642,10 +736,10 @@ Item {
                     // Group Header
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 8
-                        Layout.rightMargin: 8
+                        Layout.leftMargin: Theme.spacingSm
+                        Layout.rightMargin: Theme.spacingSm
                         Layout.topMargin: 2
-                        Layout.bottomMargin: 4
+                        Layout.bottomMargin: Theme.spacingXs
                         spacing: 6
 
                         Text {
@@ -662,14 +756,14 @@ Item {
                             text: groupPickerPopup.grp ? String(groupPickerPopup.grp.count) : ""
                             color: Theme.textMuted
                             font.family: Theme.fontMono
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontSizeXs
                         }
                     }
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 4
-                        Layout.rightMargin: 4
+                        Layout.leftMargin: Theme.spacingXs
+                        Layout.rightMargin: Theme.spacingXs
                         Layout.bottomMargin: 2
                         implicitHeight: 1
                         color: Theme.divider
@@ -694,7 +788,7 @@ Item {
                             Repeater {
                                 model: groupPickerPopup.grp ? groupPickerPopup.grp.windows : []
 
-                                delegate: Rectangle {
+                                delegate: MenuRow {
                                     id: winRow
                                     required property var modelData
 
@@ -703,118 +797,49 @@ Item {
                                     readonly property bool onPrim: GwmIpc.isPrimaryOutputName(modelData.output_connector || "")
 
                                     width: pickerListCol.width
-                                    height: 30
-                                    radius: Theme.radiusXs
-                                    color: isFoc
-                                        ? (rowMouse.containsMouse || closeRowMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                                        : (rowMouse.containsMouse || closeRowMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+                                    implicitHeight: 30
+                                    elevated: true
+                                    active: isFoc
+                                    mutedLabel: isMin
+                                    indicatorType: "dot"
+                                    dotColor: isFoc
+                                        ? Theme.accent
+                                        : (isMin ? Theme.textMuted : Theme.textSecondary)
+                                    dotOpacity: isMin ? 0.55 : 1.0
+                                    label: root.shortTitle(
+                                        modelData,
+                                        groupPickerPopup.grp ? groupPickerPopup.grp.appName : "Window"
+                                    )
+                                    trailingText: modelData.output_connector || ""
+                                    trailingTextColor: onPrim ? Theme.accent : Theme.textMuted
+                                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
 
-                                    Behavior on color {
-                                        ColorAnimation { duration: Theme.animFast }
+                                    onClicked: {
+                                        if (winRow.modelData)
+                                            root.focusWindowAfterClose(winRow.modelData.id);
                                     }
 
-                                    MouseArea {
-                                        id: rowMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
-                                        cursorShape: Qt.PointingHandCursor
+                                    onMiddleClicked: {
+                                        if (winRow.modelData)
+                                            GwmIpc.closeWindow(winRow.modelData.id);
+                                    }
 
-                                        onClicked: mouse => {
-                                            const targetWin = winRow.modelData;
-                                            if (!targetWin)
-                                                return;
-                                            if (mouse.button === Qt.LeftButton) {
-                                                root.focusWindowAfterClose(targetWin.id);
-                                            } else if (mouse.button === Qt.MiddleButton) {
-                                                GwmIpc.closeWindow(targetWin.id);
-                                            } else if (mouse.button === Qt.RightButton) {
-                                                const anchorRef = root.pickerAnchor ? root.pickerAnchor : root;
-                                                root.openContextFor(targetWin, anchorRef);
-                                            }
+                                    onRightClicked: {
+                                        if (winRow.modelData) {
+                                            const anchorRef = root.pickerAnchor ? root.pickerAnchor : root;
+                                            root.openContextFor(winRow.modelData, anchorRef);
                                         }
                                     }
 
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 6
-                                        spacing: 7
-
-                                        Rectangle {
-                                            Layout.alignment: Qt.AlignVCenter
-                                            implicitWidth: 5
-                                            implicitHeight: 5
-                                            radius: 3
-                                            color: winRow.isFoc
-                                                ? Theme.accent
-                                                : (winRow.isMin ? Theme.textMuted : Theme.textSecondary)
-                                            opacity: winRow.isMin ? 0.55 : 1.0
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            Layout.alignment: Qt.AlignVCenter
-                                            text: root.shortTitle(
-                                                winRow.modelData,
-                                                groupPickerPopup.grp ? groupPickerPopup.grp.appName : "Window"
-                                            )
-                                            color: winRow.isFoc
-                                                ? Theme.textPrimary
-                                                : (winRow.isMin ? Theme.textMuted : Theme.textSecondary)
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeSm
-                                            font.weight: winRow.isFoc ? Font.Medium : Font.Normal
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Text {
-                                            Layout.alignment: Qt.AlignVCenter
-                                            text: winRow.modelData.output_connector || ""
-                                            color: winRow.onPrim ? Theme.accent : Theme.textMuted
-                                            font.family: Theme.fontMono
-                                            font.pixelSize: 9
-                                            opacity: 0.85
-                                        }
-
-                                        // Inline close button
-                                        Rectangle {
-                                            Layout.alignment: Qt.AlignVCenter
-                                            implicitWidth: 20
-                                            implicitHeight: 20
-                                            radius: 4
-                                            color: closeRowMouse.containsMouse
-                                                ? Theme.dangerSoftOpaque
-                                                : (winRow.isFoc
-                                                    ? (rowMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                                                    : (rowMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface))
-
-                                            Behavior on color {
-                                                ColorAnimation { duration: Theme.animFast }
-                                            }
-
-                                            Image {
-                                                anchors.centerIn: parent
-                                                source: Theme.svgIcon(
-                                                    "close",
-                                                    closeRowMouse.containsMouse ? Theme.danger : Theme.textMuted
-                                                )
-                                                width: 11
-                                                height: 11
-                                                sourceSize: Qt.size(22, 22)
-                                                smooth: true
-                                            }
-
-                                            MouseArea {
-                                                id: closeRowMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: mouse => {
-                                                    mouse.accepted = true;
-                                                    GwmIpc.closeWindow(winRow.modelData.id);
-                                                }
-                                            }
+                                    IconButton {
+                                        iconName: "close"
+                                        size: 24
+                                        iconSize: 12
+                                        hoverDanger: true
+                                        elevated: true
+                                        onClicked: {
+                                            if (winRow.modelData)
+                                                GwmIpc.closeWindow(winRow.modelData.id);
                                         }
                                     }
                                 }
@@ -841,8 +866,8 @@ Item {
         color: "transparent"
         grabFocus: true
 
-        implicitWidth: 212
-        implicitHeight: Math.ceil(ctxCol.implicitHeight) + 12
+        implicitWidth: 218
+        implicitHeight: Math.ceil(ctxCol.implicitHeight) + Theme.spacingMd
 
         // Guard PopupAnchor::setItem against nullptr (Quickshell 0.3.0 SIGSEGV on null item).
         anchor {
@@ -884,7 +909,7 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 radius: Theme.radiusMd
-                color: Theme.bgSurface
+                color: Theme.bgElevated
                 border.width: Theme.borderWidth
                 border.color: Theme.borderDefault
 
@@ -896,10 +921,10 @@ Item {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 8
-                        Layout.rightMargin: 8
+                        Layout.leftMargin: Theme.spacingSm
+                        Layout.rightMargin: Theme.spacingSm
                         Layout.topMargin: 2
-                        Layout.bottomMargin: 4
+                        Layout.bottomMargin: Theme.spacingXs
                         spacing: 6
 
                         Text {
@@ -918,23 +943,27 @@ Item {
                             text: contextPopup.win ? (contextPopup.win.output_connector || "") : ""
                             color: contextPopup.onPrimary ? Theme.accent : Theme.textMuted
                             font.family: Theme.fontMono
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontSizeXs
                         }
                     }
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 4
-                        Layout.rightMargin: 4
+                        Layout.leftMargin: Theme.spacingXs
+                        Layout.rightMargin: Theme.spacingXs
                         Layout.bottomMargin: 2
                         implicitHeight: 1
                         color: Theme.divider
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "chevron-down"
+                        iconSize: 13
                         label: contextPopup.isMinimized ? "Restore" : "Minimize"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 const targetId = contextPopup.win.id;
                                 if (contextPopup.isMinimized) {
@@ -947,10 +976,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "maximize"
+                        iconSize: 13
                         label: contextPopup.isMax ? "Restore Size" : "Maximize"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.toggleMaximizeWindow(contextPopup.win.id);
                             }
@@ -958,10 +991,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "layout-left"
+                        iconSize: 13
                         label: "Left Half"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.snapWindow(contextPopup.win.id, "half_left");
                             }
@@ -969,10 +1006,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "layout-right"
+                        iconSize: 13
                         label: "Right Half"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.snapWindow(contextPopup.win.id, "half_right");
                             }
@@ -980,10 +1021,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "layout-left"
+                        iconSize: 13
                         label: "Snap 65%"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.snapWindow(contextPopup.win.id, "dev_split_left");
                             }
@@ -991,10 +1036,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "layout-right"
+                        iconSize: 13
                         label: "Snap 35%"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.snapWindow(contextPopup.win.id, "dev_split_right");
                             }
@@ -1002,10 +1051,14 @@ Item {
                         }
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "monitor"
+                        iconSize: 13
                         label: contextPopup.onPrimary ? "Move to HDMI-A-1" : "Move to DP-1"
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.moveWindowToOutput(
                                     contextPopup.win.id,
@@ -1018,19 +1071,23 @@ Item {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 4
-                        Layout.rightMargin: 4
+                        Layout.leftMargin: Theme.spacingXs
+                        Layout.rightMargin: Theme.spacingXs
                         Layout.topMargin: 2
                         Layout.bottomMargin: 2
                         implicitHeight: 1
                         color: Theme.divider
                     }
 
-                    ContextMenuAction {
+                    MenuRow {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
                         iconName: "close"
+                        iconSize: 13
                         label: "Close"
                         danger: true
-                        onTriggered: {
+                        elevated: true
+                        onClicked: {
                             if (contextPopup.win) {
                                 GwmIpc.closeWindow(contextPopup.win.id);
                             }
@@ -1039,65 +1096,6 @@ Item {
                     }
                 }
             }
-        }
-    }
-
-    component ContextMenuAction: Rectangle {
-        id: actBtn
-        property string iconName: ""
-        property string label: ""
-        property bool danger: false
-        signal triggered()
-
-        Layout.fillWidth: true
-        implicitHeight: 28
-        radius: Theme.radiusXs
-        color: actMouse.containsMouse
-            ? (danger ? Theme.dangerSoftOpaque : Theme.bgSurfaceHover)
-            : Theme.bgSurface
-
-        Behavior on color {
-            ColorAnimation { duration: Theme.animFast }
-        }
-
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
-            spacing: 8
-
-            Image {
-                visible: actBtn.iconName.length > 0
-                Layout.preferredWidth: 13
-                Layout.preferredHeight: 13
-                Layout.alignment: Qt.AlignVCenter
-                source: Theme.svgIcon(
-                    actBtn.iconName,
-                    actBtn.danger ? Theme.danger : (actMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
-                )
-                sourceSize: Qt.size(26, 26)
-                smooth: true
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: actBtn.label
-                color: actBtn.danger
-                    ? Theme.danger
-                    : (actMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
-                font.family: Theme.fontSans
-                font.pixelSize: Theme.fontSizeSm
-                font.weight: actMouse.containsMouse ? Font.Medium : Font.Normal
-                elide: Text.ElideRight
-            }
-        }
-
-        MouseArea {
-            id: actMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: actBtn.triggered()
         }
     }
 }

@@ -1,0 +1,5 @@
+DrawerSurface 1.0 DrawerSurface.qml
+IconButton 1.0 IconButton.qml
+NotificationCard 1.0 NotificationCard.qml
+Slider 1.0 Slider.qml
+MenuRow 1.0 MenuRow.qml

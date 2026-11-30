@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Layouts
 
 import "../theme"
+import "../components"
 
 PanelWindow {
     id: root
@@ -173,7 +174,7 @@ PanelWindow {
         implicitHeight: dialogCol.implicitHeight + 40
         height: implicitHeight
         radius: Theme.radiusLg
-        color: Theme.bgSurface
+        color: Theme.bgElevated
         border.width: Theme.borderWidth
         border.color: root.isBannerError ? Theme.withAlpha(Theme.danger, 0.65) : Theme.borderDefault
 
@@ -264,7 +265,7 @@ PanelWindow {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 radius: Theme.radiusMd
-                color: Theme.bgElevated
+                color: Theme.bgSurface
                 border.width: Theme.borderWidth
                 border.color: root.isBannerError
                     ? Theme.danger
@@ -277,10 +278,10 @@ PanelWindow {
                 RowLayout {
                     anchors {
                         fill: parent
-                        leftMargin: 12
-                        rightMargin: 8
+                        leftMargin: Theme.spacingMd
+                        rightMargin: Theme.spacingSm
                     }
-                    spacing: 8
+                    spacing: Theme.spacingSm
 
                     Item {
                         Layout.fillWidth: true
@@ -327,34 +328,15 @@ PanelWindow {
                         }
                     }
 
-                    Rectangle {
+                    IconButton {
                         visible: !(root.activeFlow && root.activeFlow.responseVisible)
-                        Layout.preferredWidth: 26
-                        Layout.preferredHeight: 26
-                        radius: Theme.radiusXs
-                        color: eyeMouse.containsMouse ? Theme.bgHover : "transparent"
-
-                        Image {
-                            anchors.centerIn: parent
-                            width: 15
-                            height: 15
-                            source: Theme.svgIcon(
-                                root.revealOverride ? "eye-off" : "eye",
-                                eyeMouse.containsMouse ? Theme.textPrimary : Theme.textMuted
-                            )
-                            sourceSize: Qt.size(30, 30)
-                            smooth: true
-                        }
-
-                        MouseArea {
-                            id: eyeMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                root.revealOverride = !root.revealOverride;
-                                passwordInput.forceActiveFocus();
-                            }
+                        iconName: root.revealOverride ? "eye-off" : "eye"
+                        size: 26
+                        iconSize: 15
+                        elevated: true
+                        onClicked: {
+                            root.revealOverride = !root.revealOverride;
+                            passwordInput.forceActiveFocus();
                         }
                     }
                 }
@@ -375,7 +357,7 @@ PanelWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 2
-                spacing: 8
+                spacing: Theme.spacingSm
 
                 Item { Layout.fillWidth: true }
 
@@ -383,7 +365,13 @@ PanelWindow {
                     Layout.preferredHeight: 34
                     Layout.preferredWidth: cancelLabel.implicitWidth + 24
                     radius: Theme.radiusSm
-                    color: cancelMouse.containsMouse ? Theme.bgHover : "transparent"
+                    color: cancelMouse.containsPress
+                        ? Theme.bgPressed
+                        : (cancelMouse.containsMouse ? Theme.bgElevatedHover : "transparent")
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
 
                     Text {
                         id: cancelLabel
@@ -413,9 +401,15 @@ PanelWindow {
                     Layout.preferredWidth: authLabel.implicitWidth + 28
                     radius: Theme.radiusSm
                     color: canSubmit
-                        ? (authMouse.containsMouse ? Theme.accentHover : Theme.accent)
+                        ? (authMouse.containsPress
+                            ? Theme.withAlpha(Theme.accent, 0.82)
+                            : (authMouse.containsMouse ? Theme.accentHover : Theme.accent))
                         : Theme.bgInteractive
                     opacity: canSubmit ? 1.0 : 0.6
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
 
                     Text {
                         id: authLabel

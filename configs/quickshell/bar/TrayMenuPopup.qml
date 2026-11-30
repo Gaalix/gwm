@@ -4,6 +4,7 @@ import QtQuick
 import QtQuick.Layouts
 
 import "../theme"
+import "../components"
 
 PopupWindow {
     id: root
@@ -337,7 +338,7 @@ PopupWindow {
         Rectangle {
             anchors.fill: parent
             radius: Theme.radiusMd
-            color: Theme.bgSurface
+            color: Theme.bgElevated
             border.width: Theme.borderWidth
             border.color: Theme.borderDefault
 
@@ -353,14 +354,20 @@ PopupWindow {
                     implicitHeight: 26
                     visible: root.hasHeader
                     radius: Theme.radiusXs
-                    color: root.menuStack.length > 0 && backArea.containsMouse
-                        ? Theme.bgSurfaceHover
-                        : Theme.bgSurface
+                    color: root.menuStack.length > 0
+                        ? (backArea.containsPress
+                            ? Theme.bgPressed
+                            : (backArea.containsMouse ? Theme.bgElevatedHover : "transparent"))
+                        : "transparent"
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
+                        anchors.leftMargin: Theme.spacingSm
+                        anchors.rightMargin: Theme.spacingSm
                         spacing: 6
 
                         Image {
@@ -399,8 +406,8 @@ PopupWindow {
                     visible: root.hasHeader
                     implicitHeight: 1
                     color: Theme.divider
-                    Layout.leftMargin: 4
-                    Layout.rightMargin: 4
+                    Layout.leftMargin: Theme.spacingXs
+                    Layout.rightMargin: Theme.spacingXs
                     Layout.bottomMargin: 2
                 }
 
@@ -457,135 +464,29 @@ PopupWindow {
                                     color: Theme.divider
                                 }
 
-                                Rectangle {
+                                MenuRow {
                                     visible: !rowWrap.isSep
                                     anchors.fill: parent
-                                    radius: Theme.radiusXs
-                                    color: (entryArea.containsMouse && rowWrap.isEnabled)
-                                        ? Theme.bgSurfaceHover
-                                        : Theme.bgSurface
-                                    opacity: rowWrap.isEnabled ? 1.0 : 0.38
+                                    implicitHeight: 28
+                                    elevated: true
+                                    enabled: rowWrap.isEnabled
+                                    reserveLeadingSpace: true
+                                    indicatorType: rowWrap.btnType === QsMenuButtonType.CheckBox
+                                        ? "checkbox"
+                                        : (rowWrap.btnType === QsMenuButtonType.RadioButton ? "radio" : "")
+                                    checked: rowWrap.isChecked
+                                    partiallyChecked: rowWrap.isPartial
+                                    iconSource: rowWrap.btnType === QsMenuButtonType.None ? rowWrap.iconSrc : ""
+                                    iconSize: 14
+                                    label: root.cleanLabel(rowWrap.modelData.text || "")
+                                    showChevron: rowWrap.hasSub
 
-                                    Behavior on color {
-                                        ColorAnimation { duration: Theme.animFast }
-                                    }
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        spacing: 8
-
-                                        Item {
-                                            implicitWidth: 14
-                                            implicitHeight: 14
-                                            Layout.alignment: Qt.AlignVCenter
-
-                                            Rectangle {
-                                                visible: rowWrap.btnType === QsMenuButtonType.CheckBox
-                                                anchors.centerIn: parent
-                                                width: 13
-                                                height: 13
-                                                radius: 3
-                                                color: (rowWrap.isChecked || rowWrap.isPartial)
-                                                    ? Theme.accent
-                                                    : "transparent"
-                                                border.width: 1
-                                                border.color: (rowWrap.isChecked || rowWrap.isPartial)
-                                                    ? Theme.accent
-                                                    : Theme.borderStrong
-
-                                                Image {
-                                                    visible: rowWrap.isChecked
-                                                    anchors.centerIn: parent
-                                                    source: Theme.svgIcon("check", Theme.textOnAccent, 2.4)
-                                                    width: 10
-                                                    height: 10
-                                                    sourceSize: Qt.size(20, 20)
-                                                    smooth: true
-                                                }
-
-                                                Rectangle {
-                                                    visible: rowWrap.isPartial && !rowWrap.isChecked
-                                                    anchors.centerIn: parent
-                                                    width: 7
-                                                    height: 1.5
-                                                    radius: 1
-                                                    color: Theme.textOnAccent
-                                                }
-                                            }
-
-                                            Rectangle {
-                                                visible: rowWrap.btnType === QsMenuButtonType.RadioButton
-                                                anchors.centerIn: parent
-                                                width: 13
-                                                height: 13
-                                                radius: 7
-                                                color: "transparent"
-                                                border.width: 1
-                                                border.color: rowWrap.isChecked ? Theme.accent : Theme.borderStrong
-
-                                                Rectangle {
-                                                    visible: rowWrap.isChecked
-                                                    anchors.centerIn: parent
-                                                    width: 5
-                                                    height: 5
-                                                    radius: 3
-                                                    color: Theme.accent
-                                                }
-                                            }
-
-                                            IconImage {
-                                                visible: rowWrap.btnType === QsMenuButtonType.None && rowWrap.iconSrc.length > 0
-                                                anchors.centerIn: parent
-                                                implicitSize: 14
-                                                source: rowWrap.iconSrc
-                                                mipmap: true
-                                            }
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: root.cleanLabel(rowWrap.modelData.text || "")
-                                            color: entryArea.containsMouse && rowWrap.isEnabled
-                                                ? Theme.textPrimary
-                                                : Theme.textSecondary
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: Theme.fontSizeSm
-                                            font.weight: entryArea.containsMouse && rowWrap.isEnabled
-                                                ? Font.Medium
-                                                : Font.Normal
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Image {
-                                            visible: rowWrap.hasSub
-                                            Layout.preferredWidth: 13
-                                            Layout.preferredHeight: 13
-                                            Layout.alignment: Qt.AlignVCenter
-                                            source: Theme.svgIcon(
-                                                "chevron-right",
-                                                entryArea.containsMouse ? Theme.accent : Theme.textMuted
-                                            )
-                                            sourceSize: Qt.size(26, 26)
-                                            smooth: true
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: entryArea
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        enabled: rowWrap.isEnabled
-                                        cursorShape: rowWrap.isEnabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-
-                                        onClicked: {
-                                            if (rowWrap.hasSub) {
-                                                root.pushSubmenu(rowWrap.modelData);
-                                            } else {
-                                                rowWrap.modelData.triggered();
-                                                root.closeRequested();
-                                            }
+                                    onClicked: {
+                                        if (rowWrap.hasSub) {
+                                            root.pushSubmenu(rowWrap.modelData);
+                                        } else {
+                                            rowWrap.modelData.triggered();
+                                            root.closeRequested();
                                         }
                                     }
                                 }

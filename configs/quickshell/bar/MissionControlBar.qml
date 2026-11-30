@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 import "../theme"
 import "../services"
+import "../components"
 
 PanelWindow {
     id: root
@@ -78,7 +79,7 @@ PanelWindow {
     TextMetrics {
         id: dsBadgeMetrics
         font.family: Theme.fontMono
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontSizeXs
         font.weight: Font.DemiBold
         text: "DS"
     }
@@ -86,7 +87,7 @@ PanelWindow {
     TextMetrics {
         id: vrrBadgeMetrics
         font.family: Theme.fontMono
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontSizeXs
         font.weight: Font.DemiBold
         text: "VRR"
     }
@@ -129,9 +130,9 @@ PanelWindow {
         RunningWindowsStrip {
             id: windowsStrip
             anchors.left: parent.left
-            anchors.leftMargin: 8
+            anchors.leftMargin: Theme.spacingSm
             anchors.right: mediaPill.visible ? mediaPill.left : rightZone.left
-            anchors.rightMargin: 12
+            anchors.rightMargin: Theme.spacingMd
             anchors.verticalCenter: parent.verticalCenter
             onMenuOpening: trayStrip.closeMenu()
         }
@@ -181,17 +182,17 @@ PanelWindow {
             // Flat JetBrains Mono Telemetry Readout (no box border)
             Row {
                 Layout.alignment: Qt.AlignVCenter
-                leftPadding: 4
-                rightPadding: 4
+                leftPadding: Theme.spacingXs
+                rightPadding: Theme.spacingXs
                 spacing: 10
 
                 Row {
-                    spacing: 4
+                    spacing: Theme.spacingXs
                     Text {
                         text: "CPU"
                         color: Theme.textMuted
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                         anchors.baseline: cpuVal.baseline
                     }
                     Text {
@@ -206,12 +207,12 @@ PanelWindow {
                 }
 
                 Row {
-                    spacing: 4
+                    spacing: Theme.spacingXs
                     Text {
                         text: "MEM"
                         color: Theme.textMuted
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                         anchors.baseline: memVal.baseline
                     }
                     Text {
@@ -227,12 +228,12 @@ PanelWindow {
 
                 Row {
                     visible: SystemMetrics.gpuAvailable
-                    spacing: 4
+                    spacing: Theme.spacingXs
                     Text {
                         text: "GPU"
                         color: Theme.textMuted
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                         anchors.baseline: gpuVal.baseline
                     }
                     Text {
@@ -259,7 +260,7 @@ PanelWindow {
                         color: GwmIpc.dp1DirectScanout ? Theme.accent : Theme.textMuted
                         opacity: GwmIpc.dp1DirectScanout ? 1.0 : 0.25
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                         font.weight: Font.DemiBold
 
                         Behavior on opacity {
@@ -274,7 +275,7 @@ PanelWindow {
                         color: GwmIpc.dp1VrrActive ? Theme.accent : Theme.textMuted
                         opacity: GwmIpc.dp1VrrActive ? 1.0 : 0.25
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                         font.weight: Font.DemiBold
 
                         Behavior on opacity {
@@ -296,8 +297,12 @@ PanelWindow {
                 implicitWidth: ccRow.implicitWidth + 14
                 radius: Theme.radiusXs
                 color: isActive
-                    ? (ccMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                    : (ccMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+                    ? (ccMouse.containsPress
+                        ? Theme.accentSoftPressed
+                        : (ccMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+                    : (ccMouse.containsPress
+                        ? Theme.bgPressed
+                        : (ccMouse.containsMouse ? Theme.bgSurfaceHover : "transparent"))
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
@@ -310,7 +315,7 @@ PanelWindow {
 
                     Row {
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 4
+                        spacing: Theme.spacingXs
 
                         Image {
                             anchors.verticalCenter: parent.verticalCenter
@@ -377,68 +382,41 @@ PanelWindow {
             }
 
             // Notification Bell Trigger -> NotificationDrawer
-            Rectangle {
+            IconButton {
                 id: bellBtn
                 readonly property bool isActive: root.activeDrawer === "notifications"
                 readonly property bool hasUnread: !NotificationService.dnd && NotificationService.unreadCount > 0
 
                 Layout.alignment: Qt.AlignVCenter
-                implicitHeight: 26
                 implicitWidth: 28
-                radius: Theme.radiusXs
-                color: isActive
-                    ? (bellMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                    : (bellMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+                size: 26
+                iconSize: 14
+                iconName: NotificationService.dnd ? "bell-off" : "bell"
+                active: isActive
+                warning: !isActive && NotificationService.dnd
+                elevated: false
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
 
-                Behavior on color {
-                    ColorAnimation { duration: Theme.animFast }
+                onClicked: {
+                    root.closeContextMenus();
+                    root.toggleDrawerRequested("notifications");
                 }
 
-                Item {
-                    anchors.centerIn: parent
-                    width: 16
-                    height: 16
-
-                    Image {
-                        anchors.centerIn: parent
-                        source: Theme.svgIcon(
-                            NotificationService.dnd ? "bell-off" : "bell",
-                            bellBtn.isActive
-                                ? Theme.accent
-                                : (NotificationService.dnd ? Theme.warning : Theme.textPrimary)
-                        )
-                        width: 14
-                        height: 14
-                        sourceSize: Qt.size(28, 28)
-                        smooth: true
-                    }
-
-                    Rectangle {
-                        visible: bellBtn.hasUnread
-                        anchors.top: parent.top
-                        anchors.right: parent.right
-                        width: 5
-                        height: 5
-                        radius: 3
-                        color: Theme.accent
-                    }
+                onRightClicked: {
+                    root.closeContextMenus();
+                    NotificationService.toggleDnd();
                 }
 
-                MouseArea {
-                    id: bellMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
-                    cursorShape: Qt.PointingHandCursor
-
-                    onClicked: mouse => {
-                        root.closeContextMenus();
-                        if (mouse.button === Qt.RightButton) {
-                            NotificationService.toggleDnd();
-                        } else {
-                            root.toggleDrawerRequested("notifications");
-                        }
-                    }
+                Rectangle {
+                    visible: bellBtn.hasUnread
+                    anchors.top: parent.top
+                    anchors.topMargin: 5
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    width: 5
+                    height: 5
+                    radius: 3
+                    color: Theme.accent
                 }
             }
 
@@ -454,8 +432,12 @@ PanelWindow {
                 implicitWidth: Math.max(root.clockSlotWidth, Math.ceil(clockText.implicitWidth)) + 14
                 radius: Theme.radiusXs
                 color: isActive
-                    ? (clockMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
-                    : (clockMouse.containsMouse ? Theme.bgSurfaceHover : Theme.bgSurface)
+                    ? (clockMouse.containsPress
+                        ? Theme.accentSoftPressed
+                        : (clockMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+                    : (clockMouse.containsPress
+                        ? Theme.bgPressed
+                        : (clockMouse.containsMouse ? Theme.bgSurfaceHover : "transparent"))
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
@@ -484,39 +466,19 @@ PanelWindow {
             }
 
             // Power Icon Trigger -> PowerMenu
-            Rectangle {
+            IconButton {
                 id: powerBtn
                 Layout.alignment: Qt.AlignVCenter
-                implicitHeight: 26
                 implicitWidth: 28
-                radius: Theme.radiusXs
-                color: powerMouse.containsMouse ? Theme.dangerSoftOpaque : Theme.bgSurface
+                size: 26
+                iconSize: 14
+                iconName: "power"
+                hoverDanger: true
+                elevated: false
 
-                Behavior on color {
-                    ColorAnimation { duration: Theme.animFast }
-                }
-
-                Image {
-                    anchors.centerIn: parent
-                    source: Theme.svgIcon(
-                        "power",
-                        powerMouse.containsMouse ? Theme.danger : Theme.textSecondary
-                    )
-                    width: 14
-                    height: 14
-                    sourceSize: Qt.size(28, 28)
-                    smooth: true
-                }
-
-                MouseArea {
-                    id: powerMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        root.closeContextMenus();
-                        root.togglePowerMenuRequested();
-                    }
+                onClicked: {
+                    root.closeContextMenus();
+                    root.togglePowerMenuRequested();
                 }
             }
         }

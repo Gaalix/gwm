@@ -54,6 +54,14 @@ ips_sharpen = false             # HDMI-A-1 subtle CAS sharpening pass
 ips_sharpen_strength = 0.35     # sharpening intensity (0.00..1.00)
 
 # ---------------------------------------------------------------------------
+# Smart VRR Allowlist (DP-1 WOLED — kills VRR gamma flicker on desktop/YouTube)
+# ---------------------------------------------------------------------------
+[vrr]
+mode = "games"                  # "games" (default), "fullscreen", or "off"
+allow_app_ids = ["ferrite", "gamescope", "mpv"]
+# deny_app_ids = []             # optional exact/prefix exclusions overriding matches in "games" mode
+
+# ---------------------------------------------------------------------------
 # Dual-CCD RT Runtime Hardening (Ryzen 9 7900X: CCD 1 compositor, CCD 0 games)
 # ---------------------------------------------------------------------------
 [runtime]

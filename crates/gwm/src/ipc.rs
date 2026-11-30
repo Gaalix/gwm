@@ -1159,4 +1159,115 @@ mod tests {
         loop_data.state.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn vrr_ipc_get_and_set_mode_updates_fullscreen_eligibility_and_broadcasts() {
+        let (dir, _display, mut event_loop, mut loop_data, _, _, _, _) =
+            setup_phase_4a_ipc_fixture("vrr-ipc");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let dp_id = loop_data
+            .state
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .unwrap()
+            .0;
+        let rect = gwm_core::LogicalRect::new(0, 0, 1280, 720);
+        // Add a fullscreen browser (non-game) and a fullscreen Steam game on DP-1.
+        let browser_id = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
+            app_id: Some(String::from("google-chrome")),
+            title: Some(String::from("YouTube")),
+            output: dp_id,
+            mode: gwm_core::WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let game_id = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
+            app_id: Some(String::from("steam_app_730")),
+            title: Some(String::from("Counter-Strike 2")),
+            output: dp_id,
+            mode: gwm_core::WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        loop_data.state.set_fullscreen(browser_id, true, None);
+        loop_data.state.set_fullscreen(game_id, true, None);
+
+        // In default `games` mode: Chrome is NOT VRR-eligible, CS2 IS VRR-eligible.
+        assert_eq!(
+            loop_data.state.core.windows.get(browser_id).unwrap().mode,
+            gwm_core::WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
+        assert_eq!(
+            loop_data.state.core.windows.get(game_id).unwrap().mode,
+            gwm_core::WindowMode::Fullscreen { vrr_eligible: true }
+        );
+
+        let (_sub_stream, mut sub_reader, snapshot) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+        assert_eq!(snapshot.vrr_mode, gwm_core::VrrMode::Games);
+
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+        send_request(
+            &mut req_stream,
+            &IpcRequest::GetVrrState,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcResponse>(&mut req_reader) {
+            IpcResponse::VrrState { vrr } => {
+                assert_eq!(vrr.mode, gwm_core::VrrMode::Games);
+                assert!(vrr.allow_app_ids.iter().any(|id| id == "ferrite"));
+            }
+            other => panic!("expected VrrState response, got {other:?}"),
+        }
+
+        // Switching to `off` disables VRR on CS2 and broadcasts VrrStateChanged.
+        send_request(
+            &mut req_stream,
+            &IpcRequest::SetVrrMode {
+                mode: gwm_core::VrrMode::Off,
+            },
+            &mut event_loop,
+            &mut loop_data,
+        );
+        match read_next_json::<IpcResponse>(&mut req_reader) {
+            IpcResponse::VrrState { vrr } => {
+                assert_eq!(vrr.mode, gwm_core::VrrMode::Off);
+            }
+            other => panic!("expected updated VrrState response, got {other:?}"),
+        }
+        assert_eq!(
+            loop_data.state.core.windows.get(game_id).unwrap().mode,
+            gwm_core::WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
+
+        let mut saw_vrr_event = false;
+        for _ in 0..4 {
+            let ev = read_next_json::<IpcEvent>(&mut sub_reader);
+            if matches!(
+                ev,
+                IpcEvent::VrrStateChanged {
+                    vrr: gwm_core::VrrState {
+                        mode: gwm_core::VrrMode::Off,
+                        ..
+                    }
+                }
+            ) {
+                saw_vrr_event = true;
+                break;
+            }
+        }
+        assert!(saw_vrr_event);
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

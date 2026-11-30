@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod ids;
 pub mod ipc;
 pub mod memory;
+pub mod pointer;
 pub mod snap;
 pub mod switcher;
 pub mod topology;
@@ -20,7 +21,8 @@ pub mod window;
 pub use config::{
     AccelProfile, CommandConfig, DEFAULT_STARTUP_DELAY_MS, GwmConfig, IdleConfig, InputConfig,
     KeyAction, KeybindingSpec, Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig,
-    StartupAppConfig, StartupAppMode, WindowRule, default_keybindings,
+    StartupAppConfig, StartupAppMode, VrrConfig, VrrMode, WindowRule, default_keybindings,
+    default_vrr_allow_app_ids,
 };
 pub use decoration::{
     SSD_BORDER_WIDTH, SSD_BUTTON_RIGHT_INSET, SSD_BUTTON_WIDTH, SSD_CORNER_RADIUS,
@@ -34,13 +36,17 @@ pub use geometry::{
 pub use ids::{MonitorRole, OutputId, OutputPresence, WindowId, WorkspaceId};
 pub use ipc::{
     DpmsAction, IpcEvent, IpcRequest, IpcResponse, MemorySnapshot, MonitorTarget, OsdKind,
-    OutputSnapshot, OverlayKind, ShaderPatch, ShaderState, StateSnapshot, WindowSnapshot,
+    OutputSnapshot, OverlayKind, ShaderPatch, ShaderState, StateSnapshot, VrrState, WindowSnapshot,
     decode_ndjson_line, encode_ndjson_line,
 };
 pub use memory::{
     DEFAULT_DIALOG_SIZE, FLOATING_CASCADE_OFFSET_PX, InitialPlacement, PersistedMode,
     PlacementRequest, PlacementSource, WindowMemoryEntry, WindowMemoryStore,
     resolve_initial_placement,
+};
+pub use pointer::{
+    CoalesceAction, CoalescedAbsoluteMotion, CoalescedMotion, CoalescedRelativeMotion,
+    DESKTOP_POINTER_COALESCE_INTERVAL_US, DesktopPointerCoalescer, FollowUpCoalesce,
 };
 pub use snap::{
     DragSnapEvaluation, SNAP_CORNER_HEIGHT, SNAP_EDGE_THRESHOLD, SNAP_PILL_CELL_GAP,

@@ -11,8 +11,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gwm_core::{
-    AccelProfile, DpmsAction, InputConfig, IpcEvent, LogicalPoint, MonitorRole, MonitorSpec,
-    MonitorTarget, OutputId, OutputPresence, OutputSnapshot, Topology, WindowMode,
+    AccelProfile, CoalesceAction, CoalescedMotion, DesktopPointerCoalescer, DpmsAction,
+    FollowUpCoalesce, InputConfig, IpcEvent, LogicalPoint, MonitorRole, MonitorSpec, MonitorTarget,
+    OutputId, OutputPresence, OutputSnapshot, Topology, WindowMode,
 };
 use slotmap::SecondaryMap;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
@@ -22,7 +23,8 @@ use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, VrrSupport};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
-    ButtonState, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
+    AbsolutePositionEvent, ButtonState, Event, InputBackend, InputEvent, KeyState,
+    KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -62,7 +64,7 @@ use crate::protocols::{
 };
 use crate::render::{self, GwmRenderElement, RenderCache};
 use crate::shaders::{self, DirectScanoutEligibility, OutputShaderPass};
-use crate::state::{CompositorState, OutputSet};
+use crate::state::{CompositorState, OutputSet, from_smithay_point, to_smithay_size};
 
 /// Fixed DRM primary node for the single-NVIDIA-GPU workstation (`/dev/dri/card1`).
 const TARGET_DRM_NODE_NAME: &str = "card1";
@@ -71,7 +73,13 @@ const TARGET_DRM_NODE_NAME: &str = "card1";
 const EMPTY_FRAME_CALLBACK_MIN_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Preferred primary-plane scanout color formats tested in priority order.
-const PREFERRED_COLOR_FORMATS: [Fourcc; 4] = [
+///
+/// NVIDIA 580 primary planes on RTX 4070 Ti SUPER accept `AB30`/`XB30` (`Abgr2101010` /
+/// `Xbgr2101010`) for 10-bit SDR scanout (`AR30`/`XR30` silently fail scanout and fall back to
+/// 8-bit `AR24`). 8-bit formats remain as fallbacks for HDMI/driver compatibility.
+const PREFERRED_COLOR_FORMATS: [Fourcc; 6] = [
+    Fourcc::Abgr2101010,
+    Fourcc::Xbgr2101010,
     Fourcc::Argb8888,
     Fourcc::Xrgb8888,
     Fourcc::Abgr8888,
@@ -326,14 +334,75 @@ impl DrmScanner {
     }
 }
 
+/// Guards DRM `VRR_ENABLED` transitions against the Smithay 0.7 `use_vrr` bug (where
+/// `AtomicDrmSurface::use_vrr` tests stale `pending.vrr` before updating it, so an incompatible
+/// transition only surfaces later as a `DrmCompositor::queue_frame` error).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct VrrGuardState {
+    /// Last applied DRM `VRR_ENABLED` state.
+    pub(crate) active: bool,
+    /// `true` while a fresh `VRR_ENABLED = 1` transition has not yet survived a `queue_frame`.
+    pub(crate) enable_pending_commit: bool,
+    /// Latched `true` after a `queue_frame` error forced fallback to `VRR_ENABLED = 0`; clears
+    /// automatically as soon as `want_vrr` becomes `false` (leaving fullscreen) to avoid
+    /// 240 Hz enable/fail oscillation.
+    pub(crate) fallback_latched: bool,
+}
+
+impl VrrGuardState {
+    #[must_use]
+    pub(crate) const fn new(active: bool) -> Self {
+        Self {
+            active,
+            enable_pending_commit: false,
+            fallback_latched: false,
+        }
+    }
+
+    /// Computes the effective target `VRR_ENABLED` state given raw policy `want_vrr`, resetting
+    /// any latched fallback once fullscreen exits (`want_vrr == false`).
+    pub(crate) const fn desired_vrr(&mut self, want_vrr: bool) -> bool {
+        if !want_vrr {
+            self.fallback_latched = false;
+            return false;
+        }
+        !self.fallback_latched
+    }
+
+    /// Records the outcome of calling `DrmCompositor::use_vrr(target)`.
+    pub(crate) const fn on_use_vrr_result(&mut self, target: bool, actual_enabled: bool) {
+        self.active = actual_enabled;
+        self.enable_pending_commit = target && actual_enabled;
+    }
+
+    /// Marks the active VRR state healthy once `DrmCompositor::queue_frame` succeeds.
+    pub(crate) const fn on_queue_frame_ok(&mut self) {
+        self.enable_pending_commit = false;
+    }
+
+    /// Returns `true` when a `queue_frame` failure should trigger a graceful `use_vrr(false)`
+    /// recovery fallback.
+    #[must_use]
+    pub(crate) const fn should_fallback_on_queue_failure(self) -> bool {
+        self.active || self.enable_pending_commit
+    }
+
+    /// Records that `queue_frame` failed and we fell back to `use_vrr(false)`.
+    pub(crate) const fn on_fallback_applied(&mut self, actual_enabled: bool) {
+        self.active = actual_enabled;
+        self.enable_pending_commit = false;
+        self.fallback_latched = true;
+    }
+}
+
 /// Live DRM scanout surface owned by an active output.
 struct ActiveOutputSurface {
     compositor: GbmDrmCompositor,
     crtc: crtc::Handle,
     /// Connector VRR capability queried at modeset (`VRR_ENABLED` starts explicitly `0`).
     vrr_support: VrrSupport,
-    /// Last applied DRM `VRR_ENABLED` state (updated strictly on fullscreen transitions).
-    vrr_active: bool,
+    /// Tracked DRM `VRR_ENABLED` state and Smithay 0.7 `use_vrr` failure-recovery guard.
+    vrr: VrrGuardState,
     /// Last logged `wp-tearing-control-v1` async presentation hint on this output.
     async_tearing_requested: bool,
 }
@@ -368,13 +437,24 @@ struct UdevLoopData {
     outputs: SecondaryMap<OutputId, OutputSlot>,
     loop_handle: LoopHandle<'static, Self>,
     idle_timer_token: Option<RegistrationToken>,
+    /// Monotonic origin timestamp for zero-allocation microsecond coalescing timestamps.
+    loop_started_at: Instant,
+    /// Lossless <=1000 Hz desktop pointer motion coalescer for 8000 Hz HID mice (bypassed 100%
+    /// when `PointerConstraint::Locked` is active for FPS games).
+    pointer_coalescer: DesktopPointerCoalescer,
+    /// One-shot `calloop::Timer` flushing deferred desktop pointer deltas within <= 1 ms when
+    /// mouse motion stops mid-window.
+    pointer_coalesce_timer: Option<RegistrationToken>,
     /// Timestamp of the last genuine user input event (avoids `calloop::Timer` churn on mouse motion).
     last_input_at: Instant,
     applied_config_generation: u64,
     /// Shared per-window border & backdrop ID cache for [`OutputDamageTracker`] stability.
     render_cache: RenderCache,
-    /// Reusable per-frame element buffer avoiding top-level heap allocations at 240 Hz.
+    /// Reusable per-frame raw element buffer avoiding top-level heap allocations at 240 Hz.
     elements_buf: Vec<GwmRenderElement>,
+    /// Reusable per-frame `[cursor..., PostProcessElement]` buffer so the hardware cursor plane
+    /// stays active above per-output GLES post-processing shaders with zero per-frame allocations.
+    post_elements_buf: Vec<GwmRenderElement>,
     /// Reusable scratch buffer for `flush_scheduled_outputs` (zero per-frame heap allocations).
     scheduled_outputs_buf: Vec<OutputId>,
 }
@@ -555,10 +635,14 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         outputs,
         loop_handle,
         idle_timer_token: None,
+        loop_started_at: Instant::now(),
+        pointer_coalescer: DesktopPointerCoalescer::default(),
+        pointer_coalesce_timer: None,
         last_input_at: Instant::now(),
         applied_config_generation,
         render_cache,
         elements_buf: Vec::with_capacity(64),
+        post_elements_buf: Vec::with_capacity(8),
         scheduled_outputs_buf: Vec::with_capacity(4),
     };
 
@@ -952,7 +1036,7 @@ fn activate_scanned_connector(
             compositor,
             crtc: crtc_handle,
             vrr_support,
-            vrr_active,
+            vrr: VrrGuardState::new(vrr_active),
             async_tearing_requested: false,
         });
         slot.park_reason = None;
@@ -1268,6 +1352,8 @@ fn handle_session_event(data: &mut UdevLoopData, event: SessionEvent) {
             data.session_active = false;
             data.state.protocols.screencopy.fail_all_pending();
             pointer_constraints::deactivate_active_constraint(&mut data.state);
+            cancel_pointer_coalesce_timer(data);
+            data.pointer_coalescer.reset();
             cancel_idle_timer(data);
             cancel_all_fallback_frame_callback_timers(data);
             data.libinput_context.suspend();
@@ -1287,6 +1373,8 @@ fn handle_session_event(data: &mut UdevLoopData, event: SessionEvent) {
             // Clear any stale modifier keys held across the VT switch.
             data.state.modifiers = ModifiersState::default();
             data.state.last_raw_pointer = None;
+            cancel_pointer_coalesce_timer(data);
+            data.pointer_coalescer.reset();
             if let Some(keyboard) = data.state.seat.get_keyboard() {
                 keyboard.set_modifier_state(ModifiersState::default());
             }
@@ -1361,6 +1449,128 @@ const fn is_button_activity(state: ButtonState) -> bool {
     matches!(state, ButtonState::Pressed)
 }
 
+/// Returns monotonic elapsed microseconds since compositor loop startup (clamped cleanly to `u64`).
+fn monotonic_now_us(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Cancels any pending one-shot desktop pointer coalescing flush timer.
+fn cancel_pointer_coalesce_timer(data: &mut UdevLoopData) {
+    if let Some(token) = data.pointer_coalesce_timer.take() {
+        data.loop_handle.remove(token);
+    }
+}
+
+/// Arms a one-shot flush timer for deferred desktop pointer motion (zero churn while already armed).
+fn arm_pointer_coalesce_timer(data: &mut UdevLoopData, delay_us: u64) {
+    if data.pointer_coalesce_timer.is_some() || !data.session_active {
+        return;
+    }
+    let delay = Duration::from_micros(delay_us.max(1));
+    match data
+        .loop_handle
+        .insert_source(Timer::from_duration(delay), move |_, (), loop_data| {
+            loop_data.pointer_coalesce_timer = None;
+            if !loop_data.session_active {
+                loop_data.pointer_coalescer.reset();
+                return TimeoutAction::Drop;
+            }
+            let now_us = monotonic_now_us(loop_data.loop_started_at);
+            if let Some(motion) = loop_data.pointer_coalescer.flush(now_us) {
+                dispatch_coalesced_desktop_motion(loop_data, motion);
+                apply_pending_redraw(loop_data);
+            }
+            TimeoutAction::Drop
+        }) {
+        Ok(token) => {
+            data.pointer_coalesce_timer = Some(token);
+        }
+        Err(err) => {
+            warn!(?err, "failed to arm desktop pointer coalescing flush timer");
+            let now_us = monotonic_now_us(data.loop_started_at);
+            if let Some(motion) = data.pointer_coalescer.flush(now_us) {
+                dispatch_coalesced_desktop_motion(data, motion);
+            }
+        }
+    }
+}
+
+/// Dispatches a single coalesced desktop motion payload and marks only affected outputs dirty.
+fn dispatch_coalesced_desktop_motion(data: &mut UdevLoopData, motion: CoalescedMotion) {
+    let old_pointer = data.state.pointer_location;
+    let was_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+
+    match motion {
+        CoalescedMotion::Relative(rel) => {
+            input::process_coalesced_relative_motion(&mut data.state, rel);
+        }
+        CoalescedMotion::Absolute(abs) => {
+            input::process_coalesced_absolute_motion(&mut data.state, abs);
+        }
+    }
+
+    mark_pointer_move_dirty_outputs(data, old_pointer, was_cursor_visible);
+}
+
+/// Flushes any buffered desktop pointer motion immediately before a button, scroll, or key event
+/// so clicks and shortcuts always observe the exact latest microsecond cursor position.
+fn flush_pending_desktop_motion(data: &mut UdevLoopData) {
+    if !data.pointer_coalescer.has_pending() {
+        return;
+    }
+    cancel_pointer_coalesce_timer(data);
+    let now_us = monotonic_now_us(data.loop_started_at);
+    if let Some(motion) = data.pointer_coalescer.flush(now_us) {
+        dispatch_coalesced_desktop_motion(data, motion);
+    }
+}
+
+/// Executes a [`CoalesceAction`] produced by [`DesktopPointerCoalescer`].
+fn handle_coalesced_motion_action(data: &mut UdevLoopData, action: CoalesceAction) {
+    match action {
+        CoalesceAction::Dispatch(motion) => {
+            cancel_pointer_coalesce_timer(data);
+            dispatch_coalesced_desktop_motion(data, motion);
+        }
+        CoalesceAction::Deferred { flush_after_us } => {
+            arm_pointer_coalesce_timer(data, flush_after_us);
+        }
+        CoalesceAction::FlushThen { prior, next } => {
+            cancel_pointer_coalesce_timer(data);
+            dispatch_coalesced_desktop_motion(data, prior);
+            match next {
+                FollowUpCoalesce::Dispatch(motion) => {
+                    dispatch_coalesced_desktop_motion(data, motion);
+                }
+                FollowUpCoalesce::Deferred { flush_after_us } => {
+                    arm_pointer_coalesce_timer(data, flush_after_us);
+                }
+            }
+        }
+    }
+}
+
+fn mark_pointer_move_dirty_outputs(
+    data: &mut UdevLoopData,
+    old_pointer: LogicalPoint,
+    was_cursor_visible: bool,
+) {
+    let is_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+    let pointer_dirty = pointer_motion_dirty_outputs(
+        &data.state.core.topology,
+        old_pointer,
+        data.state.pointer_location,
+        was_cursor_visible || is_cursor_visible,
+    );
+    if !pointer_dirty.is_empty() {
+        for (output_id, _) in data.state.core.topology.iter() {
+            if pointer_dirty.contains(output_id) {
+                data.state.pending_redraw.dirty.mark(output_id);
+            }
+        }
+    }
+}
+
 /// Handles `libinput` device add/remove and keyboard/pointer events.
 fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInputBackend>) {
     match event {
@@ -1395,23 +1605,67 @@ fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInpu
 
     let is_user_activity = is_user_activity_event(&event);
     let was_user_parked = is_user_activity && has_user_parked_outputs(data);
-    let old_pointer = data.state.pointer_location;
-    let was_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
 
-    input::process_input_event_with_scale(&mut data.state, event, None);
-
-    let is_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
-    let pointer_dirty = pointer_motion_dirty_outputs(
-        &data.state.core.topology,
-        old_pointer,
-        data.state.pointer_location,
-        was_cursor_visible || is_cursor_visible,
-    );
-    if !pointer_dirty.is_empty() {
-        for (output_id, _) in data.state.core.topology.iter() {
-            if pointer_dirty.contains(output_id) {
-                data.state.pending_redraw.dirty.mark(output_id);
+    match event {
+        InputEvent::PointerMotion { event } => {
+            // CRITICAL: Keep locked FPS relative pointer motion 100% unthrottled (raw 8000 Hz)
+            // while coalescing unconstrained desktop motion to <=1000 Hz with zero lost deltas.
+            if pointer_constraints::is_pointer_locked(&data.state) {
+                cancel_pointer_coalesce_timer(data);
+                data.pointer_coalescer.reset();
+                input::process_input_event_with_scale::<LibinputInputBackend>(
+                    &mut data.state,
+                    InputEvent::PointerMotion { event },
+                    None,
+                );
+            } else {
+                let delta = event.delta();
+                let delta_unaccel = event.delta_unaccel();
+                let utime_us = Event::time(&event);
+                let time_msec = Event::time_msec(&event);
+                let now_us = monotonic_now_us(data.loop_started_at);
+                let action = data.pointer_coalescer.push_relative(
+                    now_us,
+                    delta.x,
+                    delta.y,
+                    delta_unaccel.x,
+                    delta_unaccel.y,
+                    utime_us,
+                    time_msec,
+                );
+                handle_coalesced_motion_action(data, action);
             }
+        }
+        InputEvent::PointerMotionAbsolute { event } => {
+            if pointer_constraints::is_pointer_locked(&data.state) {
+                cancel_pointer_coalesce_timer(data);
+                data.pointer_coalescer.reset();
+                input::process_input_event_with_scale::<LibinputInputBackend>(
+                    &mut data.state,
+                    InputEvent::PointerMotionAbsolute { event },
+                    None,
+                );
+            } else {
+                let total_size = to_smithay_size(data.state.core.topology.total_bounding_size());
+                let raw = from_smithay_point(event.position_transformed(total_size));
+                let utime_us = Event::time(&event);
+                let time_msec = Event::time_msec(&event);
+                let now_us = monotonic_now_us(data.loop_started_at);
+                let action = data
+                    .pointer_coalescer
+                    .push_absolute(now_us, raw.x, raw.y, utime_us, time_msec);
+                handle_coalesced_motion_action(data, action);
+            }
+        }
+        other => {
+            // Flush any buffered desktop pointer deltas before buttons, scrolls, or keystrokes
+            // so clicks and shortcuts always land at the exact latest cursor position.
+            flush_pending_desktop_motion(data);
+            let old_pointer = data.state.pointer_location;
+            let was_cursor_visible =
+                !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+            input::process_input_event_with_scale(&mut data.state, other, None);
+            mark_pointer_move_dirty_outputs(data, old_pointer, was_cursor_visible);
         }
     }
 
@@ -2103,15 +2357,17 @@ fn sync_output_vrr_and_tearing(
     scanout: &OutputScanoutInspection,
 ) -> bool {
     let vrr_capable = !matches!(active.vrr_support, VrrSupport::NotSupported);
-    let want_vrr =
+    let policy_want_vrr =
         shaders::should_enable_vrr(role, vrr_capable, scanout.has_vrr_eligible_fullscreen);
-    if want_vrr != active.vrr_active {
+    let want_vrr = active.vrr.desired_vrr(policy_want_vrr);
+    if want_vrr != active.vrr.active {
         match active.compositor.use_vrr(want_vrr) {
             Ok(()) => {
-                active.vrr_active = active.compositor.vrr_enabled();
+                let actual = active.compositor.vrr_enabled();
+                active.vrr.on_use_vrr_result(want_vrr, actual);
                 info!(
                     ?output_id,
-                    vrr_active = active.vrr_active,
+                    vrr_active = active.vrr.active,
                     "updated DP-1 conditional fullscreen-only VRR_ENABLED state"
                 );
             }
@@ -2122,7 +2378,11 @@ fn sync_output_vrr_and_tearing(
                     ?err,
                     "failed to toggle DRM VRR_ENABLED"
                 );
-                active.vrr_active = active.compositor.vrr_enabled();
+                let actual = active.compositor.vrr_enabled();
+                active.vrr.on_use_vrr_result(false, actual);
+                if want_vrr && !actual {
+                    active.vrr.fallback_latched = true;
+                }
             }
         }
     }
@@ -2134,7 +2394,7 @@ fn sync_output_vrr_and_tearing(
     let want_async = shaders::should_request_async_tearing(
         role,
         scanout.fullscreen_surface.is_some(),
-        active.vrr_active,
+        active.vrr.active,
         wants_tearing,
     );
     if want_async != active.async_tearing_requested {
@@ -2146,11 +2406,28 @@ fn sync_output_vrr_and_tearing(
         );
     }
 
-    active.vrr_active
+    active.vrr.active
+}
+
+/// Computes `DrmCompositor::render_frame` flags for an output frame.
+///
+/// Hardware cursor-plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`) is ALWAYS enabled — including on
+/// desktop when `srgb_clamp` / `ips_sharpen` post-processing is active — because cursor elements
+/// are kept on top of `PostProcessElement` rather than baked into the offscreen FBO.
+/// Primary-plane direct scanout (`ALLOW_PRIMARY_PLANE_SCANOUT`) remains strictly gated on
+/// `ds_eligible && !has_post_process`.
+#[must_use]
+pub(crate) fn compute_frame_flags(ds_eligible: bool, has_post_process: bool) -> FrameFlags {
+    if ds_eligible && !has_post_process {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+    } else {
+        FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+    }
 }
 
 /// Builds raw elements for `output_id`, executes any active per-output GLES post-process shader
-/// pass (bypassing sRGB clamp during Direct Scanout), and returns `(post_element, frame_flags)`.
+/// pass on the scene (excluding the cursor so desktop cursor motion stays on the hardware cursor
+/// plane), and returns `(use_post_elements_buf, frame_flags)`.
 fn prepare_output_frame_elements(
     data: &mut UdevLoopData,
     output_id: OutputId,
@@ -2158,7 +2435,7 @@ fn prepare_output_frame_elements(
     bounds: gwm_core::LogicalRect,
     clear_color: Color32F,
     scanout: &OutputScanoutInspection,
-) -> (Option<GwmRenderElement>, FrameFlags) {
+) -> (bool, FrameFlags) {
     let scale = Scale::from(1.0);
     let now = Instant::now();
     let shader_cfg = *data.state.shader_state();
@@ -2177,39 +2454,68 @@ fn prepare_output_frame_elements(
     let pass = render::output_shader_pass(&data.state, output_id, now, ds_eligible);
 
     data.elements_buf.clear();
-    render::build_raw_output_elements(
-        &mut data.renderer,
-        &mut data.state,
-        &mut data.render_cache,
-        output_id,
-        scale,
-        &mut data.elements_buf,
-    );
+    data.post_elements_buf.clear();
 
-    let post_element = if matches!(pass, OutputShaderPass::None) {
+    let use_post_buf = if matches!(pass, OutputShaderPass::None) {
         data.render_cache.shaders.invalidate_output(output_id);
-        None
+        render::build_raw_output_elements(
+            &mut data.renderer,
+            &mut data.state,
+            &mut data.render_cache,
+            output_id,
+            scale,
+            &mut data.elements_buf,
+        );
+        false
     } else {
+        // Render ONLY non-cursor scene layers into the cached offscreen post-process FBO so
+        // moving the mouse never invalidates the offscreen FBO or triggers a full GLES pass.
+        render::build_raw_output_scene_elements(
+            &mut data.renderer,
+            &mut data.state,
+            &mut data.render_cache,
+            output_id,
+            scale,
+            &mut data.elements_buf,
+        );
         let dest_local = Rectangle::<i32, Logical>::new((0, 0).into(), (bounds.w, bounds.h).into());
-        data.render_cache
-            .shaders
-            .render_output_pass(
+        if let Some(post_elem) = data.render_cache.shaders.render_output_pass(
+            &mut data.renderer,
+            output_id,
+            dest_local,
+            scale,
+            clear_color,
+            &data.elements_buf,
+            pass,
+        ) {
+            // Keep cursor elements in front of `PostProcessElement` (`Kind::Cursor` at z-index 0)
+            // so `DrmCompositor` assigns them to the hardware DRM cursor plane on desktop.
+            render::push_output_cursor_elements(
                 &mut data.renderer,
+                &mut data.state,
                 output_id,
-                dest_local,
                 scale,
-                clear_color,
-                &data.elements_buf,
-                pass,
-            )
-            .map(GwmRenderElement::PostProcess)
+                &mut data.post_elements_buf,
+            );
+            data.post_elements_buf
+                .push(GwmRenderElement::PostProcess(post_elem));
+            true
+        } else {
+            // Post-process shader failed: rebuild full raw elements including cursor cleanly.
+            render::build_raw_output_elements(
+                &mut data.renderer,
+                &mut data.state,
+                &mut data.render_cache,
+                output_id,
+                scale,
+                &mut data.elements_buf,
+            );
+            false
+        }
     };
-    let frame_flags = if ds_eligible && post_element.is_none() {
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-    } else {
-        FrameFlags::empty()
-    };
-    (post_element, frame_flags)
+
+    let frame_flags = compute_frame_flags(ds_eligible, use_post_buf);
+    (use_post_buf, frame_flags)
 }
 
 /// Renders and queues a single frame for `output_id` via its independent [`DrmCompositor`],
@@ -2230,7 +2536,7 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     };
     let clear_color = Color32F::from(render::background_color_for_role(role));
     let scanout = inspect_output_scanout_state(&data.state, output_id);
-    let (post_element, frame_flags) =
+    let (use_post_buf, frame_flags) =
         prepare_output_frame_elements(data, output_id, role, bounds, clear_color, &scanout);
 
     let Some(slot) = data.outputs.get_mut(output_id) else {
@@ -2242,8 +2548,11 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     };
 
     let vrr_active = sync_output_vrr_and_tearing(active, &data.state, output_id, role, &scanout);
-    let post_slice = post_element.as_ref().map(std::slice::from_ref);
-    let render_elements = post_slice.unwrap_or(&data.elements_buf);
+    let render_elements = if use_post_buf {
+        &data.post_elements_buf
+    } else {
+        &data.elements_buf
+    };
 
     let render_result = match active.compositor.render_frame(
         &mut data.renderer,
@@ -2295,25 +2604,15 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     // Drop `RenderFrameResult` before queuing to ensure primary swapchain slots are released promptly.
     drop(render_result);
 
-    // Always retain client buffers from the raw `elements_buf` so `linux-drm-syncobj-v1` release
-    // timelines signal accurately post-vblank even when a post-process shader quad was submitted.
+    // Always retain client buffers from the raw `elements_buf` (and any client cursor surface in
+    // `post_elements_buf`) so `linux-drm-syncobj-v1` release timelines signal accurately post-vblank.
     let mut retained = std::mem::take(&mut slot.spare_retained_buffers);
     retained.refill_from_elements(&mut data.renderer, &data.elements_buf);
-
-    match active.compositor.queue_frame(retained) {
-        Ok(()) => {
-            slot.render_state.on_frame_queued();
-        }
-        Err(err) => {
-            warn!(
-                ?output_id,
-                crtc = ?active.crtc,
-                ?err,
-                "DrmCompositor::queue_frame failed"
-            );
-            slot.render_state.on_empty_frame();
-        }
+    if use_post_buf {
+        retained.extend_from_elements(&mut data.renderer, &data.post_elements_buf);
     }
+
+    let vrr_active = submit_queued_output_frame(slot, output_id, retained, vrr_active);
 
     data.state
         .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
@@ -2322,6 +2621,63 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         .screencopy
         .record_output_damaged(output_id);
     maybe_fulfill_screencopy(data, output_id);
+}
+
+/// Submits a rendered frame to `DrmCompositor::queue_frame`, applying Smithay 0.7 `use_vrr`
+/// error recovery (`VRR_ENABLED = 0` fallback + latch + immediate retry) if a VRR transition
+/// causes `queue_frame` to fail.
+fn submit_queued_output_frame(
+    slot: &mut OutputSlot,
+    output_id: OutputId,
+    retained: drm_syncobj::RetainedFrameBuffers,
+    vrr_active: bool,
+) -> bool {
+    let Some(active) = slot.active.as_mut() else {
+        slot.render_state.reset();
+        return vrr_active;
+    };
+
+    match active.compositor.queue_frame(retained) {
+        Ok(()) => {
+            active.vrr.on_queue_frame_ok();
+            slot.render_state.on_frame_queued();
+            vrr_active
+        }
+        Err(err) => {
+            warn!(
+                ?output_id,
+                crtc = ?active.crtc,
+                vrr_active = active.vrr.active,
+                ?err,
+                "DrmCompositor::queue_frame failed"
+            );
+            // Smithay 0.7 `AtomicDrmSurface::use_vrr` tests stale `pending.vrr` before mutating it;
+            // if a VRR transition causes `queue_frame` to fail, gracefully fall back to
+            // `VRR_ENABLED = 0`, latch until fullscreen exits, and reschedule a clean retry frame.
+            if active.vrr.should_fallback_on_queue_failure() {
+                warn!(
+                    ?output_id,
+                    crtc = ?active.crtc,
+                    "falling back to VRR_ENABLED=0 after queue_frame failure on VRR transition"
+                );
+                if let Err(vrr_err) = active.compositor.use_vrr(false) {
+                    warn!(
+                        ?output_id,
+                        ?vrr_err,
+                        "failed disabling VRR_ENABLED during queue_frame recovery"
+                    );
+                }
+                let actual = active.compositor.vrr_enabled();
+                active.vrr.on_fallback_applied(actual);
+                slot.render_state.reset();
+                slot.render_state.mark_dirty();
+                active.vrr.active
+            } else {
+                slot.render_state.on_empty_frame();
+                vrr_active
+            }
+        }
+    }
 }
 
 /// Fulfills any actionable `wlr-screencopy` captures targeting `output_id` via offscreen GLES
@@ -2374,6 +2730,7 @@ fn drain_protocol_queues(data: &mut UdevLoopData) {
 /// Clears all active CRTCs cleanly on compositor shutdown.
 fn teardown_outputs(data: &mut UdevLoopData) {
     data.state.protocols.screencopy.fail_all_pending();
+    cancel_pointer_coalesce_timer(data);
     cancel_all_fallback_frame_callback_timers(data);
     if !data.session_active {
         return;
@@ -3074,5 +3431,70 @@ mod tests {
         let (primary_lin, fallback_lin) = partition_drm_render_formats(&linear_only);
         assert_eq!(primary_lin, linear_only);
         assert_eq!(fallback_lin, linear_only);
+    }
+
+    #[test]
+    fn preferred_color_formats_prioritize_nvidia_10bit_ab30_xb30_with_8bit_fallback() {
+        assert_eq!(PREFERRED_COLOR_FORMATS[0], Fourcc::Abgr2101010);
+        assert_eq!(PREFERRED_COLOR_FORMATS[1], Fourcc::Xbgr2101010);
+        assert_eq!(PREFERRED_COLOR_FORMATS[2], Fourcc::Argb8888);
+        assert_eq!(PREFERRED_COLOR_FORMATS[3], Fourcc::Xrgb8888);
+        // Never request AR30/XR30 (which silently fail scanout on NVIDIA 580 primary planes).
+        assert!(!PREFERRED_COLOR_FORMATS.contains(&Fourcc::Argb2101010));
+        assert!(!PREFERRED_COLOR_FORMATS.contains(&Fourcc::Xrgb2101010));
+    }
+
+    #[test]
+    fn compute_frame_flags_always_enables_cursor_plane_and_gates_primary_direct_scanout() {
+        // Desktop with sRGB clamp post-process: hardware cursor plane ON, primary DS OFF.
+        assert_eq!(
+            compute_frame_flags(false, true),
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Direct scanout blocked by post-process (e.g. OLED idle dim): cursor plane ON, DS OFF.
+        assert_eq!(
+            compute_frame_flags(true, true),
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Desktop without post-process: cursor plane ON, primary DS OFF.
+        assert_eq!(
+            compute_frame_flags(false, false),
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Eligible solo/fullscreen without post-process: BOTH primary DS and cursor plane ON.
+        assert_eq!(
+            compute_frame_flags(true, false),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+    }
+
+    #[test]
+    fn vrr_guard_recovers_from_queue_frame_failure_and_resets_on_fullscreen_exit() {
+        let mut guard = VrrGuardState::new(false);
+        assert!(!guard.desired_vrr(false));
+
+        // Game enters fullscreen -> enables VRR.
+        assert!(guard.desired_vrr(true));
+        guard.on_use_vrr_result(true, true);
+        assert!(guard.active);
+        assert!(guard.should_fallback_on_queue_failure());
+
+        // Simulated Smithay 0.7 `use_vrr` bug: `queue_frame` fails -> fall back to VRR=0 and latch.
+        guard.on_fallback_applied(false);
+        assert!(!guard.active);
+        assert!(guard.fallback_latched);
+        // Must NOT bounce back to true while still in the same fullscreen session.
+        assert!(!guard.desired_vrr(true));
+
+        // Leaving fullscreen clears the latch so future fullscreen games can attempt VRR again.
+        assert!(!guard.desired_vrr(false));
+        assert!(!guard.fallback_latched);
+        assert!(guard.desired_vrr(true));
+
+        // Healthy commit clears pending flag cleanly.
+        guard.on_use_vrr_result(true, true);
+        guard.on_queue_frame_ok();
+        assert!(guard.active);
+        assert!(!guard.enable_pending_commit);
     }
 }

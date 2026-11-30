@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gwm_core::{
     DpmsAction, IpcEvent, IpcRequest, IpcResponse, LogicalRect, MemorySnapshot, MonitorRole,
     MonitorTarget, OsdKind, OutputPresence, OutputSnapshot, OverlayKind, PersistedMode,
-    ShaderPatch, ShaderState, SnapDropZone, SnapPreset, StateSnapshot, WindowMode, WindowSnapshot,
-    decode_ndjson_line, encode_ndjson_line,
+    ShaderPatch, ShaderState, SnapDropZone, SnapPreset, StateSnapshot, VrrMode, VrrState,
+    WindowMode, WindowSnapshot, decode_ndjson_line, encode_ndjson_line,
 };
 use serde::Serialize;
 
@@ -127,6 +127,11 @@ enum Command {
         #[command(subcommand)]
         action: ShaderCommand,
     },
+    /// Inspect or change `DP-1` WOLED smart VRR policy (`games`, `fullscreen`, or `off`).
+    Vrr {
+        #[command(subcommand)]
+        action: VrrCommand,
+    },
     /// Live-reload `config.toml` without restarting the compositor.
     Reload,
     /// Control display power state (DPMS off/on/toggle) without scrambling windows.
@@ -183,6 +188,34 @@ enum CliShaderToggle {
     On,
     Off,
     Toggle,
+}
+
+#[derive(Debug, Subcommand, Eq, PartialEq)]
+enum VrrCommand {
+    /// Print current `DP-1` VRR policy, allowlist, and hardware active state.
+    Status,
+    /// Switch `DP-1` VRR policy live (`games`, `fullscreen`, or `off`).
+    Mode {
+        /// Desired VRR activation policy.
+        mode: CliVrrMode,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliVrrMode {
+    Games,
+    Fullscreen,
+    Off,
+}
+
+impl From<CliVrrMode> for VrrMode {
+    fn from(value: CliVrrMode) -> Self {
+        match value {
+            CliVrrMode::Games => Self::Games,
+            CliVrrMode::Fullscreen => Self::Fullscreen,
+            CliVrrMode::Off => Self::Off,
+        }
+    }
 }
 
 impl ShaderCommand {
@@ -531,6 +564,14 @@ impl Command {
                 app_id: app_id.clone(),
             },
             Self::Shader { action } => action.to_ipc_request(None),
+            Self::Vrr {
+                action: VrrCommand::Status,
+            } => IpcRequest::GetVrrState,
+            Self::Vrr {
+                action: VrrCommand::Mode { mode },
+            } => IpcRequest::SetVrrMode {
+                mode: (*mode).into(),
+            },
             Self::Reload => IpcRequest::ReloadConfig,
             Self::Dpms { action, target } => IpcRequest::SetDpms {
                 action: (*action).into(),
@@ -607,6 +648,7 @@ impl SubscriberState {
             IpcEvent::OutputsSwapped
             | IpcEvent::ConfigReloaded
             | IpcEvent::ShaderStateChanged { .. }
+            | IpcEvent::VrrStateChanged { .. }
             | IpcEvent::SwitcherStateChanged { .. }
             | IpcEvent::OverlayRequested { .. }
             | IpcEvent::OsdRequested { .. }
@@ -909,6 +951,32 @@ fn format_memory_human(entries: &[MemorySnapshot]) -> String {
         .join("\n")
 }
 
+const fn format_vrr_mode(mode: VrrMode) -> &'static str {
+    match mode {
+        VrrMode::Games => "games",
+        VrrMode::Fullscreen => "fullscreen",
+        VrrMode::Off => "off",
+    }
+}
+
+fn format_vrr_state_human(vrr: &VrrState) -> String {
+    let allow = if vrr.allow_app_ids.is_empty() {
+        String::from("-")
+    } else {
+        vrr.allow_app_ids.join(",")
+    };
+    let deny = if vrr.deny_app_ids.is_empty() {
+        String::from("-")
+    } else {
+        vrr.deny_app_ids.join(",")
+    };
+    format!(
+        "mode={} dp1_vrr_active={} allow=[{allow}] deny=[{deny}]",
+        format_vrr_mode(vrr.mode),
+        vrr.dp1_vrr_active,
+    )
+}
+
 fn format_shader_state_human(shaders: &ShaderState) -> String {
     format!(
         "srgb_clamp={} ips_sharpen={} (strength={:.2}) oled_idle_dim={} (timeout={}s factor={:.2} current={:.2})",
@@ -964,6 +1032,11 @@ fn format_event_human(event: &IpcEvent) -> String {
         IpcEvent::ShaderStateChanged { shaders } => format!(
             "shader_state_changed srgb={} sharpen={} idle_dim={}",
             shaders.srgb_clamp, shaders.ips_sharpen, shaders.oled_idle_dim
+        ),
+        IpcEvent::VrrStateChanged { vrr } => format!(
+            "vrr_state_changed mode={} dp1_vrr_active={}",
+            format_vrr_mode(vrr.mode),
+            vrr.dp1_vrr_active
         ),
         IpcEvent::ConfigReloaded => String::from("config_reloaded"),
         IpcEvent::SwitcherStateChanged {
@@ -1027,6 +1100,7 @@ fn format_response_output(response: &IpcResponse, json: bool) -> Result<Option<S
         IpcResponse::Windows { windows } => Ok(Some(format_windows_human(windows))),
         IpcResponse::Memory { entries } => Ok(Some(format_memory_human(entries))),
         IpcResponse::ShaderState { shaders } => Ok(Some(format_shader_state_human(shaders))),
+        IpcResponse::VrrState { vrr } => Ok(Some(format_vrr_state_human(vrr))),
         IpcResponse::Subscribed { .. } => Ok(None),
         IpcResponse::Error { message } => bail!("{message}"),
     }
@@ -1438,6 +1512,7 @@ mod tests {
             focused_window: Some(10),
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
+            vrr_mode: VrrMode::Games,
         };
 
         let mut state = SubscriberState::from_snapshot(snapshot);
@@ -1532,6 +1607,7 @@ mod tests {
             focused_window: Some(10),
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
+            vrr_mode: VrrMode::Games,
         };
 
         let close_line = encode_ndjson_line(&IpcEvent::WindowClosed { window_id: 10 }).unwrap();
@@ -1564,6 +1640,7 @@ mod tests {
             focused_window: None,
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
+            vrr_mode: VrrMode::Games,
         };
         let mut state = SubscriberState::from_snapshot(snapshot);
 
@@ -1858,6 +1935,44 @@ mod tests {
                 shaders: ShaderState::default(),
             }),
             "shader_state_changed srgb=true sharpen=false idle_dim=false"
+        );
+    }
+
+    #[test]
+    fn cli_parses_vrr_commands_and_formats_vrr_responses_and_events() {
+        let status = Cli::try_parse_from(["gwmctl", "vrr", "status"]).unwrap();
+        assert_eq!(status.command.to_ipc_request(), IpcRequest::GetVrrState);
+
+        let mode_games = Cli::try_parse_from(["gwmctl", "vrr", "mode", "games"]).unwrap();
+        assert_eq!(
+            mode_games.command.to_ipc_request(),
+            IpcRequest::SetVrrMode {
+                mode: VrrMode::Games,
+            }
+        );
+
+        let mode_off = Cli::try_parse_from(["gwmctl", "vrr", "mode", "off"]).unwrap();
+        assert_eq!(
+            mode_off.command.to_ipc_request(),
+            IpcRequest::SetVrrMode { mode: VrrMode::Off }
+        );
+
+        let vrr = VrrState {
+            mode: VrrMode::Games,
+            allow_app_ids: vec![String::from("ferrite"), String::from("mpv")],
+            deny_app_ids: Vec::new(),
+            dp1_vrr_active: true,
+        };
+        let human = format_response_output(&IpcResponse::VrrState { vrr: vrr.clone() }, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            human,
+            "mode=games dp1_vrr_active=true allow=[ferrite,mpv] deny=[-]"
+        );
+        assert_eq!(
+            format_event_human(&IpcEvent::VrrStateChanged { vrr }),
+            "vrr_state_changed mode=games dp1_vrr_active=true"
         );
     }
 }

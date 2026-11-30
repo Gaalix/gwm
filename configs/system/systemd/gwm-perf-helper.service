@@ -1,0 +1,17 @@
+[Unit]
+Description=gwm Wayland-native NVIDIA Ada undervolt + dynamic Ryzen per-CCD EPP helper
+After=multi-user.target nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gwm-perf-helper --daemon --group gal-borinc
+RuntimeDirectory=gwm-perf
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

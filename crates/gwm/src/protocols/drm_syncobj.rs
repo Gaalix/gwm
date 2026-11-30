@@ -93,6 +93,15 @@ impl RetainedFrameBuffers {
         E: RenderElement<R>,
     {
         self.buffers.clear();
+        self.extend_from_elements(renderer, elements);
+    }
+
+    /// Appends every Wayland client buffer referenced by `elements` into the retained set.
+    pub(crate) fn extend_from_elements<R, E>(&mut self, renderer: &mut R, elements: &[E])
+    where
+        R: Renderer,
+        E: RenderElement<R>,
+    {
         for element in elements {
             if let Some(UnderlyingStorage::Wayland(buffer)) = element.underlying_storage(renderer) {
                 self.buffers.push(buffer.clone());

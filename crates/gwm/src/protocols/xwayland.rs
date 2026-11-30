@@ -5,8 +5,8 @@ use std::os::fd::OwnedFd;
 use std::process::Stdio;
 
 use gwm_core::{
-    IpcEvent, LogicalRect, LogicalSize, MonitorRole, PlacementRequest, PlacementSource, SsdLayout,
-    WindowId, WindowMode, WindowRecord, resolve_initial_placement,
+    IpcEvent, LogicalRect, LogicalSize, PlacementRequest, PlacementSource, SsdLayout, WindowId,
+    WindowMode, WindowRecord, resolve_initial_placement,
 };
 use smithay::desktop::Window;
 use smithay::reexports::calloop::LoopHandle;
@@ -600,15 +600,20 @@ impl XwmHandler for CompositorState {
         let title = extract_title(&surface.title());
 
         let mut changed = false;
+        let mut app_id_changed = false;
         if let Some(record) = self.core.windows.get_mut(window_id) {
             if record.app_id != app_id {
                 record.app_id = app_id;
                 changed = true;
+                app_id_changed = true;
             }
             if record.title != title {
                 record.title = title;
                 changed = true;
             }
+        }
+        if app_id_changed && self.refresh_window_vrr_eligibility(window_id) {
+            changed = true;
         }
         if changed && let Some(snap) = self.window_snapshot(window_id) {
             self.mark_window_outputs_dirty(window_id);
@@ -1171,15 +1176,13 @@ fn resolve_x11_initial_mode(
     placement_source: PlacementSource,
     is_dialog: bool,
     surface: &X11Surface,
-    role: MonitorRole,
+    vrr_eligible: bool,
 ) -> WindowMode {
     if is_dialog {
         return placement_mode;
     }
     if surface.is_fullscreen() {
-        WindowMode::Fullscreen {
-            vrr_eligible: role == MonitorRole::Primary,
-        }
+        WindowMode::Fullscreen { vrr_eligible }
     } else if crate::state::should_honor_precommit_maximize(
         placement_source,
         is_dialog,
@@ -1248,12 +1251,13 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
     let Some(output_record) = state.core.topology.get(output_id) else {
         return;
     };
+    let vrr_eligible = state.is_fullscreen_vrr_eligible(output_id, app_id.as_deref());
     let mode = resolve_x11_initial_mode(
         placement.mode,
         placement.source,
         is_dialog,
         &surface,
-        output_record.spec.role,
+        vrr_eligible,
     );
 
     let record = WindowRecord {

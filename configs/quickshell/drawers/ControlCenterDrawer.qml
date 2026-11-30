@@ -606,7 +606,7 @@ PanelWindow {
                     }
 
                     // ---------------------------------------------------------
-                    // 4. Display Shaders (sRGB Clamp & IPS Sharpen)
+                    // 4. Display Brightness (DDC/CI) & Display Shaders
                     // ---------------------------------------------------------
                     Rectangle {
                         Layout.fillWidth: true
@@ -614,21 +614,91 @@ PanelWindow {
                         color: Theme.divider
                     }
 
-                    GridLayout {
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        columns: 2
-                        columnSpacing: Theme.spacingSm
+                        spacing: Theme.spacingSm
 
-                        ShaderToggleBtn {
-                            label: "sRGB"
-                            active: GwmIpc.srgbClamp
-                            onClicked: GwmIpc.toggleSrgbClamp()
+                        // Hardware DDC/CI Brightness Sliders (hidden until ddcutil detects readable monitors)
+                        ColumnLayout {
+                            visible: BrightnessService.available && BrightnessService.displays.length > 0
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingSm
+
+                            SectionHeader {
+                                title: "Display"
+                                trailing: ""
+                            }
+
+                            Repeater {
+                                model: BrightnessService.displays
+
+                                delegate: ColumnLayout {
+                                    id: brightnessRow
+                                    required property var modelData
+                                    required property int index
+
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: Theme.spacingSm
+
+                                        Image {
+                                            Layout.preferredWidth: 13
+                                            Layout.preferredHeight: 13
+                                            Layout.alignment: Qt.AlignVCenter
+                                            source: Theme.svgIcon("monitor", Theme.textSecondary)
+                                            sourceSize: Qt.size(26, 26)
+                                            smooth: true
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: brightnessRow.modelData ? brightnessRow.modelData.label : ""
+                                            color: Theme.textPrimary
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: Theme.fontSizeXs
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            text: (brightnessRow.modelData ? brightnessRow.modelData.percent : 0) + "%"
+                                            color: Theme.textSecondary
+                                            font.family: Theme.fontMono
+                                            font.pixelSize: Theme.fontSizeXs
+                                        }
+                                    }
+
+                                    Slider {
+                                        Layout.fillWidth: true
+                                        value: brightnessRow.modelData ? brightnessRow.modelData.value : 0.0
+                                        trackHeight: 4
+                                        stepSize: 0.05
+                                        onSeekValue: v => BrightnessService.setBrightness(brightnessRow.index, v)
+                                        onWheelStep: d => BrightnessService.adjustBrightness(brightnessRow.index, d)
+                                    }
+                                }
+                            }
                         }
 
-                        ShaderToggleBtn {
-                            label: "Sharpen"
-                            active: GwmIpc.ipsSharpen
-                            onClicked: GwmIpc.toggleIpsSharpen()
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 2
+                            columnSpacing: Theme.spacingSm
+
+                            ShaderToggleBtn {
+                                label: "sRGB"
+                                active: GwmIpc.srgbClamp
+                                onClicked: GwmIpc.toggleSrgbClamp()
+                            }
+
+                            ShaderToggleBtn {
+                                label: "Sharpen"
+                                active: GwmIpc.ipsSharpen
+                                onClicked: GwmIpc.toggleIpsSharpen()
+                            }
                         }
                     }
                 }

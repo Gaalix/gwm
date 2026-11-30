@@ -30,13 +30,17 @@ use tracing::debug;
 use crate::state::CompositorState;
 
 /// Outcome of evaluating an active pointer constraint for a relative pointer motion delta.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ConstrainedMotion {
     /// No active pointer constraint governs this motion; proceed with normal seam mapping.
     Unconstrained,
     /// Pointer is locked in place: keep `state.pointer_location` frozen, bypass seam warping,
-    /// and deliver only `RelativeMotionEvent`s.
-    Locked,
+    /// and deliver only `RelativeMotionEvent`s directly to `(surface, origin)` without repeating
+    /// `surface_geometry_for`.
+    Locked {
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+    },
     /// Pointer is confined inside a surface region: move to this clamped global coordinate
     /// without crossing the monitor seam, and deliver both `MotionEvent` and `RelativeMotionEvent`.
     Confined(LogicalPoint),
@@ -94,7 +98,10 @@ pub(crate) fn evaluate_pointer_motion(
         }
 
         match &*constraint {
-            PointerConstraint::Locked(_) => ConstrainedMotion::Locked,
+            PointerConstraint::Locked(_) => ConstrainedMotion::Locked {
+                surface: focused.clone(),
+                origin: geo.origin,
+            },
             PointerConstraint::Confined(confined) => {
                 let clamped_local = confine_surface_local_point(
                     current_local,
@@ -165,15 +172,6 @@ pub(crate) fn is_pointer_locked(state: &CompositorState) -> bool {
     with_pointer_constraint(&focused, &pointer, |constraint| {
         constraint.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Locked(_)))
     })
-}
-
-/// Returns the global logical origin of `surface` for forwarding `RelativeMotionEvent` focus
-/// metadata while a pointer lock is active.
-pub(crate) fn focused_surface_origin(
-    state: &CompositorState,
-    surface: &WlSurface,
-) -> Point<f64, Logical> {
-    surface_geometry_for(state, surface).map_or_else(|| Point::new(0.0, 0.0), |geo| geo.origin)
 }
 
 /// Deactivates any active pointer constraint unless the constrained surface belongs to `target`

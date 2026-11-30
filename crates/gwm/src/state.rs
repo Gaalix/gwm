@@ -11,8 +11,8 @@ use gwm_core::{
     LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputId, OutputSnapshot,
     OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT, ShaderState, SnapDropZone,
     SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig, StartupAppMode, StateSnapshot,
-    Topology, WindowArena, WindowId, WindowMemoryStore, WindowMode, WindowRecord, WindowSnapshot,
-    WindowSwitcherState, evaluate_drag_snap_on_output, resolve_initial_placement,
+    Topology, VrrState, WindowArena, WindowId, WindowMemoryStore, WindowMode, WindowRecord,
+    WindowSnapshot, WindowSwitcherState, evaluate_drag_snap_on_output, resolve_initial_placement,
 };
 use slotmap::SecondaryMap;
 use smithay::desktop::{LayerSurface, PopupGrab, PopupManager, Space, Window};
@@ -1449,6 +1449,7 @@ impl CompositorState {
             placement.mode,
             placement.source,
             is_dialog,
+            attrs.app_id.as_deref(),
             pending.requested_maximized,
             pending.requested_fullscreen,
         );
@@ -1594,12 +1595,72 @@ impl CompositorState {
         Some((record, initial_rect, ssd_layout, content_bounds))
     }
 
+    /// Returns `true` when a fullscreen window with `app_id` on `output_id` satisfies the active
+    /// `[vrr]` policy (`mode = "games"` allowlist by default, `"fullscreen"`, or `"off"`).
+    #[must_use]
+    pub(crate) fn is_fullscreen_vrr_eligible(
+        &self,
+        output_id: OutputId,
+        app_id: Option<&str>,
+    ) -> bool {
+        self.core.topology.get(output_id).is_some_and(|out| {
+            self.config
+                .vrr
+                .is_fullscreen_vrr_eligible(out.spec.role, app_id)
+        })
+    }
+
+    /// Recomputes `vrr_eligible` for a single fullscreen window and marks the primary output dirty
+    /// if its eligibility changed.
+    pub(crate) fn refresh_window_vrr_eligibility(&mut self, window_id: WindowId) -> bool {
+        let changed = self.core.windows.refresh_window_vrr_eligibility(
+            window_id,
+            &self.core.topology,
+            &self.config.vrr,
+        );
+        if changed
+            && let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary)
+        {
+            self.mark_output_dirty(primary_id);
+        }
+        changed
+    }
+
+    /// Recomputes `vrr_eligible` across every fullscreen window and marks the primary output dirty
+    /// if any window's eligibility changed.
+    pub(crate) fn refresh_all_vrr_eligibility(&mut self) -> Vec<WindowId> {
+        let changed = self
+            .core
+            .windows
+            .recompute_vrr_eligibility(&self.core.topology, &self.config.vrr);
+        if !changed.is_empty()
+            && let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary)
+        {
+            self.mark_output_dirty(primary_id);
+        }
+        changed
+    }
+
+    /// Builds a live [`VrrState`] snapshot combining `[vrr]` policy and `DP-1` hardware VRR status.
+    #[must_use]
+    pub(crate) fn effective_vrr_state(&self) -> VrrState {
+        let dp1_vrr_active = self
+            .core
+            .topology
+            .output_by_role(MonitorRole::Primary)
+            .and_then(|(id, _)| self.output_telemetry.get(id))
+            .is_some_and(|t| t.vrr_active);
+        VrrState::from_config(&self.config.vrr, dp1_vrr_active)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_precommit_mode_overrides(
         &self,
         mut output_id: OutputId,
         mut mode: WindowMode,
         placement_source: PlacementSource,
         is_dialog: bool,
+        app_id: Option<&str>,
         requested_maximized: bool,
         requested_fullscreen: PendingFullscreenRequest,
     ) -> (OutputId, WindowMode) {
@@ -1611,19 +1672,11 @@ impl CompositorState {
                 if self.core.topology.get(target_out).is_some() {
                     output_id = target_out;
                 }
-                let vrr_eligible = self
-                    .core
-                    .topology
-                    .get(output_id)
-                    .is_some_and(|o| o.spec.role == MonitorRole::Primary);
+                let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id);
                 mode = WindowMode::Fullscreen { vrr_eligible };
             }
             PendingFullscreenRequest::AnyOutput => {
-                let vrr_eligible = self
-                    .core
-                    .topology
-                    .get(output_id)
-                    .is_some_and(|o| o.spec.role == MonitorRole::Primary);
+                let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id);
                 mode = WindowMode::Fullscreen { vrr_eligible };
             }
             PendingFullscreenRequest::None => {
@@ -1644,10 +1697,12 @@ impl CompositorState {
         let attrs = read_toplevel_attrs(surface.wl_surface());
         let mut changed = false;
         let mut demote_fixed_dialog: Option<(OutputId, LogicalSize)> = None;
+        let mut app_id_changed = false;
         if let Some(record) = self.core.windows.get_mut(window_id) {
             if record.app_id != attrs.app_id {
                 record.app_id = attrs.app_id;
                 changed = true;
+                app_id_changed = true;
             }
             if record.title != attrs.title {
                 record.title = attrs.title;
@@ -1667,6 +1722,9 @@ impl CompositorState {
                     demote_fixed_dialog = Some((record.output, size));
                 }
             }
+        }
+        if app_id_changed && self.refresh_window_vrr_eligibility(window_id) {
+            changed = true;
         }
         if let Some((output_id, fixed_size)) = demote_fixed_dialog
             && let Some(usable) = self
@@ -2545,16 +2603,20 @@ impl CompositorState {
             );
         }
 
-        let Some(output_id) = self.core.windows.get(window_id).map(|r| r.output) else {
+        let Some((output_id, app_id)) = self
+            .core
+            .windows
+            .get(window_id)
+            .map(|r| (r.output, r.app_id.clone()))
+        else {
             return;
         };
-        let output_info = self
+        let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id.as_deref());
+        let usable = self
             .core
             .topology
             .get(output_id)
-            .map(|out| (out.spec.role == MonitorRole::Primary, out.usable_bounds));
-        let vrr_eligible = output_info.is_some_and(|(is_primary, _)| is_primary);
-        let usable = output_info.map(|(_, bounds)| bounds);
+            .map(|out| out.usable_bounds);
 
         if let Some(record) = self.core.windows.get_mut(window_id) {
             record.mode = if fullscreen {
@@ -2656,6 +2718,7 @@ impl CompositorState {
         self.core
             .windows
             .move_to_output(window_id, target_output, &self.core.topology)?;
+        let _ = self.refresh_window_vrr_eligibility(window_id);
         pointer_constraints::deactivate_active_constraint(self);
         self.mark_output_dirty(current_output);
         self.mark_output_dirty(target_output);
@@ -2703,6 +2766,7 @@ impl CompositorState {
             warn!(?err, "failed to swap primary and secondary outputs");
             return;
         }
+        let _ = self.refresh_all_vrr_eligibility();
         pointer_constraints::deactivate_active_constraint(self);
 
         let window_ids: Vec<WindowId> = self.core.windows.iter().map(|(id, _)| id).collect();
@@ -2795,15 +2859,26 @@ impl CompositorState {
             ShaderState::from_config(&reloaded.shaders),
         );
         let shaders_changed = self.shader_state != next_shaders;
+        let vrr_changed = self.config.vrr != reloaded.vrr;
         self.config = reloaded;
         self.shader_state = next_shaders;
         self.config_generation = self.config_generation.wrapping_add(1);
+        let vrr_changed_windows = self.refresh_all_vrr_eligibility();
         self.apply_keyboard_config();
         self.mark_all_outputs_dirty();
         self.emit_ipc_event(&IpcEvent::ConfigReloaded);
+        for window_id in vrr_changed_windows {
+            if let Some(snap) = self.window_snapshot(window_id) {
+                self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+            }
+        }
         if shaders_changed {
             let snap = self.effective_shader_state();
             self.emit_ipc_event(&IpcEvent::ShaderStateChanged { shaders: snap });
+        }
+        if vrr_changed {
+            let vrr = self.effective_vrr_state();
+            self.emit_ipc_event(&IpcEvent::VrrStateChanged { vrr });
         }
         info!(path = %self.config_path.display(), "reloaded gwm configuration live");
         Ok(())
@@ -2978,6 +3053,7 @@ impl CompositorState {
                 .windows
                 .has_fullscreen_on_primary(&self.core.topology),
             shaders: self.effective_shader_state(),
+            vrr_mode: self.config.vrr.mode,
         }
     }
 
@@ -3048,6 +3124,13 @@ impl CompositorState {
                 }
                 (IpcResponse::ShaderState { shaders }, changed)
             }
+            IpcRequest::GetVrrState => (
+                IpcResponse::VrrState {
+                    vrr: self.effective_vrr_state(),
+                },
+                false,
+            ),
+            IpcRequest::SetVrrMode { mode } => self.handle_ipc_set_vrr_mode(mode),
             IpcRequest::SetDpms { action, target } => {
                 self.request_dpms(action, target);
                 (IpcResponse::Ok, self.backend_kind == BackendKind::Udev)
@@ -3068,6 +3151,32 @@ impl CompositorState {
                 false,
             ),
             window_req => self.handle_ipc_window_request(&window_req),
+        }
+    }
+
+    fn handle_ipc_set_vrr_mode(&mut self, mode: gwm_core::VrrMode) -> (IpcResponse, bool) {
+        let changed = self.config.vrr.mode != mode;
+        if changed {
+            self.config.vrr.mode = mode;
+            let changed_windows = self.refresh_all_vrr_eligibility();
+            for window_id in changed_windows {
+                if let Some(snap) = self.window_snapshot(window_id) {
+                    self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+                }
+            }
+            if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
+                self.mark_output_dirty(primary_id);
+            }
+            let vrr = self.effective_vrr_state();
+            self.emit_ipc_event(&IpcEvent::VrrStateChanged { vrr: vrr.clone() });
+            (IpcResponse::VrrState { vrr }, true)
+        } else {
+            (
+                IpcResponse::VrrState {
+                    vrr: self.effective_vrr_state(),
+                },
+                false,
+            )
         }
     }
 

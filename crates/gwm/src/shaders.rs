@@ -35,6 +35,14 @@ pub(crate) const MAX_OLED_DIM_FACTOR: f32 = 1.0;
 /// reads and triple-buffered `DrmCompositor` swapchains never lose incremental damage history.
 const OFFSCREEN_DAMAGE_HISTORY_LEN: usize = 8;
 
+/// Priority-ordered offscreen FBO texture formats for per-output GLES post-processing shaders.
+///
+/// Prefers FP16 (`GL_RGBA16F` -> `Abgr16161616f`) for sub-10-bit dark-gradient precision during
+/// `srgb_clamp` + OLED dimming, falling back gracefully to 10-bit (`GL_RGB10_A2` -> `Abgr2101010`)
+/// and finally 8-bit (`GL_RGBA8` -> `Abgr8888`) if the GLES driver rejects FBO allocation/binding.
+pub(crate) const OFFSCREEN_SHADER_FORMATS: [Fourcc; 3] =
+    [Fourcc::Abgr16161616f, Fourcc::Abgr2101010, Fourcc::Abgr8888];
+
 /// Unified GLES 2.0/3.0 fragment shader for `DP-1` (WOLED):
 /// 1. Exact IEC 61966-2-1 sRGB -> linear light decode (safe on pure `#000000` black).
 /// 2. Optional wide-gamut Display-P3 -> sRGB gamut clamp matrix in linear light (D65-preserving).
@@ -48,7 +56,11 @@ const OLED_POST_FRAG_SHADER: &str = r"#version 100
 #extension GL_OES_EGL_image_external : require
 #endif
 
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
@@ -124,7 +136,11 @@ const IPS_CAS_FRAG_SHADER: &str = r"#version 100
 #extension GL_OES_EGL_image_external : require
 #endif
 
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
@@ -644,18 +660,7 @@ impl OutputShaderPipeline {
             .get(output_id)
             .is_none_or(|t| t.size != buf_size || t.scale != render_scale);
         if needs_alloc {
-            let texture = match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
-                Ok(tex) => tex,
-                Err(err) => {
-                    warn!(
-                        ?output_id,
-                        ?buf_size,
-                        ?err,
-                        "failed allocating offscreen shader texture; falling back to passthrough"
-                    );
-                    return None;
-                }
-            };
+            let texture = allocate_offscreen_shader_texture(renderer, output_id, buf_size)?;
             let existing_id = self
                 .targets
                 .get(output_id)
@@ -736,6 +741,64 @@ impl OutputShaderPipeline {
             }
         }
     }
+}
+
+/// Allocates a per-output offscreen shader FBO texture, preferring FP16 (`Abgr16161616f`) then
+/// 10-bit (`Abgr2101010`) before falling back to 8-bit (`Abgr8888`).
+///
+/// Immediately validates FBO completeness via `renderer.bind(&mut tex)` so drivers lacking
+/// `EXT_color_buffer_float` degrade cleanly to 10-bit or 8-bit on first allocation.
+fn allocate_offscreen_shader_texture(
+    renderer: &mut GlesRenderer,
+    output_id: OutputId,
+    buf_size: Size<i32, BufferCoord>,
+) -> Option<GlesTexture> {
+    for format in OFFSCREEN_SHADER_FORMATS {
+        match renderer.create_buffer(format, buf_size) {
+            Ok(mut tex) => {
+                let bind_ok = match renderer.bind(&mut tex) {
+                    Ok(target) => {
+                        drop(target);
+                        true
+                    }
+                    Err(err) => {
+                        debug!(
+                            ?output_id,
+                            ?buf_size,
+                            ?format,
+                            ?err,
+                            "offscreen shader FBO format failed bind/completeness check; trying fallback"
+                        );
+                        false
+                    }
+                };
+                if bind_ok {
+                    info!(
+                        ?output_id,
+                        ?buf_size,
+                        ?format,
+                        "allocated high-precision offscreen shader FBO texture"
+                    );
+                    return Some(tex);
+                }
+            }
+            Err(err) => {
+                debug!(
+                    ?output_id,
+                    ?buf_size,
+                    ?format,
+                    ?err,
+                    "offscreen shader texture allocation failed; trying fallback"
+                );
+            }
+        }
+    }
+    warn!(
+        ?output_id,
+        ?buf_size,
+        "failed allocating offscreen shader texture across all candidate formats; falling back to passthrough"
+    );
+    None
 }
 
 #[cfg(test)]
@@ -903,5 +966,15 @@ mod tests {
         assert!(should_force_full_post_damage(false, oled_full, oled_full));
         assert!(should_force_full_post_damage(true, oled_full, oled_dim));
         assert!(!should_force_full_post_damage(true, oled_full, oled_full));
+    }
+
+    #[test]
+    fn offscreen_shader_formats_prefer_fp16_then_10bit_then_8bit_with_highp_shaders() {
+        assert_eq!(
+            OFFSCREEN_SHADER_FORMATS,
+            [Fourcc::Abgr16161616f, Fourcc::Abgr2101010, Fourcc::Abgr8888]
+        );
+        assert!(OLED_POST_FRAG_SHADER.contains("precision highp float;"));
+        assert!(IPS_CAS_FRAG_SHADER.contains("precision highp float;"));
     }
 }

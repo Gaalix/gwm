@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::geometry::{NormalizedRect, SnapPreset};
+use crate::ids::MonitorRole;
 use crate::ipc::OverlayKind;
 use crate::memory::PersistedMode;
 
@@ -182,6 +183,215 @@ impl Default for RuntimeConfig {
             mlock: true,
         }
     }
+}
+
+/// Policy controlling when `DP-1` Variable Refresh Rate (`VRR_ENABLED`) may activate
+/// for fullscreen windows.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrrMode {
+    /// Activate VRR only for fullscreen games and explicitly allowlisted applications
+    /// (default: prevents LG WOLED VRR gamma flicker on browsers, `YouTube`, IDEs, and chat apps).
+    #[default]
+    Games,
+    /// Activate VRR for every fullscreen window on `DP-1`.
+    Fullscreen,
+    /// Never activate DRM VRR (`VRR_ENABLED` stays locked at `0` / static 240 Hz).
+    Off,
+}
+
+/// Default `app_id` allowlist entries enabled under [`VrrMode::Games`].
+#[must_use]
+pub fn default_vrr_allow_app_ids() -> Vec<String> {
+    vec![
+        String::from("ferrite"),
+        String::from("gamescope"),
+        String::from("mpv"),
+    ]
+}
+
+/// Built-in non-game desktop application prefixes excluded from automatic `.exe` / heuristic VRR
+/// activation under [`VrrMode::Games`] to prevent WOLED VRR flicker in fullscreen browsers,
+/// editors, terminals, chat clients, and launcher overlays.
+const VRR_GAMES_EXCLUDED_APP_IDS: &[&str] = &[
+    // Browsers (fullscreen YouTube / Twitch / video playback)
+    "firefox",
+    "org.mozilla.firefox",
+    "chromium",
+    "google-chrome",
+    "chrome",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "opera",
+    "zen",
+    "librewolf",
+    "microsoft-edge",
+    "msedge",
+    "epiphany",
+    "qutebrowser",
+    // Editors / IDEs / Terminals
+    "code",
+    "codium",
+    "cursor",
+    "zed",
+    "jetbrains-",
+    "neovide",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "ptyxis",
+    // Chat / Comms / Media / Productivity / Launchers
+    "discord",
+    "vesktop",
+    "webcord",
+    "slack",
+    "telegram",
+    "org.telegram.desktop",
+    "signal",
+    "element",
+    "zoom",
+    "teams",
+    "spotify",
+    "obsidian",
+    "1password",
+    "steamwebhelper",
+    "explorer",
+    "battle.net",
+    "epicgameslauncher",
+    "upc",
+    "eadesktop",
+];
+
+/// Smart Variable Refresh Rate policy under `[vrr]` in `config.toml`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VrrConfig {
+    /// VRR activation policy (`"games"` default, `"fullscreen"`, or `"off"`).
+    pub mode: VrrMode,
+    /// Case-insensitive exact/prefix `app_id` allowlist entries matched under [`VrrMode::Games`]
+    /// alongside automatic `steam_app_*`, `lutris-*`/`lutris_*`, and non-excluded `.exe` games.
+    #[serde(default = "default_vrr_allow_app_ids")]
+    pub allow_app_ids: Vec<String>,
+    /// Optional case-insensitive exact/prefix `app_id` denylist overriding all matches under
+    /// [`VrrMode::Games`].
+    #[serde(default)]
+    pub deny_app_ids: Vec<String>,
+}
+
+impl Default for VrrConfig {
+    fn default() -> Self {
+        Self {
+            mode: VrrMode::Games,
+            allow_app_ids: default_vrr_allow_app_ids(),
+            deny_app_ids: Vec::new(),
+        }
+    }
+}
+
+impl VrrConfig {
+    /// Returns `true` when a fullscreen window with `app_id` on an output with `role` should
+    /// engage `DP-1` Variable Refresh Rate (`VRR_ENABLED = 1`).
+    ///
+    /// Strictly returns `false` on non-primary outputs (`HDMI-A-1`), in [`VrrMode::Off`], and for
+    /// non-allowlisted desktop/browser/IDE/chat apps in [`VrrMode::Games`].
+    #[must_use]
+    pub fn is_fullscreen_vrr_eligible(&self, role: MonitorRole, app_id: Option<&str>) -> bool {
+        if role != MonitorRole::Primary {
+            return false;
+        }
+        match self.mode {
+            VrrMode::Off => false,
+            VrrMode::Fullscreen => true,
+            VrrMode::Games => self.matches_games_allowlist(app_id),
+        }
+    }
+
+    fn matches_games_allowlist(&self, app_id: Option<&str>) -> bool {
+        let Some(raw) = app_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+
+        // Explicit user denylist always wins in `games` mode.
+        if self
+            .deny_app_ids
+            .iter()
+            .any(|pattern| matches_vrr_app_pattern(raw, pattern))
+        {
+            return false;
+        }
+
+        // Explicit user allowlist (e.g. `ferrite`, `gamescope`, `mpv`) wins over built-in
+        // exclusions so users can opt any specific app in explicitly.
+        if self
+            .allow_app_ids
+            .iter()
+            .any(|pattern| matches_vrr_app_pattern(raw, pattern))
+        {
+            return true;
+        }
+
+        // Reject built-in browsers, editors, terminals, chat clients, and desktop launchers
+        // (including `.exe` variants such as `chrome.exe` or `battle.net.exe`).
+        if is_vrr_games_excluded(raw) {
+            return false;
+        }
+
+        // Automatic game-runtime patterns: Steam (`steam_app_*`), Lutris (`lutris-*` / `lutris_*`),
+        // and non-excluded Wine/Proton `.exe` game windows.
+        starts_with_ignore_ascii_case(raw, "steam_app_")
+            || starts_with_ignore_ascii_case(raw, "lutris-")
+            || starts_with_ignore_ascii_case(raw, "lutris_")
+            || ends_with_ignore_ascii_case(raw, ".exe")
+    }
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// Case-insensitive exact/prefix matcher (plus reverse-DNS desktop ID tail match, e.g. `io.mpv.Mpv`
+/// for `mpv`, while excluding `.exe` tails so `foo.exe` never matches `exe`).
+fn matches_vrr_app_pattern(app_id: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if starts_with_ignore_ascii_case(app_id, pattern) {
+        return true;
+    }
+    if !ends_with_ignore_ascii_case(app_id, ".exe")
+        && let Some((_, tail)) = app_id.rsplit_once('.')
+        && tail.eq_ignore_ascii_case(pattern)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_vrr_games_excluded(app_id: &str) -> bool {
+    let base = if ends_with_ignore_ascii_case(app_id, ".exe") {
+        app_id
+            .get(..app_id.len().saturating_sub(4))
+            .unwrap_or(app_id)
+    } else {
+        app_id
+    };
+    VRR_GAMES_EXCLUDED_APP_IDS
+        .iter()
+        .any(|excluded| matches_vrr_app_pattern(base, excluded))
 }
 
 /// Keyboard modifier keys supported in [`KeybindingSpec`].
@@ -559,6 +769,9 @@ pub struct GwmConfig {
     /// Per-output GLES post-processing shader and OLED protection settings (`[shaders]`).
     #[serde(default)]
     pub shaders: ShaderConfig,
+    /// Smart Variable Refresh Rate policy for `DP-1` WOLED (`[vrr]`).
+    #[serde(default)]
+    pub vrr: VrrConfig,
     /// Dual-CCD CPU pinning, real-time priority, and memory-locking settings (`[runtime]`).
     #[serde(default)]
     pub runtime: RuntimeConfig,
@@ -581,6 +794,7 @@ impl Default for GwmConfig {
             input: InputConfig::default(),
             idle: IdleConfig::default(),
             shaders: ShaderConfig::default(),
+            vrr: VrrConfig::default(),
             runtime: RuntimeConfig::default(),
             keybindings: default_keybindings(),
             autostart: Vec::new(),
@@ -1335,5 +1549,144 @@ command = "spotify"
         let serialized = parsed.to_toml_string().unwrap();
         let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn vrr_config_defaults_and_toml_roundtrip() {
+        let cfg = GwmConfig::default();
+        assert_eq!(cfg.vrr.mode, VrrMode::Games);
+        assert_eq!(
+            cfg.vrr.allow_app_ids,
+            vec![
+                String::from("ferrite"),
+                String::from("gamescope"),
+                String::from("mpv"),
+            ]
+        );
+        assert_eq!(cfg.vrr.deny_app_ids, Vec::<String>::new());
+
+        // Legacy TOML omitting [vrr] inherits safe `mode = "games"` defaults.
+        let legacy = GwmConfig::from_toml_str("[commands]\nterminal = \"foot\"\n").unwrap();
+        assert_eq!(legacy.vrr, VrrConfig::default());
+
+        // Custom TOML roundtrip.
+        let toml_src = r#"
+[vrr]
+mode = "games"
+allow_app_ids = ["ferrite", "gamescope", "mpv", "retroarch"]
+deny_app_ids = ["steam_app_1234"]
+"#;
+        let parsed = GwmConfig::from_toml_str(toml_src).unwrap();
+        assert_eq!(parsed.vrr.mode, VrrMode::Games);
+        assert!(
+            parsed
+                .vrr
+                .is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("retroarch"))
+        );
+        assert!(
+            !parsed
+                .vrr
+                .is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("steam_app_1234"))
+        );
+
+        let serialized = parsed.to_toml_string().unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn vrr_config_smart_allowlist_and_mode_matching() {
+        let cfg = GwmConfig::default();
+
+        // Secondary output (HDMI-A-1) is NEVER VRR-eligible regardless of app or mode.
+        assert!(
+            !cfg.vrr
+                .is_fullscreen_vrr_eligible(MonitorRole::Secondary, Some("steam_app_730"))
+        );
+        assert!(
+            !cfg.vrr
+                .is_fullscreen_vrr_eligible(MonitorRole::Secondary, Some("ferrite"))
+        );
+
+        // Default `games` mode allows Ferrite, Gamescope, mpv (case-insensitive exact/prefix/RDNS),
+        // Steam (`steam_app_*`), Lutris (`lutris-*` / `lutris_*`), and game `.exe` windows.
+        for allowed in [
+            "ferrite",
+            "Ferrite",
+            "ferrite-client",
+            "gamescope",
+            "mpv",
+            "io.mpv.Mpv",
+            "steam_app_730",
+            "STEAM_APP_1245620",
+            "lutris-cyberpunk",
+            "lutris_overwatch",
+            "Cyberpunk2077.exe",
+            "eldenring.EXE",
+        ] {
+            assert!(
+                cfg.vrr
+                    .is_fullscreen_vrr_eligible(MonitorRole::Primary, Some(allowed)),
+                "expected '{allowed}' to be VRR-eligible in games mode"
+            );
+        }
+
+        // Browsers, YouTube/Chrome, editors/IDEs, terminals, chat, launchers, and unnamed apps
+        // are strictly excluded in `games` mode to prevent WOLED VRR gamma flicker.
+        for blocked in [
+            None,
+            Some(""),
+            Some("firefox"),
+            Some("org.mozilla.firefox"),
+            Some("google-chrome"),
+            Some("chromium"),
+            Some("brave-browser"),
+            Some("chrome.exe"),
+            Some("code"),
+            Some("code-oss"),
+            Some("cursor"),
+            Some("jetbrains-idea"),
+            Some("ghostty"),
+            Some("alacritty"),
+            Some("discord"),
+            Some("vesktop"),
+            Some("slack"),
+            Some("spotify"),
+            Some("steam"),
+            Some("steamwebhelper"),
+            Some("battle.net.exe"),
+            Some("explorer.exe"),
+        ] {
+            assert!(
+                !cfg.vrr
+                    .is_fullscreen_vrr_eligible(MonitorRole::Primary, blocked),
+                "expected '{blocked:?}' to be blocked from VRR in games mode"
+            );
+        }
+
+        // Explicit denylist overrides automatic/allowlist matches.
+        let mut custom = VrrConfig::default();
+        custom.deny_app_ids.push(String::from("steam_app_730"));
+        custom.deny_app_ids.push(String::from("mpv"));
+        assert!(!custom.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("steam_app_730")));
+        assert!(!custom.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("mpv")));
+        assert!(custom.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("steam_app_570")));
+
+        // `fullscreen` mode enables VRR for every primary fullscreen window, never secondary.
+        let fs_cfg = VrrConfig {
+            mode: VrrMode::Fullscreen,
+            ..VrrConfig::default()
+        };
+        assert!(fs_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("firefox")));
+        assert!(fs_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, None));
+        assert!(!fs_cfg.is_fullscreen_vrr_eligible(MonitorRole::Secondary, Some("firefox")));
+
+        // `off` mode disables VRR everywhere.
+        let off_cfg = VrrConfig {
+            mode: VrrMode::Off,
+            ..VrrConfig::default()
+        };
+        assert!(!off_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("steam_app_730")));
+        assert!(!off_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("ferrite")));
     }
 }

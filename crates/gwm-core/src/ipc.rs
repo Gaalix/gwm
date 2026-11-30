@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::config::ShaderConfig;
+use crate::config::{ShaderConfig, VrrConfig, VrrMode};
 use crate::error::CoreError;
 use crate::geometry::{LogicalRect, NormalizedRect, SnapPreset};
 use crate::ids::{MonitorRole, OutputId, OutputPresence, WindowId};
@@ -332,6 +332,33 @@ pub struct ShaderPatch {
     pub ips_sharpen_strength: Option<f32>,
 }
 
+/// Live runtime state of `DP-1` WOLED Variable Refresh Rate policy & allowlist.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VrrState {
+    /// Active VRR policy (`"games"` default, `"fullscreen"`, or `"off"`).
+    pub mode: VrrMode,
+    /// Case-insensitive exact/prefix `app_id` allowlist entries active under [`VrrMode::Games`].
+    pub allow_app_ids: Vec<String>,
+    /// Case-insensitive exact/prefix `app_id` denylist entries active under [`VrrMode::Games`].
+    pub deny_app_ids: Vec<String>,
+    /// `true` when DRM `VRR_ENABLED` is currently active on `DP-1`.
+    pub dp1_vrr_active: bool,
+}
+
+impl VrrState {
+    /// Constructs a [`VrrState`] snapshot from live [`VrrConfig`] and `DP-1` VRR telemetry.
+    #[must_use]
+    pub fn from_config(cfg: &VrrConfig, dp1_vrr_active: bool) -> Self {
+        Self {
+            mode: cfg.mode,
+            allow_app_ids: cfg.allow_app_ids.clone(),
+            deny_app_ids: cfg.deny_app_ids.clone(),
+            dp1_vrr_active,
+        }
+    }
+}
+
 /// Point-in-time compositor state snapshot returned when a client subscribes to events.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
@@ -350,6 +377,9 @@ pub struct StateSnapshot {
     /// Current per-output GLES shader & OLED idle dimming state.
     #[serde(default)]
     pub shaders: ShaderState,
+    /// Active `DP-1` VRR policy mode (`"games"`, `"fullscreen"`, or `"off"`).
+    #[serde(default)]
+    pub vrr_mode: VrrMode,
 }
 
 /// Client-to-compositor `NDJSON` request payload.
@@ -455,6 +485,13 @@ pub enum IpcRequest {
         #[serde(flatten)]
         patch: ShaderPatch,
     },
+    /// Query current `DP-1` VRR policy and allowlist state (`gwmctl vrr status`).
+    GetVrrState,
+    /// Update live `DP-1` VRR policy mode (`gwmctl vrr mode <games|fullscreen|off>`).
+    SetVrrMode {
+        /// New VRR activation policy.
+        mode: VrrMode,
+    },
     /// Live-reload `config.toml` (`gwmctl reload`).
     ReloadConfig,
     /// Control display power state (`gwmctl dpms <off|on|toggle> [primary|secondary]`).
@@ -496,6 +533,11 @@ pub enum IpcResponse {
     ShaderState {
         /// Current live per-output GLES shader state.
         shaders: ShaderState,
+    },
+    /// Response to [`IpcRequest::GetVrrState`] and [`IpcRequest::SetVrrMode`].
+    VrrState {
+        /// Current live `DP-1` VRR policy, allowlist, and hardware active status.
+        vrr: VrrState,
     },
     /// Initial acknowledgement for [`IpcRequest::Subscribe`], carrying current state.
     ///
@@ -556,6 +598,11 @@ pub enum IpcEvent {
     ShaderStateChanged {
         /// Updated live shader state.
         shaders: ShaderState,
+    },
+    /// `DP-1` VRR policy or allowlist state changed.
+    VrrStateChanged {
+        /// Updated live VRR state.
+        vrr: VrrState,
     },
     /// `config.toml` was reloaded live.
     ConfigReloaded,
@@ -854,6 +901,7 @@ mod tests {
                     focused_window: Some(win_id.to_raw()),
                     has_fullscreen_on_primary: true,
                     shaders: ShaderState::default(),
+                    vrr_mode: VrrMode::Games,
                 },
             },
             IpcResponse::Error {
@@ -1116,5 +1164,42 @@ mod tests {
             decode_ndjson_line::<IpcEvent>(&telem_line).unwrap(),
             telem_ev
         );
+    }
+
+    #[test]
+    fn vrr_ipc_requests_responses_and_events_roundtrip_ndjson() {
+        let get_req = IpcRequest::GetVrrState;
+        let get_line = encode_ndjson_line(&get_req).unwrap();
+        assert_eq!(get_line.trim(), r#"{"op":"get_vrr_state"}"#);
+        assert_eq!(
+            decode_ndjson_line::<IpcRequest>(&get_line).unwrap(),
+            get_req
+        );
+
+        let set_req = IpcRequest::SetVrrMode {
+            mode: VrrMode::Fullscreen,
+        };
+        let set_line = encode_ndjson_line(&set_req).unwrap();
+        assert_eq!(
+            set_line.trim(),
+            r#"{"op":"set_vrr_mode","mode":"fullscreen"}"#
+        );
+        assert_eq!(
+            decode_ndjson_line::<IpcRequest>(&set_line).unwrap(),
+            set_req
+        );
+
+        let vrr = VrrState::from_config(&VrrConfig::default(), true);
+        let resp = IpcResponse::VrrState { vrr: vrr.clone() };
+        let resp_line = encode_ndjson_line(&resp).unwrap();
+        assert_eq!(decode_ndjson_line::<IpcResponse>(&resp_line).unwrap(), resp);
+
+        let ev = IpcEvent::VrrStateChanged { vrr };
+        let ev_line = encode_ndjson_line(&ev).unwrap();
+        let ev_json: serde_json::Value = serde_json::from_str(&ev_line).unwrap();
+        assert_eq!(ev_json["event"], "vrr_state_changed");
+        assert_eq!(ev_json["vrr"]["mode"], "games");
+        assert_eq!(ev_json["vrr"]["dp1_vrr_active"], true);
+        assert_eq!(decode_ndjson_line::<IpcEvent>(&ev_line).unwrap(), ev);
     }
 }

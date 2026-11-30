@@ -39,7 +39,8 @@ Actions:
                 wire pam_gnome_keyring.so in /etc/pam.d/greetd, ensure /etc/fstab auto-mount
                 for /run/media/gal-borinc/Second (with nofail), disable gdm3, enable greetd.
   --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run/
-                gwm-terminal/gwm-shell/gwm-audio-sync/gwm-audio-watcher, re-apply setcap
+                gwm-terminal/gwm-shell/gwm-audio-sync/gwm-audio-watcher/gwm-perf-helper/
+                gwm-xhci-irq-pin/gwm-system-tune, re-apply setcap
                 cap_sys_nice,cap_ipc_lock+ep, sync /usr/local/share/gwm/configs, and refresh
                 user PipeWire/WirePlumber audio symlinks (does NOT touch /etc/greetd, PAM, or /etc/fstab).
   --rollback    Disable greetd and re-enable gdm3 (one-command return to GNOME/GDM).
@@ -125,6 +126,9 @@ deploy_binaries_and_configs() {
   local shell_src="${REPO_ROOT}/configs/scripts/gwm-shell.sh"
   local audio_sync_src="${REPO_ROOT}/configs/scripts/gwm-audio-sync.sh"
   local audio_watcher_src="${REPO_ROOT}/configs/scripts/gwm-audio-watcher.py"
+  local perf_helper_src="${REPO_ROOT}/configs/scripts/gwm-perf-helper.py"
+  local xhci_irq_pin_src="${REPO_ROOT}/configs/scripts/gwm-xhci-irq-pin.sh"
+  local system_tune_src="${REPO_ROOT}/configs/scripts/gwm-system-tune.sh"
 
   local missing=0
   if ! command -v setcap >/dev/null 2>&1; then
@@ -132,7 +136,10 @@ deploy_binaries_and_configs() {
     missing=1
   fi
 
-  for file in "${gwm_bin}" "${gwmctl_bin}" "${session_src}" "${game_run_src}" "${terminal_src}" "${shell_src}" "${audio_sync_src}" "${audio_watcher_src}"; do
+  for file in \
+    "${gwm_bin}" "${gwmctl_bin}" "${session_src}" "${game_run_src}" "${terminal_src}" \
+    "${shell_src}" "${audio_sync_src}" "${audio_watcher_src}" "${perf_helper_src}" \
+    "${xhci_irq_pin_src}" "${system_tune_src}"; do
     if [[ ! -f "${file}" ]]; then
       echo "error: required file not found: ${file}" >&2
       missing=1
@@ -152,6 +159,9 @@ deploy_binaries_and_configs() {
   run_cmd install -Dm755 "${shell_src}" /usr/local/bin/gwm-shell
   run_cmd install -Dm755 "${audio_sync_src}" /usr/local/bin/gwm-audio-sync
   run_cmd install -Dm755 "${audio_watcher_src}" /usr/local/bin/gwm-audio-watcher
+  run_cmd install -Dm755 "${perf_helper_src}" /usr/local/bin/gwm-perf-helper
+  run_cmd install -Dm755 "${xhci_irq_pin_src}" /usr/local/bin/gwm-xhci-irq-pin
+  run_cmd install -Dm755 "${system_tune_src}" /usr/local/bin/gwm-system-tune
 
   echo "[${tag}] Granting CAP_SYS_NICE + CAP_IPC_LOCK to /usr/local/bin/gwm (for SCHED_RR RT priority + mlockall)..."
   run_cmd setcap cap_sys_nice,cap_ipc_lock+ep /usr/local/bin/gwm

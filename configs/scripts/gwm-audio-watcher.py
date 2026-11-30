@@ -47,6 +47,10 @@ GAME_QUANTUM = 256
 IDLE_QUANTUM = 0
 DEFAULT_POLL_INTERVAL = 1.5
 DEFAULT_GRACE_SECS = 4.0
+DEFAULT_PERF_SOCKET = Path("/run/gwm-perf/control.sock")
+PERF_SOCKET_TIMEOUT = 0.5
+
+_perf_missing_logged = False
 
 # Window app_ids (lowercased) that must NEVER trigger Game mode.
 EXCLUDED_APP_IDS: frozenset[str] = frozenset(
@@ -721,6 +725,52 @@ def set_force_quantum(quantum: int, dry_run: bool = False) -> bool:
         return False
 
 
+def get_perf_helper_socket() -> Path:
+    env_sock = os.environ.get("GWM_PERF_SOCKET")
+    return Path(env_sock) if env_sock else DEFAULT_PERF_SOCKET
+
+
+def notify_perf_helper(profile: str, dry_run: bool = False) -> bool:
+    """Notify gwm-perf-helper daemon over its Unix NDJSON socket (non-blocking, best-effort)."""
+    global _perf_missing_logged
+    sock_path = get_perf_helper_socket()
+    if dry_run:
+        log(f"[dry-run] notify perf-helper ({sock_path}): profile={profile}")
+        return True
+
+    if not sock_path.exists():
+        if not _perf_missing_logged:
+            log(f"debug: perf-helper socket {sock_path} not present; skipping profile={profile}")
+            _perf_missing_logged = True
+        return False
+
+    try:
+        payload = (json.dumps({"op": "set", "profile": profile}) + "\n").encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(PERF_SOCKET_TIMEOUT)
+            sock.connect(str(sock_path))
+            sock.sendall(payload)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+        _perf_missing_logged = False
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if raw:
+            resp = json.loads(raw)
+            if isinstance(resp, dict) and not resp.get("ok", True):
+                log(f"warning: perf-helper rejected profile={profile}: {resp.get('error') or resp.get('warnings')}")
+                return False
+        return True
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log(f"debug: perf-helper notify ({profile}) skipped: {exc}")
+        return False
+
+
 # ---------------------------------------------------------------------------
 # State Machine
 # ---------------------------------------------------------------------------
@@ -826,12 +876,14 @@ class AudioWatcher:
         if not ok_sink:
             return False
 
+        ok_perf = notify_perf_helper("game", dry_run=self.dry_run)
         self.in_game_mode = True
         self.idle_since = None
         summary = ", ".join(f"{d.source}:{d.detail}" for d in detections[:3])
         log(
             f"game active [{summary}]: switched sink {self.prev_sink} -> {GAME_SINK} "
-            f"(id={game_sink_id}), force-quantum={GAME_QUANTUM} (ok={ok_q})"
+            f"(id={game_sink_id}), force-quantum={GAME_QUANTUM} (ok={ok_q}), "
+            f"perf=game (ok={ok_perf})"
         )
         return True
 
@@ -853,11 +905,15 @@ class AudioWatcher:
             log(f"warning: neither '{target}' nor '{FALLBACK_SINK}' found in PipeWire during restore")
 
         set_force_quantum(IDLE_QUANTUM, dry_run=self.dry_run)
+        ok_perf = notify_perf_helper("desktop", dry_run=self.dry_run)
         self.in_game_mode = False
         self.idle_since = None
         self.prev_sink = None
         self._clear_prev_sink_file()
-        log(f"{reason}: restored sink -> {actual_target}, force-quantum={IDLE_QUANTUM}")
+        log(
+            f"{reason}: restored sink -> {actual_target}, force-quantum={IDLE_QUANTUM}, "
+            f"perf=desktop (ok={ok_perf})"
+        )
 
     def step(self, now: float | None = None, immediate_restore: bool = False) -> list[Detection]:
         if now is None:

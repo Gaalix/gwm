@@ -2,8 +2,8 @@
 //! popup grab dismissal, and proportional seam edge-mapping.
 
 use gwm_core::{
-    KeyAction, LogicalPoint, ModifierFlags, OutputId, OutputPresence, SsdButton, SsdHit, Topology,
-    WindowId,
+    CoalescedAbsoluteMotion, CoalescedRelativeMotion, KeyAction, LogicalPoint, ModifierFlags,
+    OutputId, OutputPresence, SsdButton, SsdHit, Topology, WindowId,
 };
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
@@ -516,21 +516,69 @@ struct RelativeMotionPayload {
     utime: u64,
 }
 
+/// Dispatches a coalesced unconstrained desktop relative pointer motion accumulated by
+/// [`gwm_core::DesktopPointerCoalescer`].
+pub(crate) fn process_coalesced_relative_motion(
+    state: &mut CompositorState,
+    motion: CoalescedRelativeMotion,
+) {
+    if motion.is_zero() {
+        return;
+    }
+    state.record_user_input();
+    process_relative_motion_values(
+        state,
+        Point::<f64, Logical>::new(motion.dx, motion.dy),
+        Point::<f64, Logical>::new(motion.dx_unaccel, motion.dy_unaccel),
+        motion.utime_us,
+        motion.time_msec,
+    );
+}
+
+/// Dispatches a coalesced unconstrained desktop absolute pointer motion accumulated by
+/// [`gwm_core::DesktopPointerCoalescer`].
+pub(crate) fn process_coalesced_absolute_motion(
+    state: &mut CompositorState,
+    motion: CoalescedAbsoluteMotion,
+) {
+    state.record_user_input();
+    process_absolute_motion_values(
+        state,
+        LogicalPoint::new(motion.x, motion.y),
+        motion.utime_us,
+        motion.time_msec,
+    );
+}
+
 fn handle_pointer_motion<B: InputBackend>(
     state: &mut CompositorState,
     event: &B::PointerMotionEvent,
 ) {
-    let delta = event.delta();
+    process_relative_motion_values(
+        state,
+        event.delta(),
+        event.delta_unaccel(),
+        Event::time(event),
+        Event::time_msec(event),
+    );
+}
+
+fn process_relative_motion_values(
+    state: &mut CompositorState,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    utime: u64,
+    time: u32,
+) {
     let relative = RelativeMotionPayload {
         delta,
-        delta_unaccel: event.delta_unaccel(),
-        utime: Event::time(event),
+        delta_unaccel,
+        utime,
     };
-    let time = Event::time_msec(event);
 
     match pointer_constraints::evaluate_pointer_motion(state, delta) {
-        ConstrainedMotion::Locked => {
-            dispatch_locked_relative_motion(state, relative);
+        ConstrainedMotion::Locked { surface, origin } => {
+            dispatch_locked_relative_motion(state, (surface, origin), relative);
         }
         ConstrainedMotion::Confined(confined_pos) => {
             dispatch_mapped_pointer_motion(state, confined_pos, None, Some(relative), time);
@@ -569,13 +617,20 @@ fn handle_pointer_motion_absolute<B: InputBackend>(
             from_smithay_point(event.position_transformed(total_size))
         }
     };
+    process_absolute_motion_values(state, raw, Event::time(event), Event::time_msec(event));
+}
+
+fn process_absolute_motion_values(
+    state: &mut CompositorState,
+    raw: LogicalPoint,
+    utime: u64,
+    time: u32,
+) {
     let synthetic_delta = state
         .last_raw_pointer
         .map(|prev| Point::<f64, Logical>::new(raw.x - prev.x, raw.y - prev.y));
     state.last_raw_pointer = Some(raw);
 
-    let utime = Event::time(event);
-    let time = Event::time_msec(event);
     let relative = synthetic_delta.map(|delta| RelativeMotionPayload {
         delta,
         delta_unaccel: delta,
@@ -584,9 +639,9 @@ fn handle_pointer_motion_absolute<B: InputBackend>(
 
     if let Some(delta) = synthetic_delta {
         match pointer_constraints::evaluate_pointer_motion(state, delta) {
-            ConstrainedMotion::Locked => {
+            ConstrainedMotion::Locked { surface, origin } => {
                 if let Some(payload) = relative {
-                    dispatch_locked_relative_motion(state, payload);
+                    dispatch_locked_relative_motion(state, (surface, origin), payload);
                 }
                 return;
             }
@@ -680,17 +735,17 @@ fn surface_under_pointer_z_order(
         .map(|(surface, origin, _)| (surface, origin))
 }
 
-fn dispatch_locked_relative_motion(state: &mut CompositorState, relative: RelativeMotionPayload) {
+fn dispatch_locked_relative_motion(
+    state: &mut CompositorState,
+    focus: (WlSurface, Point<f64, Logical>),
+    relative: RelativeMotionPayload,
+) {
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
-    let focus = pointer.current_focus().map(|surface| {
-        let origin = pointer_constraints::focused_surface_origin(state, &surface);
-        (surface, origin)
-    });
     pointer.relative_motion(
         state,
-        focus,
+        Some(focus),
         &RelativeMotionEvent {
             delta: relative.delta,
             delta_unaccel: relative.delta_unaccel,

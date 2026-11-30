@@ -267,13 +267,44 @@ pub(crate) fn cursor_belongs_to_output(
         .is_some_and(|(id, _)| id == output_id)
 }
 
-/// Builds the raw 6-layer render-element list for a single physical output (`output_id`),
-/// translating all global logical coordinates into output-local space (`-output_origin`) without
-/// running any offscreen post-process pass.
+/// Appends cursor render elements for `output_id` in output-local physical coordinates when
+/// `state.pointer_location` belongs strictly to `output_id`.
 ///
-/// Clears and reuses `elements` to avoid top-level per-frame heap allocations on the
-/// 240 Hz hot path.
-pub(crate) fn build_raw_output_elements(
+/// Keeping cursor elements separate from the offscreen post-process FBO allows `DrmCompositor`
+/// to scan out the cursor on the dedicated hardware cursor plane even while `srgb_clamp` or
+/// `ips_sharpen` is active on desktop.
+pub(crate) fn push_output_cursor_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut CompositorState,
+    output_id: OutputId,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    let Some(output_bounds) = state
+        .core
+        .topology
+        .get(output_id)
+        .map(|record| record.spec.logical_bounds)
+    else {
+        return;
+    };
+    if !cursor_belongs_to_output(&state.core.topology, state.pointer_location, output_id) {
+        return;
+    }
+    let output_origin = Point::<i32, Logical>::new(output_bounds.x, output_bounds.y);
+    let elapsed_ms = clock_elapsed_ms(state);
+    let pointer_local = global_point_f64_to_output_local(state.pointer_location, output_origin);
+    state
+        .cursor
+        .push_render_elements(renderer, pointer_local, scale, elapsed_ms, elements);
+}
+
+/// Builds layers 2–5 (`Overlay`, `Top`, windows + popups + SSD + borders, `Bottom`, `Background`)
+/// for a single physical output (`output_id`) in output-local space WITHOUT the cursor element.
+///
+/// Consumed by the offscreen post-process shader pipeline so cursor motion never invalidates the
+/// cached offscreen FBO and the cursor stays eligible for hardware cursor-plane scanout on top.
+pub(crate) fn build_raw_output_scene_elements(
     renderer: &mut GlesRenderer,
     state: &mut CompositorState,
     cache: &mut RenderCache,
@@ -282,7 +313,17 @@ pub(crate) fn build_raw_output_elements(
     elements: &mut Vec<GwmRenderElement>,
 ) {
     elements.clear();
+    push_raw_output_scene_elements(renderer, state, cache, output_id, scale, elements);
+}
 
+fn push_raw_output_scene_elements(
+    renderer: &mut GlesRenderer,
+    state: &CompositorState,
+    cache: &mut RenderCache,
+    output_id: OutputId,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
     let Some(output_bounds) = state
         .core
         .topology
@@ -296,15 +337,6 @@ pub(crate) fn build_raw_output_elements(
     };
 
     let output_origin = Point::<i32, Logical>::new(output_bounds.x, output_bounds.y);
-    let elapsed_ms = clock_elapsed_ms(state);
-
-    // 1. Cursor (strictly on its owning output — never bleed an un-warped cursor across the seam).
-    if cursor_belongs_to_output(&state.core.topology, state.pointer_location, output_id) {
-        let pointer_local = global_point_f64_to_output_local(state.pointer_location, output_origin);
-        state
-            .cursor
-            .push_render_elements(renderer, pointer_local, scale, elapsed_ms, elements);
-    }
 
     // 2. `Layer::Overlay` (+ popups) on this output (layer geometry is already output-local).
     push_single_output_layer_elements(
@@ -356,8 +388,32 @@ pub(crate) fn build_raw_output_elements(
     );
 }
 
+/// Builds the raw 6-layer render-element list for a single physical output (`output_id`),
+/// translating all global logical coordinates into output-local space (`-output_origin`) without
+/// running any offscreen post-process pass.
+///
+/// Clears and reuses `elements` to avoid top-level per-frame heap allocations on the
+/// 240 Hz hot path.
+pub(crate) fn build_raw_output_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut CompositorState,
+    cache: &mut RenderCache,
+    output_id: OutputId,
+    scale: Scale<f64>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    elements.clear();
+
+    // 1. Cursor (strictly on its owning output — never bleed an un-warped cursor across the seam).
+    push_output_cursor_elements(renderer, state, output_id, scale, elements);
+    // 2–5. Layers + windows + SSD + borders.
+    push_raw_output_scene_elements(renderer, state, cache, output_id, scale, elements);
+}
+
 /// Builds the render-element list for `output_id`, applying any active per-output GLES
-/// post-process shader (`DP-1` OLED sRGB/idle-dim or `HDMI-A-1` CAS sharpening).
+/// post-process shader (`DP-1` OLED sRGB/idle-dim or `HDMI-A-1` CAS sharpening) while keeping
+/// the cursor element on top of the post-processed quad so screenshots never perturb the cached
+/// offscreen shader FBO when `overlay_cursor` toggles.
 ///
 /// Consumed directly by `protocols/screencopy.rs` so screenshots reflect active output shaders.
 pub(crate) fn build_output_elements(
@@ -368,13 +424,14 @@ pub(crate) fn build_output_elements(
     scale: Scale<f64>,
     elements: &mut Vec<GwmRenderElement>,
 ) {
-    build_raw_output_elements(renderer, state, cache, output_id, scale, elements);
-
     let pass = output_shader_pass(state, output_id, Instant::now(), false);
     if matches!(pass, OutputShaderPass::None) {
         cache.shaders.invalidate_output(output_id);
+        build_raw_output_elements(renderer, state, cache, output_id, scale, elements);
         return;
     }
+
+    build_raw_output_scene_elements(renderer, state, cache, output_id, scale, elements);
 
     let Some((bounds, role)) = state
         .core
@@ -396,7 +453,10 @@ pub(crate) fn build_output_elements(
         pass,
     ) {
         elements.clear();
+        push_output_cursor_elements(renderer, state, output_id, scale, elements);
         elements.push(GwmRenderElement::PostProcess(post_elem));
+    } else {
+        build_raw_output_elements(renderer, state, cache, output_id, scale, elements);
     }
 }
 

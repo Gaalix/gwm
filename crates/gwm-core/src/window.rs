@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use slotmap::SlotMap;
 
+use crate::config::VrrConfig;
 use crate::error::CoreError;
 use crate::geometry::{LogicalRect, NormalizedRect, SnapPreset, snap_rect};
 use crate::ids::{MonitorRole, OutputId, WindowId};
@@ -287,6 +288,53 @@ impl WindowArena {
             }
         }
         Ok(())
+    }
+
+    /// Recomputes `vrr_eligible` for a single fullscreen window according to `vrr` and its owning
+    /// output's [`MonitorRole`]. Returns `true` if `record.mode` changed.
+    pub fn refresh_window_vrr_eligibility(
+        &mut self,
+        win_id: WindowId,
+        topology: &Topology,
+        vrr: &VrrConfig,
+    ) -> bool {
+        let Some(record) = self.windows.get_mut(win_id) else {
+            return false;
+        };
+        let WindowMode::Fullscreen { vrr_eligible } = record.mode else {
+            return false;
+        };
+        let next = topology.get(record.output).is_some_and(|out| {
+            vrr.is_fullscreen_vrr_eligible(out.spec.role, record.app_id.as_deref())
+        });
+        if next != vrr_eligible {
+            record.mode = WindowMode::Fullscreen { vrr_eligible: next };
+            return true;
+        }
+        false
+    }
+
+    /// Recomputes `vrr_eligible` across every fullscreen window in the arena (e.g. after live
+    /// config reload, output swap, or `gwmctl vrr mode` change), returning all modified window IDs.
+    pub fn recompute_vrr_eligibility(
+        &mut self,
+        topology: &Topology,
+        vrr: &VrrConfig,
+    ) -> Vec<WindowId> {
+        let mut changed = Vec::new();
+        for (id, record) in &mut self.windows {
+            let WindowMode::Fullscreen { vrr_eligible } = record.mode else {
+                continue;
+            };
+            let next = topology.get(record.output).is_some_and(|out| {
+                vrr.is_fullscreen_vrr_eligible(out.spec.role, record.app_id.as_deref())
+            });
+            if next != vrr_eligible {
+                record.mode = WindowMode::Fullscreen { vrr_eligible: next };
+                changed.push(id);
+            }
+        }
+        changed
     }
 }
 
@@ -731,5 +779,95 @@ mod tests {
 
         arena.get_mut(w1).unwrap().minimized = true;
         assert_eq!(arena.focused_visible(), None);
+    }
+
+    #[test]
+    fn recompute_vrr_eligibility_tracks_games_allowlist_and_mode_switches() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, _) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+        let rect = LogicalRect::new(0, 0, 1280, 720);
+
+        let mut arena = WindowArena::new();
+        let chrome = arena.insert(WindowRecord {
+            app_id: Some(String::from("google-chrome")),
+            title: Some(String::from("YouTube")),
+            output: dp_id,
+            mode: WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let game = arena.insert(WindowRecord {
+            app_id: Some(String::from("steam_app_730")),
+            title: Some(String::from("CS2")),
+            output: dp_id,
+            mode: WindowMode::Fullscreen {
+                vrr_eligible: false,
+            },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let hdmi_game = arena.insert(WindowRecord {
+            app_id: Some(String::from("ferrite")),
+            title: None,
+            output: hdmi_id,
+            mode: WindowMode::Fullscreen { vrr_eligible: true },
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+
+        let games_cfg = VrrConfig::default();
+        let changed = arena.recompute_vrr_eligibility(&topo, &games_cfg);
+        assert_eq!(changed.len(), 3);
+        assert_eq!(
+            arena.get(chrome).unwrap().mode,
+            WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
+        assert_eq!(
+            arena.get(game).unwrap().mode,
+            WindowMode::Fullscreen { vrr_eligible: true }
+        );
+        assert_eq!(
+            arena.get(hdmi_game).unwrap().mode,
+            WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
+
+        // Moving Ferrite from HDMI-A-1 to DP-1 and refreshing promotes it to VRR-eligible.
+        arena.move_to_output(hdmi_game, dp_id, &topo).unwrap();
+        arena.get_mut(hdmi_game).unwrap().mode = WindowMode::Fullscreen {
+            vrr_eligible: false,
+        };
+        assert!(arena.refresh_window_vrr_eligibility(hdmi_game, &topo, &games_cfg));
+        assert_eq!(
+            arena.get(hdmi_game).unwrap().mode,
+            WindowMode::Fullscreen { vrr_eligible: true }
+        );
+
+        // Switching to VrrMode::Off clears VRR eligibility on all fullscreen windows.
+        let off_cfg = VrrConfig {
+            mode: crate::config::VrrMode::Off,
+            ..VrrConfig::default()
+        };
+        let off_changed = arena.recompute_vrr_eligibility(&topo, &off_cfg);
+        assert_eq!(off_changed.len(), 2);
+        assert_eq!(
+            arena.get(game).unwrap().mode,
+            WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
+        assert_eq!(
+            arena.get(hdmi_game).unwrap().mode,
+            WindowMode::Fullscreen {
+                vrr_eligible: false
+            }
+        );
     }
 }

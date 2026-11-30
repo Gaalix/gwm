@@ -103,6 +103,9 @@ if [[ ! -x "${GWMCTL_BIN}" ]]; then
   exit 1
 fi
 
+# Raise soft FD limit so nested gwm, Quickshell, and apps never hit EMFILE.
+ulimit -Sn 65536 2>/dev/null || true
+
 export PATH="${BIN_DIR}:${REPO_ROOT}/configs/scripts:${PATH}"
 export XDG_CONFIG_DIRS="${REPO_ROOT}/configs/kde:${REPO_ROOT}/configs/gtk:${REPO_ROOT}/configs:${XDG_CONFIG_DIRS:-/etc/xdg}"
 export XDG_DATA_DIRS="${REPO_ROOT}/configs/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"

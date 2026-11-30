@@ -41,38 +41,40 @@ Singleton {
         onLoaded: root._parseMem(procMeminfo.text())
     }
 
+    // Persistent streaming nvidia-smi process (1 process for the whole session
+    // instead of ~1,800 forks/hour). Restarts cleanly with backoff if it exits
+    // after previously succeeding.
     Process {
         id: nvidiaProc
+        running: true
         command: [
             "nvidia-smi",
             "--query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits"
+            "--format=csv,noheader,nounits",
+            "-l",
+            "2"
         ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                root._nvidiaProbed = true;
-                const line = text.trim().split("\n")[0] || "";
-                const parts = line.split(",").map(s => s.trim());
-                if (parts.length >= 4) {
-                    const temp = parseInt(parts[0], 10);
-                    const util = parseInt(parts[1], 10);
-                    const vUsed = parseInt(parts[2], 10);
-                    const vTotal = parseInt(parts[3], 10);
-                    if (!isNaN(temp) && !isNaN(util)) {
-                        root.gpuAvailable = true;
-                        root.gpuTemp = temp;
-                        root.gpuPercent = util;
-                        root.gpuVramUsedMb = isNaN(vUsed) ? 0 : vUsed;
-                        root.gpuVramTotalMb = isNaN(vTotal) ? 0 : vTotal;
-                    }
-                }
-            }
+        stdout: SplitParser {
+            onRead: data => root._parseNvidiaLine(data)
         }
         onExited: exitCode => {
             root._nvidiaProbed = true;
-            if (exitCode !== 0) {
+            if (root.gpuAvailable) {
+                // Previously worked; restart cleanly after a short backoff.
+                nvidiaRestartTimer.restart();
+            } else if (exitCode !== 0) {
                 root.gpuAvailable = false;
             }
+        }
+    }
+
+    Timer {
+        id: nvidiaRestartTimer
+        interval: 5000
+        repeat: false
+        onTriggered: {
+            if (!nvidiaProc.running)
+                nvidiaProc.running = true;
         }
     }
 
@@ -87,8 +89,26 @@ Singleton {
     function sample() {
         procStat.reload();
         procMeminfo.reload();
-        if ((!_nvidiaProbed || gpuAvailable) && !nvidiaProc.running) {
-            nvidiaProc.running = true;
+    }
+
+    function _parseNvidiaLine(raw) {
+        const line = (raw || "").trim();
+        if (line.length === 0)
+            return;
+        root._nvidiaProbed = true;
+        const parts = line.split(",").map(s => s.trim());
+        if (parts.length < 4)
+            return;
+        const temp = parseInt(parts[0], 10);
+        const util = parseInt(parts[1], 10);
+        const vUsed = parseInt(parts[2], 10);
+        const vTotal = parseInt(parts[3], 10);
+        if (!isNaN(temp) && !isNaN(util)) {
+            root.gpuAvailable = true;
+            root.gpuTemp = temp;
+            root.gpuPercent = util;
+            root.gpuVramUsedMb = isNaN(vUsed) ? 0 : vUsed;
+            root.gpuVramTotalMb = isNaN(vTotal) ? 0 : vTotal;
         }
     }
 

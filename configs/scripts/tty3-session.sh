@@ -125,6 +125,9 @@ CHILD_XCURSOR_PATH="${REPO_ROOT}/configs/share/icons:/usr/share/icons"
   echo "========================================================================"
 } | tee "${LOG_FILE}"
 
+# Raise soft FD limit so gwm, Quickshell, and session apps never hit EMFILE.
+ulimit -Sn 65536 2>/dev/null || true
+
 # Strictly scope session environment variables to the gwm child process only.
 # Never invoke `systemctl --user import-environment` or `dbus-update-activation-environment`.
 cd "${REPO_ROOT}"

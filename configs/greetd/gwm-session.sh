@@ -6,6 +6,9 @@
 
 set -euo pipefail
 
+# Raise soft FD limit well above greetd's 1024 default so gwm, Quickshell, and apps never hit EMFILE.
+ulimit -Sn 65536 2>/dev/null || true
+
 SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SELF_DIR="$(cd -- "$(dirname -- "${SELF_PATH}")" && pwd)"
 

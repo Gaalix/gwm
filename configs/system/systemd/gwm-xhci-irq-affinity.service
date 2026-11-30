@@ -1,0 +1,11 @@
+[Unit]
+Description=Pin AMD/B650 xHCI USB controller MSI IRQs to dedicated CCD 1 CPUs
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'if [ -x /usr/local/bin/gwm-xhci-irq-pin ]; then exec /usr/local/bin/gwm-xhci-irq-pin; else exec /run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-xhci-irq-pin.sh; fi'
+
+[Install]
+WantedBy=multi-user.target

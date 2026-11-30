@@ -1,0 +1,17 @@
+# Disable USB and PCI xHCI runtime autosuspend for 8K HID peripherals and ALC4080 USB audio
+# Installed to /etc/udev/rules.d/99-gwm-usb-no-autosuspend.rules by gwm-system-tune.sh
+
+# Keychron Ultra-Link 8K wireless receiver (3434:d028)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=="d028", TEST=="power/control", ATTR{power/control}="on"
+
+# Keychron Q1 Ultra 8K keyboard (3434:1210)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=="1210", TEST=="power/control", ATTR{power/control}="on"
+
+# Realtek ALC4080 USB Audio (0db0:422d)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0db0", ATTR{idProduct}=="422d", TEST=="power/control", ATTR{power/control}="on"
+
+# AMD B650 chipset & Ryzen 9 7900X CPU xHCI host controllers
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1022", ATTR{device}=="0x43f7", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1022", ATTR{device}=="0x15b6", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1022", ATTR{device}=="0x15b7", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x1022", ATTR{device}=="0x15b8", TEST=="power/control", ATTR{power/control}="on"

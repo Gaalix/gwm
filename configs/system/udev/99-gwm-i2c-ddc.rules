@@ -1,0 +1,3 @@
+# Grant unprivileged i2c group read/write access to /dev/i2c-* for DDC/CI hardware monitor brightness
+# Installed to /etc/udev/rules.d/99-gwm-i2c-ddc.rules by gwm-system-tune.sh
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"

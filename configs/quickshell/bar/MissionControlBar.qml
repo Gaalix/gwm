@@ -60,6 +60,51 @@ PanelWindow {
         onTriggered: root.clockNow = new Date()
     }
 
+    // Fixed mono TextMetrics so right-zone numeric/date readouts never shift the bar sideways
+    TextMetrics {
+        id: monoPctMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeXs
+        text: "100%"
+    }
+
+    TextMetrics {
+        id: monoTempMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeXs
+        text: "99\u00B0"
+    }
+
+    TextMetrics {
+        id: dsBadgeMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: 10
+        font.weight: Font.DemiBold
+        text: "DS"
+    }
+
+    TextMetrics {
+        id: vrrBadgeMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: 10
+        font.weight: Font.DemiBold
+        text: "VRR"
+    }
+
+    TextMetrics {
+        id: clockMetrics
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.fontSizeSm
+        font.weight: Font.Medium
+        text: "Wed Nov 30  23:59"
+    }
+
+    readonly property int pctSlotWidth: Math.ceil(Math.max(monoPctMetrics.width, monoPctMetrics.advanceWidth))
+    readonly property int tempSlotWidth: Math.ceil(Math.max(monoTempMetrics.width, monoTempMetrics.advanceWidth))
+    readonly property int dsSlotWidth: Math.ceil(Math.max(dsBadgeMetrics.width, dsBadgeMetrics.advanceWidth))
+    readonly property int vrrSlotWidth: Math.ceil(Math.max(vrrBadgeMetrics.width, vrrBadgeMetrics.advanceWidth))
+    readonly property int clockSlotWidth: Math.ceil(Math.max(clockMetrics.width, clockMetrics.advanceWidth))
+
     Item {
         id: barContent
         anchors.fill: parent
@@ -151,6 +196,8 @@ PanelWindow {
                     }
                     Text {
                         id: cpuVal
+                        width: Math.max(root.pctSlotWidth, Math.ceil(implicitWidth))
+                        horizontalAlignment: Text.AlignRight
                         text: SystemMetrics.cpuPercent + "%"
                         color: SystemMetrics.cpuPercent >= 85 ? Theme.warning : Theme.textSecondary
                         font.family: Theme.fontMono
@@ -169,6 +216,8 @@ PanelWindow {
                     }
                     Text {
                         id: memVal
+                        width: Math.max(root.pctSlotWidth, Math.ceil(implicitWidth))
+                        horizontalAlignment: Text.AlignRight
                         text: SystemMetrics.memPercent + "%"
                         color: SystemMetrics.memPercent >= 85 ? Theme.warning : Theme.textSecondary
                         font.family: Theme.fontMono
@@ -188,6 +237,8 @@ PanelWindow {
                     }
                     Text {
                         id: gpuVal
+                        width: Math.max(root.tempSlotWidth, Math.ceil(implicitWidth))
+                        horizontalAlignment: Text.AlignRight
                         text: SystemMetrics.gpuTemp + "\u00B0"
                         color: SystemMetrics.gpuTemp >= 82
                             ? Theme.danger
@@ -197,24 +248,39 @@ PanelWindow {
                     }
                 }
 
-                Text {
-                    visible: GwmIpc.dp1DirectScanout
+                Row {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "DS"
-                    color: Theme.accent
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    font.weight: Font.DemiBold
-                }
+                    spacing: 5
 
-                Text {
-                    visible: GwmIpc.dp1VrrActive
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: "VRR"
-                    color: Theme.accent
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    font.weight: Font.DemiBold
+                    Text {
+                        width: root.dsSlotWidth
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "DS"
+                        color: GwmIpc.dp1DirectScanout ? Theme.accent : Theme.textMuted
+                        opacity: GwmIpc.dp1DirectScanout ? 1.0 : 0.25
+                        font.family: Theme.fontMono
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+
+                        Behavior on opacity {
+                            NumberAnimation { duration: Theme.animFast }
+                        }
+                    }
+
+                    Text {
+                        width: root.vrrSlotWidth
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "VRR"
+                        color: GwmIpc.dp1VrrActive ? Theme.accent : Theme.textMuted
+                        opacity: GwmIpc.dp1VrrActive ? 1.0 : 0.25
+                        font.family: Theme.fontMono
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+
+                        Behavior on opacity {
+                            NumberAnimation { duration: Theme.animFast }
+                        }
+                    }
                 }
             }
 
@@ -262,6 +328,8 @@ PanelWindow {
 
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(root.pctSlotWidth, Math.ceil(implicitWidth))
+                            horizontalAlignment: Text.AlignRight
                             text: AudioService.muted ? "0%" : (AudioService.volumePercent + "%")
                             color: ccBtn.isActive
                                 ? Theme.accent
@@ -383,7 +451,7 @@ PanelWindow {
 
                 Layout.alignment: Qt.AlignVCenter
                 implicitHeight: 26
-                implicitWidth: clockText.implicitWidth + 14
+                implicitWidth: Math.max(root.clockSlotWidth, Math.ceil(clockText.implicitWidth)) + 14
                 radius: Theme.radiusXs
                 color: isActive
                     ? (clockMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)

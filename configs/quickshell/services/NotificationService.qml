@@ -12,12 +12,15 @@ Singleton {
     property var history: []
     property var activeToasts: []
     property int unreadCount: 0
+    property int timeTick: 0
+    property var _pausedToasts: ({})
 
     readonly property int totalCount: history.length
     readonly property var mutedAppList: Object.keys(mutedApps).filter(k => !!mutedApps[k]).sort()
 
     readonly property int maxHistory: 50
     readonly property int maxVisibleToasts: 4
+    readonly property int unhoverGraceMs: 1500
 
     NotificationServer {
         id: server
@@ -71,11 +74,13 @@ Singleton {
 
             // Show toast on HDMI-A-1 unless DND is active (critical overrides DND) or app is muted.
             if (!muted && (!root.dnd || isCritical)) {
+                delete root._pausedToasts[String(entry.id)];
                 const nextToasts = [entry].concat(root.activeToasts.filter(t => t.id !== entry.id));
                 if (nextToasts.length > root.maxVisibleToasts) {
                     nextToasts.length = root.maxVisibleToasts;
                 }
                 root.activeToasts = nextToasts;
+                root._prunePausedToasts();
             }
 
             notif.closed.connect(() => {
@@ -85,19 +90,86 @@ Singleton {
     }
 
     Timer {
-        interval: 1000
+        interval: 500
         repeat: true
         running: root.activeToasts.length > 0
         onTriggered: {
             const now = Date.now();
-            const remaining = root.activeToasts.filter(t => t.expiresAt === 0 || t.expiresAt > now);
+            const remaining = root.activeToasts.filter(t => {
+                if (t.expiresAt === 0)
+                    return true;
+                if (root._pausedToasts[String(t.id)] !== undefined)
+                    return true;
+                return t.expiresAt > now;
+            });
             if (remaining.length !== root.activeToasts.length) {
                 root.activeToasts = remaining;
+                root._prunePausedToasts();
             }
         }
     }
 
+    Timer {
+        interval: 30000
+        repeat: true
+        running: root.history.length > 0 || root.activeToasts.length > 0
+        onTriggered: root.timeTick = root.timeTick + 1
+    }
+
+    function _prunePausedToasts() {
+        const activeIds = ({});
+        for (let i = 0; i < activeToasts.length; i++) {
+            activeIds[String(activeToasts[i].id)] = true;
+        }
+        const keys = Object.keys(_pausedToasts);
+        for (let j = 0; j < keys.length; j++) {
+            if (!activeIds[keys[j]])
+                delete _pausedToasts[keys[j]];
+        }
+    }
+
+    function setToastHovered(id, hovered) {
+        if (id === undefined || id === null)
+            return;
+        const key = String(id);
+        const now = Date.now();
+        if (hovered) {
+            if (_pausedToasts[key] !== undefined)
+                return;
+            let target = null;
+            for (let i = 0; i < activeToasts.length; i++) {
+                if (activeToasts[i].id === id) {
+                    target = activeToasts[i];
+                    break;
+                }
+            }
+            if (!target)
+                return;
+            const remainingMs = target.expiresAt === 0 ? 0 : Math.max(0, target.expiresAt - now);
+            _pausedToasts[key] = { remainingMs: remainingMs };
+        } else {
+            const paused = _pausedToasts[key];
+            if (paused === undefined)
+                return;
+            delete _pausedToasts[key];
+            for (let i = 0; i < activeToasts.length; i++) {
+                if (activeToasts[i].id === id) {
+                    if (activeToasts[i].expiresAt !== 0) {
+                        const resumeMs = Math.max(paused.remainingMs, unhoverGraceMs);
+                        activeToasts[i].expiresAt = now + resumeMs;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    function refreshTimestamps() {
+        timeTick = timeTick + 1;
+    }
+
     function _removeById(id) {
+        delete _pausedToasts[String(id)];
         const nextToasts = activeToasts.filter(t => t.id !== id);
         if (nextToasts.length !== activeToasts.length)
             activeToasts = nextToasts;
@@ -110,6 +182,7 @@ Singleton {
     function toggleDnd() {
         dnd = !dnd;
         if (dnd) {
+            _pausedToasts = ({});
             activeToasts = [];
         }
     }
@@ -117,6 +190,7 @@ Singleton {
     function setDnd(enabled) {
         dnd = !!enabled;
         if (dnd) {
+            _pausedToasts = ({});
             activeToasts = [];
         }
     }
@@ -126,6 +200,7 @@ Singleton {
     }
 
     function dismissToast(id) {
+        delete _pausedToasts[String(id)];
         activeToasts = activeToasts.filter(t => t.id !== id);
     }
 
@@ -141,6 +216,7 @@ Singleton {
 
     function clearAll() {
         const snapshot = history.slice();
+        _pausedToasts = ({});
         activeToasts = [];
         history = [];
         unreadCount = 0;
@@ -166,6 +242,7 @@ Singleton {
         copy[key] = true;
         mutedApps = copy;
         activeToasts = activeToasts.filter(t => (t.appName || "").toLowerCase() !== key);
+        _prunePausedToasts();
     }
 
     function unmuteApp(appName) {
@@ -186,7 +263,8 @@ Singleton {
         }
     }
 
-    function formatRelativeTime(timestampMs) {
+    function formatRelativeTime(timestampMs, _tick) {
+        void _tick;
         if (!timestampMs)
             return "";
         const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));

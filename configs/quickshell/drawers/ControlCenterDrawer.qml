@@ -12,13 +12,29 @@ PanelWindow {
 
     property bool open: false
     property bool wifiExpanded: false
+    property bool btExpanded: false
     property bool micExpanded: false
     signal closeRequested()
 
     onOpenChanged: {
-        if (!open) {
+        if (open) {
+            drawerFocus.forceActiveFocus();
+            focusTimer.restart();
+        } else {
+            focusTimer.stop();
             wifiExpanded = false;
+            btExpanded = false;
             micExpanded = false;
+        }
+    }
+
+    Timer {
+        id: focusTimer
+        interval: 10
+        repeat: false
+        onTriggered: {
+            if (root.open)
+                drawerFocus.forceActiveFocus();
         }
     }
 
@@ -27,6 +43,10 @@ PanelWindow {
         function onWifiEnabledChanged() {
             if (!NetworkService.wifiEnabled)
                 root.wifiExpanded = false;
+        }
+        function onBluetoothPoweredChanged() {
+            if (!NetworkService.bluetoothPowered)
+                root.btExpanded = false;
         }
     }
 
@@ -42,10 +62,11 @@ PanelWindow {
 
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-control-center"
 
     FocusScope {
+        id: drawerFocus
         anchors.fill: parent
         focus: root.visible
         Keys.onEscapePressed: root.closeRequested()
@@ -519,11 +540,16 @@ PanelWindow {
                                 busy: NetworkService.wifiBusy
                                 expandable: NetworkService.wifiEnabled
                                 expanded: root.wifiExpanded
-                                onClicked: NetworkService.toggleWifi()
-                                onExpandClicked: {
-                                    root.wifiExpanded = !root.wifiExpanded;
-                                    if (root.wifiExpanded)
-                                        NetworkService.refreshWifiScan();
+                                onClicked: {
+                                    if (NetworkService.wifiEnabled) {
+                                        const next = !root.wifiExpanded;
+                                        root.btExpanded = false;
+                                        root.wifiExpanded = next;
+                                        if (next)
+                                            NetworkService.refreshWifiScan();
+                                    } else {
+                                        NetworkService.toggleWifi();
+                                    }
                                 }
                             }
 
@@ -539,7 +565,17 @@ PanelWindow {
                                             : "On"))
                                 active: NetworkService.bluetoothPowered
                                 busy: NetworkService.bluetoothBusy
-                                onClicked: NetworkService.toggleBluetooth()
+                                expandable: NetworkService.bluetoothPowered
+                                expanded: root.btExpanded
+                                onClicked: {
+                                    if (NetworkService.bluetoothPowered) {
+                                        const next = !root.btExpanded;
+                                        root.wifiExpanded = false;
+                                        root.btExpanded = next;
+                                    } else {
+                                        NetworkService.toggleBluetooth();
+                                    }
+                                }
                             }
                         }
 
@@ -564,6 +600,7 @@ PanelWindow {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 4
                                 Layout.rightMargin: 2
+                                spacing: 6
 
                                 Text {
                                     text: NetworkService.wifiScanning ? "Scanning\u2026" : "Wi-Fi Networks"
@@ -579,6 +616,12 @@ PanelWindow {
                                     size: 22
                                     iconSize: 12
                                     onClicked: NetworkService.refreshWifiScan()
+                                }
+
+                                RadioPowerBtn {
+                                    label: NetworkService.wifiEnabled ? "Turn Off" : "Turn On"
+                                    busy: NetworkService.wifiBusy
+                                    onClicked: NetworkService.toggleWifi()
                                 }
                             }
 
@@ -669,11 +712,43 @@ PanelWindow {
                             }
                         }
 
-                        // Paired Bluetooth devices (only when powered & devices exist)
+                        // Expandable Paired Bluetooth Devices (when Bluetooth powered & expanded)
                         ColumnLayout {
-                            visible: NetworkService.bluetoothPowered && NetworkService.bluetoothDevices.length > 0
+                            visible: NetworkService.bluetoothPowered && root.btExpanded
                             Layout.fillWidth: true
                             spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 4
+                                Layout.rightMargin: 2
+                                spacing: 6
+
+                                Text {
+                                    text: "Bluetooth Devices"
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 10
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                RadioPowerBtn {
+                                    label: NetworkService.bluetoothPowered ? "Turn Off" : "Turn On"
+                                    busy: NetworkService.bluetoothBusy
+                                    onClicked: NetworkService.toggleBluetooth()
+                                }
+                            }
+
+                            Text {
+                                visible: NetworkService.bluetoothDevices.length === 0
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 6
+                                text: "No paired devices"
+                                color: Theme.textMuted
+                                font.family: Theme.fontSans
+                                font.pixelSize: Theme.fontSizeXs
+                            }
 
                             Repeater {
                                 model: NetworkService.bluetoothDevices.slice(0, 4)
@@ -901,7 +976,6 @@ PanelWindow {
         property bool expandable: false
         property bool expanded: false
         signal clicked()
-        signal expandClicked()
 
         Layout.fillWidth: true
         implicitHeight: 60
@@ -947,39 +1021,21 @@ PanelWindow {
 
                 Item { Layout.fillWidth: true }
 
-                Rectangle {
+                Image {
                     visible: qt.expandable
-                    Layout.preferredWidth: 18
-                    Layout.preferredHeight: 18
-                    radius: 4
-                    color: expArea.containsMouse ? Theme.bgHover : "transparent"
+                    Layout.preferredWidth: 12
+                    Layout.preferredHeight: 12
+                    Layout.alignment: Qt.AlignVCenter
+                    source: Theme.svgIcon(
+                        "chevron-down",
+                        qt.active ? Theme.accent : Theme.textSecondary
+                    )
+                    sourceSize: Qt.size(24, 24)
+                    smooth: true
+                    rotation: qt.expanded ? 180 : 0
 
-                    Image {
-                        anchors.centerIn: parent
-                        source: Theme.svgIcon(
-                            "chevron-down",
-                            qt.active ? Theme.accent : Theme.textSecondary
-                        )
-                        width: 12
-                        height: 12
-                        sourceSize: Qt.size(24, 24)
-                        smooth: true
-                        rotation: qt.expanded ? 180 : 0
-
-                        Behavior on rotation {
-                            NumberAnimation { duration: Theme.animFast }
-                        }
-                    }
-
-                    MouseArea {
-                        id: expArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: mouse => {
-                            mouse.accepted = true;
-                            qt.expandClicked();
-                        }
+                    Behavior on rotation {
+                        NumberAnimation { duration: Theme.animFast }
                     }
                 }
             }
@@ -1007,6 +1063,59 @@ PanelWindow {
                     elide: Text.ElideRight
                 }
             }
+        }
+    }
+
+    component RadioPowerBtn: Rectangle {
+        id: rpb
+        property string label: "Turn Off"
+        property bool busy: false
+        signal clicked()
+
+        implicitWidth: rpbRow.implicitWidth + 12
+        implicitHeight: 22
+        radius: Theme.radiusXs
+        opacity: busy ? 0.55 : 1.0
+        color: rpbArea.containsMouse ? Theme.dangerSoftOpaque : Theme.bgElevated
+
+        Behavior on color {
+            ColorAnimation { duration: Theme.animFast }
+        }
+
+        Row {
+            id: rpbRow
+            anchors.centerIn: parent
+            spacing: 4
+
+            Image {
+                anchors.verticalCenter: parent.verticalCenter
+                source: Theme.svgIcon(
+                    "power",
+                    rpbArea.containsMouse ? Theme.danger : Theme.textSecondary
+                )
+                width: 11
+                height: 11
+                sourceSize: Qt.size(22, 22)
+                smooth: true
+            }
+
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: rpb.label
+                color: rpbArea.containsMouse ? Theme.danger : Theme.textSecondary
+                font.family: Theme.fontSans
+                font.pixelSize: 10
+                font.weight: Font.Medium
+            }
+        }
+
+        MouseArea {
+            id: rpbArea
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: !rpb.busy
+            cursorShape: Qt.PointingHandCursor
+            onClicked: rpb.clicked()
         }
     }
 

@@ -96,6 +96,12 @@ PanelWindow {
 
                 HoverHandler {
                     id: toastHover
+                    onHoveredChanged: NotificationService.setToastHovered(toastCard.modelData.id, hovered)
+                }
+
+                Component.onDestruction: {
+                    if (toastHover.hovered)
+                        NotificationService.setToastHovered(toastCard.modelData.id, false);
                 }
 
                 // Subtle left urgency accent bar
@@ -181,7 +187,7 @@ PanelWindow {
                         }
 
                         Text {
-                            text: NotificationService.formatRelativeTime(toastCard.modelData.timestamp)
+                            text: NotificationService.formatRelativeTime(toastCard.modelData.timestamp, NotificationService.timeTick)
                             color: Theme.textMuted
                             font.family: Theme.fontMono
                             font.pixelSize: 10

@@ -27,7 +27,7 @@ PanelWindow {
 
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-calendar-drawer"
 
     onOpenChanged: {
@@ -35,6 +35,20 @@ PanelWindow {
             nowDate = new Date();
             calYear = nowDate.getFullYear();
             calMonth = nowDate.getMonth();
+            drawerFocus.forceActiveFocus();
+            focusTimer.restart();
+        } else {
+            focusTimer.stop();
+        }
+    }
+
+    Timer {
+        id: focusTimer
+        interval: 10
+        repeat: false
+        onTriggered: {
+            if (root.open)
+                drawerFocus.forceActiveFocus();
         }
     }
 
@@ -89,6 +103,7 @@ PanelWindow {
     }
 
     FocusScope {
+        id: drawerFocus
         anchors.fill: parent
         focus: root.visible
         Keys.onEscapePressed: root.closeRequested()

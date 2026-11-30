@@ -25,12 +25,27 @@ PanelWindow {
 
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: open ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     WlrLayershell.namespace: "gwm-notification-drawer"
 
     onOpenChanged: {
         if (open) {
             NotificationService.markAllRead();
+            NotificationService.refreshTimestamps();
+            drawerFocus.forceActiveFocus();
+            focusTimer.restart();
+        } else {
+            focusTimer.stop();
+        }
+    }
+
+    Timer {
+        id: focusTimer
+        interval: 10
+        repeat: false
+        onTriggered: {
+            if (root.open)
+                drawerFocus.forceActiveFocus();
         }
     }
 
@@ -49,6 +64,7 @@ PanelWindow {
     }
 
     FocusScope {
+        id: drawerFocus
         anchors.fill: parent
         focus: root.visible
         Keys.onEscapePressed: root.closeRequested()
@@ -337,7 +353,7 @@ PanelWindow {
                                 }
 
                                 Text {
-                                    text: NotificationService.formatRelativeTime(rowCard.modelData.timestamp)
+                                    text: NotificationService.formatRelativeTime(rowCard.modelData.timestamp, NotificationService.timeTick)
                                     color: Theme.textMuted
                                     font.family: Theme.fontMono
                                     font.pixelSize: 10

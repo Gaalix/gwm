@@ -71,7 +71,7 @@ PanelWindow {
     }
 
     function submitPassword() {
-        if (!activeFlow || submitting || !activeFlow.isResponseRequired)
+        if (!activeFlow || submitting || !activeFlow.isResponseRequired || passwordInput.text.length === 0)
             return;
         const secret = passwordInput.text;
         passwordInput.text = "";
@@ -405,7 +405,9 @@ PanelWindow {
                 }
 
                 Rectangle {
-                    readonly property bool canSubmit: !root.submitting && !!(root.activeFlow && root.activeFlow.isResponseRequired)
+                    readonly property bool canSubmit: !root.submitting
+                        && !!(root.activeFlow && root.activeFlow.isResponseRequired)
+                        && passwordInput.text.length > 0
 
                     Layout.preferredHeight: 34
                     Layout.preferredWidth: authLabel.implicitWidth + 28

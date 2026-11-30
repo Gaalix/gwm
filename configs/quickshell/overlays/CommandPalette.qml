@@ -35,6 +35,7 @@ PanelWindow {
     property string query: ""
     property int selectedIndex: 0
     property int _previewTick: 0
+    property string pendingConfirmActionId: ""
 
     readonly property string screenshotScriptPath: {
         const url = String(Qt.resolvedUrl("../../scripts/gwm-screenshot.sh"));
@@ -257,18 +258,29 @@ PanelWindow {
                 const win = _wins[w];
                 if (!win)
                     continue;
-                const appName = Theme.resolveAppName(win.app_id, win.title);
+                const entry = Theme.findDesktopEntry(win.app_id);
+                const appName = (entry && entry.name && entry.name.length > 0)
+                    ? entry.name
+                    : Theme.resolveAppName(win.app_id, win.title);
                 const winTitle = (win.title && win.title.length > 0) ? win.title : appName;
-                const searchHay = appName + " " + winTitle + " " + (win.app_id || "") + " " + (win.output_connector || "");
+                const entryKw = (entry && entry.keywords && entry.keywords.length > 0) ? entry.keywords.join(" ") : "";
+                const searchHay = appName + " " + winTitle + " " + (win.app_id || "") + " " + (win.output_connector || "")
+                    + (entry && entry.genericName ? (" " + entry.genericName) : "")
+                    + (entryKw.length > 0 ? (" " + entryKw) : "");
                 const baseScore = needle.length === 0
                     ? (win.focused ? 950 : 900 - w)
-                    : fuzzyScore(needle, searchHay);
+                    : Math.max(
+                        fuzzyScore(needle, appName),
+                        fuzzyScore(needle, winTitle),
+                        fuzzyScore(needle, win.app_id || ""),
+                        fuzzyScore(needle, searchHay) * 0.75
+                    );
                 if (baseScore <= 0)
                     continue;
                 const shortOut = (win.output_connector || "").replace("NESTED-", "");
                 out.push({
                     kind: "window",
-                    score: baseScore + (mode === "all" && needle.length > 0 ? 40 : 0),
+                    score: baseScore + (mode === "all" && needle.length > 0 ? 120 : 0),
                     windowData: win,
                     title: winTitle,
                     meta: shortOut.length > 0 ? ("Window · " + shortOut) : "Window",
@@ -290,16 +302,21 @@ PanelWindow {
                     continue;
                 const kw = (app.keywords && app.keywords.length > 0) ? app.keywords.join(" ") : "";
                 const hay = name + " " + (app.genericName || "") + " " + (app.comment || "") + " " + (app.id || "") + " " + kw;
-                const score = needle.length === 0
+                const baseScore = needle.length === 0
                     ? (500 - Math.min(400, a))
-                    : fuzzyScore(needle, name) * 1.4 + fuzzyScore(needle, hay) * 0.6;
-                if (score <= 0)
+                    : Math.max(
+                        fuzzyScore(needle, name),
+                        fuzzyScore(needle, app.id || "") * 0.95,
+                        fuzzyScore(needle, hay) * 0.75
+                    );
+                if (baseScore <= 0)
                     continue;
                 const resolvedIcon = (app.icon && app.icon.length > 0)
                     ? (Quickshell.iconPath(app.icon, true) || "")
                     : Theme.resolveAppIcon(app.id, "");
                 const appId = app.id || "";
                 const pIdx = PinnedAppsService.pinIndex(appId);
+                const score = baseScore + (needle.length > 0 && pIdx >= 0 ? 15 : 0);
                 out.push({
                     kind: "app",
                     score: score,
@@ -323,7 +340,10 @@ PanelWindow {
                 const hay = act.title + " " + act.meta + " " + act.keywords;
                 const score = needle.length === 0
                     ? (mode === "actions" ? 800 - k : 300 - k)
-                    : fuzzyScore(needle, act.title) * 1.3 + fuzzyScore(needle, hay) * 0.7;
+                    : Math.max(
+                        fuzzyScore(needle, act.title),
+                        fuzzyScore(needle, hay) * 0.75
+                    );
                 if (score <= 0)
                     continue;
                 out.push({
@@ -352,24 +372,41 @@ PanelWindow {
             }
         }
 
+        const isEmptyQuery = needle.length === 0;
         out.sort((a, b) => {
             const aPin = (a.kind === "app" && a.pinned) ? a.pinIndex : -1;
             const bPin = (b.kind === "app" && b.pinned) ? b.pinIndex : -1;
-            if (aPin >= 0 && bPin >= 0)
-                return aPin - bPin;
-            if (aPin >= 0)
-                return -1;
-            if (bPin >= 0)
-                return 1;
+            if (isEmptyQuery) {
+                if (aPin >= 0 && bPin >= 0)
+                    return aPin - bPin;
+                if (aPin >= 0)
+                    return -1;
+                if (bPin >= 0)
+                    return 1;
+            }
             if (b.score !== a.score)
                 return b.score - a.score;
+            if (aPin >= 0 && bPin >= 0 && aPin !== bPin)
+                return aPin - bPin;
+            if (aPin >= 0 && bPin < 0)
+                return -1;
+            if (bPin >= 0 && aPin < 0)
+                return 1;
             return (a.title || "").localeCompare(b.title || "");
         });
 
         return out.slice(0, 60);
     }
 
+    function clearPendingConfirm() {
+        pendingConfirmActionId = "";
+    }
+
+    onQueryChanged: clearPendingConfirm()
+    onSelectedIndexChanged: clearPendingConfirm()
+
     onOpenChanged: {
+        clearPendingConfirm();
         if (open) {
             activeMode = (initialMode && initialMode.length > 0) ? initialMode : "all";
             query = "";
@@ -386,6 +423,7 @@ PanelWindow {
 
     onInitialModeChanged: {
         if (open && initialMode && initialMode.length > 0) {
+            clearPendingConfirm();
             activeMode = initialMode;
             selectedIndex = 0;
             if (activeMode === "clipboard") {
@@ -399,6 +437,12 @@ PanelWindow {
     onResultsChanged: {
         if (selectedIndex >= results.length) {
             selectedIndex = Math.max(0, results.length - 1);
+        }
+        if (pendingConfirmActionId.length > 0) {
+            const cur = (selectedIndex >= 0 && selectedIndex < results.length) ? results[selectedIndex] : null;
+            if (!cur || cur.kind !== "action" || cur.actionId !== pendingConfirmActionId) {
+                clearPendingConfirm();
+            }
         }
         if (open && effectiveMode === "clipboard") {
             previewQueueTimer.restart();
@@ -458,6 +502,7 @@ PanelWindow {
     }
 
     function setModeTab(modeId) {
+        clearPendingConfirm();
         activeMode = modeId;
         if (query.startsWith(">") || query.startsWith("=") || query.startsWith("@")) {
             query = query.slice(1).replace(/^\s+/, "");
@@ -482,50 +527,82 @@ PanelWindow {
         const count = results.length;
         if (count <= 0)
             return;
+        clearPendingConfirm();
         selectedIndex = (selectedIndex + delta + count) % count;
         resultsList.positionViewAtIndex(selectedIndex, ListView.Contain);
     }
 
-    function activateSelected() {
+    function activateSelected(launchNewInstance) {
         if (results.length === 0 || selectedIndex < 0 || selectedIndex >= results.length)
             return;
-        activateItem(results[selectedIndex]);
+        activateItem(results[selectedIndex], !!launchNewInstance);
     }
 
-    function activateItem(item) {
+    function activateItem(item, launchNewInstance) {
         if (!item)
             return;
 
         switch (item.kind) {
         case "app":
+            clearPendingConfirm();
             if (item.desktopEntry && typeof item.desktopEntry.execute === "function") {
                 item.desktopEntry.execute();
             }
             root.closeRequested();
             break;
         case "window":
-            if (item.windowData) {
-                GwmIpc.focusWindow(item.windowData.id);
+            clearPendingConfirm();
+            if (launchNewInstance) {
+                const entry = (item.windowData && item.windowData.app_id)
+                    ? Theme.findDesktopEntry(item.windowData.app_id)
+                    : null;
+                if (entry && typeof entry.execute === "function") {
+                    entry.execute();
+                    root.closeRequested();
+                }
+            } else {
+                if (item.windowData) {
+                    GwmIpc.focusWindow(item.windowData.id);
+                }
+                root.closeRequested();
             }
-            root.closeRequested();
             break;
         case "action":
+            if (item.actionId === "wipe_clipboard") {
+                if (pendingConfirmActionId !== "wipe_clipboard") {
+                    for (let i = 0; i < results.length; i++) {
+                        if (results[i] && results[i].kind === "action" && results[i].actionId === "wipe_clipboard") {
+                            selectedIndex = i;
+                            break;
+                        }
+                    }
+                    pendingConfirmActionId = "wipe_clipboard";
+                    searchInput.forceActiveFocus();
+                    return;
+                }
+                clearPendingConfirm();
+            } else {
+                clearPendingConfirm();
+            }
             runBuiltInAction(item.actionId);
             root.closeRequested();
             break;
         case "shell":
+            clearPendingConfirm();
             if (item.shellCommand && item.shellCommand.length > 0) {
                 Quickshell.execDetached(["sh", "-c", item.shellCommand]);
             }
             root.closeRequested();
             break;
         case "calc":
+            clearPendingConfirm();
             if (item.valueText && item.valueText.length > 0) {
                 ClipboardService.copyText(item.valueText);
             }
             root.closeRequested();
             break;
         case "clipboard":
+            clearPendingConfirm();
             if (item.entry) {
                 ClipboardService.copyEntry(item.entry);
             }
@@ -877,7 +954,7 @@ PanelWindow {
         readonly property int searchBarHeight: 52
 
         anchors.horizontalCenter: parent.horizontalCenter
-        y: Math.max(56, Math.round((parent.height - height) * 0.28))
+        y: Math.max(56, Math.round(parent.height * 0.18))
         width: Math.min(560, parent.width - 48)
         height: Math.min(460, searchBarHeight + (hasBody ? (listContainer.preferredHeight + 1) : 0))
         readonly property bool hasBody: root.results.length > 0 || root.query.length > 0 || root.effectiveMode === "clipboard"
@@ -965,7 +1042,11 @@ PanelWindow {
 
                             Keys.onPressed: event => {
                                 if (event.key === Qt.Key_Escape) {
-                                    root.closeRequested();
+                                    if (root.pendingConfirmActionId.length > 0) {
+                                        root.clearPendingConfirm();
+                                    } else {
+                                        root.closeRequested();
+                                    }
                                     event.accepted = true;
                                 } else if (event.key === Qt.Key_Down || (event.key === Qt.Key_N && (event.modifiers & Qt.ControlModifier)) || (event.key === Qt.Key_J && (event.modifiers & Qt.ControlModifier))) {
                                     root.moveSelection(1);
@@ -977,7 +1058,7 @@ PanelWindow {
                                     root.toggleSelectedPin();
                                     event.accepted = true;
                                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                                    root.activateSelected();
+                                    root.activateSelected(!!(event.modifiers & Qt.ShiftModifier));
                                     event.accepted = true;
                                 } else if (event.key === Qt.Key_Tab) {
                                     root.cycleModeTab(1);
@@ -985,11 +1066,12 @@ PanelWindow {
                                 } else if (event.key === Qt.Key_Backtab) {
                                     root.cycleModeTab(-1);
                                     event.accepted = true;
-                                } else if (event.key === Qt.Key_Delete && root.effectiveMode === "clipboard") {
-                                    if ((event.modifiers & Qt.ShiftModifier) || searchInput.cursorPosition === searchInput.text.length) {
-                                        root.deleteSelectedClipboardEntry();
-                                        event.accepted = true;
-                                    }
+                                } else if (root.effectiveMode === "clipboard" && (
+                                    (event.key === Qt.Key_Delete && (event.modifiers & Qt.ShiftModifier))
+                                    || (event.key === Qt.Key_D && (event.modifiers & Qt.ControlModifier))
+                                )) {
+                                    root.deleteSelectedClipboardEntry();
+                                    event.accepted = true;
                                 }
                             }
                         }
@@ -1100,17 +1182,24 @@ PanelWindow {
                         readonly property bool isClipRow: modelData.kind === "clipboard"
                         readonly property bool isAppRow: modelData.kind === "app"
                         readonly property bool isPinned: isAppRow && !!modelData.pinned
+                        readonly property bool isConfirming: modelData.kind === "action"
+                            && root.pendingConfirmActionId.length > 0
+                            && modelData.actionId === root.pendingConfirmActionId
 
                         width: resultsList.width
                         height: isCalcRow ? 62 : 42
                         radius: Theme.radiusSm
-                        color: isSelected
-                            ? Qt.rgba(1.0, 1.0, 1.0, 0.07)
-                            : (rowMouse.containsMouse ? Theme.bgHover : "transparent")
+                        color: isConfirming
+                            ? Theme.dangerSoft
+                            : (isSelected
+                                ? Qt.rgba(1.0, 1.0, 1.0, 0.07)
+                                : (rowMouse.containsMouse ? Theme.bgHover : "transparent"))
+                        border.width: isConfirming ? Theme.borderWidth : 0
+                        border.color: isConfirming ? Theme.withAlpha(Theme.danger, 0.45) : "transparent"
 
                         // Sleek 2px #5E9EFF left accent bar on active row
                         Rectangle {
-                            visible: row.isSelected
+                            visible: row.isSelected || row.isConfirming
                             anchors {
                                 left: parent.left
                                 verticalCenter: parent.verticalCenter
@@ -1119,7 +1208,7 @@ PanelWindow {
                             width: 2
                             height: row.isCalcRow ? 28 : 20
                             radius: Theme.radiusPill
-                            color: modelData.kind === "calc_error" ? Theme.danger : Theme.accent
+                            color: (modelData.kind === "calc_error" || row.isConfirming) ? Theme.danger : Theme.accent
                         }
 
                         MouseArea {
@@ -1136,7 +1225,7 @@ PanelWindow {
                                         searchInput.forceActiveFocus();
                                     }
                                 } else {
-                                    root.activateItem(row.modelData);
+                                    root.activateItem(row.modelData, !!(mouse.modifiers & Qt.ShiftModifier));
                                 }
                             }
                         }
@@ -1211,7 +1300,7 @@ PanelWindow {
                                     source: (row.modelData.svgIcon && row.modelData.svgIcon.length > 0)
                                         ? Theme.svgIcon(
                                             row.modelData.svgIcon,
-                                            row.modelData.kind === "calc_error"
+                                            (row.modelData.kind === "calc_error" || row.isConfirming)
                                                 ? Theme.danger
                                                 : (row.isSelected ? Theme.accent : Theme.textSecondary)
                                         )
@@ -1243,13 +1332,15 @@ PanelWindow {
                             // Primary Single-Line Title
                             Text {
                                 Layout.fillWidth: true
-                                text: row.modelData.title || ""
+                                text: row.isConfirming
+                                    ? ("Confirm " + (row.modelData.title || "") + "?")
+                                    : (row.modelData.title || "")
                                 font.family: row.modelData.kind === "calc" ? Theme.fontMono : Theme.fontSans
                                 font.pixelSize: row.modelData.kind === "calc" ? 20 : Theme.fontSizeMd
                                 font.weight: row.modelData.kind === "calc"
                                     ? Font.DemiBold
-                                    : (row.isSelected ? Font.Medium : Font.Normal)
-                                color: row.modelData.kind === "calc_error"
+                                    : ((row.isSelected || row.isConfirming) ? Font.Medium : Font.Normal)
+                                color: (row.modelData.kind === "calc_error" || row.isConfirming)
                                     ? Theme.danger
                                     : (row.modelData.kind === "calc" ? Theme.accent : Theme.textPrimary)
                                 elide: Text.ElideRight
@@ -1258,13 +1349,15 @@ PanelWindow {
 
                             // Quiet Right-Aligned Type / Context Metadata
                             Text {
-                                visible: (row.modelData.meta || "").length > 0
-                                text: row.modelData.meta || ""
+                                visible: row.isConfirming || (row.modelData.meta || "").length > 0
+                                text: row.isConfirming
+                                    ? "Enter / click · Esc cancels"
+                                    : (row.modelData.meta || "")
                                 font.family: row.modelData.kind === "calc" ? Theme.fontMono : Theme.fontSans
                                 font.pixelSize: Theme.fontSizeSm
-                                color: Theme.textMuted
+                                color: row.isConfirming ? Theme.danger : Theme.textMuted
                                 elide: Text.ElideRight
-                                Layout.maximumWidth: 160
+                                Layout.maximumWidth: row.isConfirming ? 200 : 160
                             }
 
                             // Subtle Pin / Unpin Button for App Entries

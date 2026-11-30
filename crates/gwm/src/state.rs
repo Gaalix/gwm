@@ -1163,7 +1163,7 @@ impl CompositorState {
             .layer_focus
             .as_ref()
             .and_then(|existing| existing.previous_window)
-            .or_else(|| self.core.windows.focused());
+            .or_else(|| self.core.windows.focused_visible());
 
         self.layer_focus = Some(LayerFocusState {
             surface: surface.clone(),
@@ -1179,7 +1179,7 @@ impl CompositorState {
     }
 
     /// Releases layer keyboard focus if `surface` currently holds it and restores focus to the
-    /// previously focused managed window.
+    /// previously focused visible managed window.
     pub(crate) fn clear_layer_keyboard_focus(&mut self, surface: &WlSurface, serial: Serial) {
         let matches_current = self
             .layer_focus
@@ -1194,9 +1194,7 @@ impl CompositorState {
             .take()
             .and_then(|focus| focus.previous_window);
 
-        let restore_target = previous
-            .filter(|&id| self.core.windows.get(id).is_some())
-            .or_else(|| self.core.windows.focused());
+        let restore_target = resolve_layer_restore_target(previous, &self.core.windows);
 
         if let Some(window_id) = restore_target {
             self.raise_and_focus_window(window_id, serial);
@@ -1898,13 +1896,15 @@ impl CompositorState {
                 self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
             }
         }
-        // Clicking or explicitly focusing a window clears non-exclusive (OnDemand) layer focus.
-        if self
-            .layer_focus
-            .as_ref()
-            .is_some_and(|focus| !focus.exclusive)
-        {
-            self.layer_focus = None;
+        // Clicking or explicitly focusing a window clears non-exclusive (OnDemand) layer focus,
+        // and updates an active exclusive layer's restore target so closing `dismissScrim` or
+        // `CommandPalette` never snaps focus back to the previously focused window.
+        if let Some(focus) = self.layer_focus.as_mut() {
+            if focus.exclusive {
+                focus.previous_window = Some(window_id);
+            } else {
+                self.layer_focus = None;
+            }
         }
         self.apply_focus_to_window(window_id, serial);
     }
@@ -3373,6 +3373,21 @@ pub(crate) fn enforce_min_outer_rect(
     LogicalRect::new(rect.x, rect.y, w, h)
 }
 
+/// Resolves the managed window that should receive focus when a layer-shell surface releases
+/// keyboard focus.
+///
+/// Never restores a closed or minimized window (preventing a context-menu "Minimize" action from
+/// being undone the moment `dismissScrim` unmaps), falling back to `windows.focused_visible()`.
+#[must_use]
+pub(crate) fn resolve_layer_restore_target(
+    previous: Option<WindowId>,
+    windows: &WindowArena,
+) -> Option<WindowId> {
+    previous
+        .filter(|&id| windows.get(id).is_some_and(|record| !record.minimized))
+        .or_else(|| windows.focused_visible())
+}
+
 /// Consumes the first matching one-shot auto-minimize `app_id` entry (case-insensitive) for a
 /// newly mapping startup application.
 #[must_use]
@@ -4042,5 +4057,54 @@ mod tests {
         assert_eq!(pending, vec![String::from("discord")]);
         assert!(take_pending_auto_minimize(&mut pending, Some("Discord")));
         assert_eq!(pending, Vec::<String>::new());
+    }
+
+    #[test]
+    fn layer_restore_target_skips_minimized_and_removed_windows_and_honors_updated_focus() {
+        let topology = Topology::hardware_default();
+        let (primary_id, _) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let mut windows = WindowArena::new();
+        let rect = LogicalRect::new(100, 100, 800, 600);
+        let win_a = windows.insert(WindowRecord {
+            app_id: Some(String::from("google-chrome")),
+            title: Some(String::from("Chrome A")),
+            output: primary_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+        let win_b = windows.insert(WindowRecord {
+            app_id: Some(String::from("google-chrome")),
+            title: Some(String::from("Chrome B")),
+            output: primary_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+        });
+
+        // After selecting `win_b` while an exclusive layer (`dismissScrim`) is open,
+        // `previous_window` is updated to `Some(win_b)` and restores cleanly to `win_b`.
+        assert_eq!(
+            resolve_layer_restore_target(Some(win_b), &windows),
+            Some(win_b)
+        );
+
+        // Minimizing `win_b` while the exclusive layer is open must NOT restore (un-minimize)
+        // `win_b` when the scrim closes; it falls back to the next visible window `win_a`.
+        windows.get_mut(win_b).unwrap().minimized = true;
+        assert_eq!(
+            resolve_layer_restore_target(Some(win_b), &windows),
+            Some(win_a)
+        );
+
+        // Minimizing the last remaining visible window returns `None` (never un-minimizes).
+        windows.get_mut(win_a).unwrap().minimized = true;
+        assert_eq!(resolve_layer_restore_target(Some(win_a), &windows), None);
+
+        // Removed `previous_window` also returns `None` cleanly.
+        let _ = windows.remove(win_a);
+        assert_eq!(resolve_layer_restore_target(Some(win_a), &windows), None);
     }
 }

@@ -24,6 +24,9 @@ Item {
     property var hoveredAnchor: null
     property bool tooltipVisible: false
 
+    // Deferred focus target so dismissScrim (WlrKeyboardFocus.Exclusive) tears down cleanly first
+    property var pendingFocusWindowId: null
+
     // Exposed to MissionControlBar.qml for click-anywhere dismiss scrim & mutual exclusion
     readonly property bool contextOpen: contextMenuOpen || pickerOpen
 
@@ -117,10 +120,46 @@ Item {
             pickerGroupKey = "";
             pickerAnchor = null;
         }
+        if (contextMenuOpen && contextWindow) {
+            const wins = GwmIpc.windows || [];
+            let stillAlive = false;
+            for (let i = 0; i < wins.length; i++) {
+                if (wins[i] && wins[i].id === contextWindow.id) {
+                    stillAlive = true;
+                    break;
+                }
+            }
+            if (!stillAlive) {
+                contextMenuOpen = false;
+                contextWindow = null;
+                contextAnchor = null;
+            }
+        }
     }
 
     implicitHeight: 28
     implicitWidth: appGroups.length > 0 ? Math.min(720, pillsRow.implicitWidth) : 0
+
+    Timer {
+        id: pendingFocusTimer
+        interval: 45
+        repeat: false
+        onTriggered: {
+            if (root.pendingFocusWindowId !== null && root.pendingFocusWindowId !== undefined) {
+                const targetId = root.pendingFocusWindowId;
+                root.pendingFocusWindowId = null;
+                GwmIpc.focusWindow(targetId);
+            }
+        }
+    }
+
+    function focusWindowAfterClose(windowId) {
+        if (windowId === null || windowId === undefined)
+            return;
+        pendingFocusWindowId = windowId;
+        closeMenu();
+        pendingFocusTimer.restart();
+    }
 
     function hideTooltip() {
         tooltipDelay.stop();
@@ -142,6 +181,8 @@ Item {
     function openContextFor(winObj, anchorTarget) {
         if (!winObj)
             return;
+        pendingFocusTimer.stop();
+        pendingFocusWindowId = null;
         hideTooltip();
         const sameTarget = contextMenuOpen && contextWindow && contextWindow.id === winObj.id;
         pickerOpen = false;
@@ -162,6 +203,8 @@ Item {
     function openPickerFor(groupObj, anchorTarget) {
         if (!groupObj || groupObj.count <= 1)
             return;
+        pendingFocusTimer.stop();
+        pendingFocusWindowId = null;
         hideTooltip();
         const sameGroup = pickerOpen && pickerGroupKey === groupObj.key;
         contextMenuOpen = false;
@@ -394,19 +437,30 @@ Item {
                         }
                     }
 
+                    Component.onCompleted: {
+                        if (root.pickerOpen && root.pickerGroupKey === groupPill.modelData.key && root.pickerAnchor === root) {
+                            root.pickerAnchor = groupPill;
+                        }
+                        if (root.contextMenuOpen && root.contextWindow && root.contextAnchor === root) {
+                            const wins = groupPill.modelData ? (groupPill.modelData.windows || []) : [];
+                            for (let i = 0; i < wins.length; i++) {
+                                if (wins[i] && wins[i].id === root.contextWindow.id) {
+                                    root.contextAnchor = groupPill;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     Component.onDestruction: {
                         if (root.hoveredAnchor === groupPill) {
                             root.hideTooltip();
                         }
                         if (root.contextAnchor === groupPill) {
-                            root.contextMenuOpen = false;
-                            root.contextWindow = null;
-                            root.contextAnchor = null;
+                            root.contextAnchor = root.contextMenuOpen ? root : null;
                         }
                         if (root.pickerAnchor === groupPill) {
-                            root.pickerOpen = false;
-                            root.pickerGroupKey = "";
-                            root.pickerAnchor = null;
+                            root.pickerAnchor = root.pickerOpen ? root : null;
                         }
                     }
 
@@ -628,6 +682,7 @@ Item {
                         implicitHeight: Math.min(280, Math.ceil(pickerListCol.implicitHeight))
                         contentWidth: width
                         contentHeight: pickerListCol.implicitHeight
+                        interactive: contentHeight > height
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
 
@@ -666,14 +721,16 @@ Item {
                                         cursorShape: Qt.PointingHandCursor
 
                                         onClicked: mouse => {
+                                            const targetWin = winRow.modelData;
+                                            if (!targetWin)
+                                                return;
                                             if (mouse.button === Qt.LeftButton) {
-                                                GwmIpc.focusWindow(winRow.modelData.id);
-                                                root.closeMenu();
+                                                root.focusWindowAfterClose(targetWin.id);
                                             } else if (mouse.button === Qt.MiddleButton) {
-                                                GwmIpc.closeWindow(winRow.modelData.id);
+                                                GwmIpc.closeWindow(targetWin.id);
                                             } else if (mouse.button === Qt.RightButton) {
                                                 const anchorRef = root.pickerAnchor ? root.pickerAnchor : root;
-                                                root.openContextFor(winRow.modelData, anchorRef);
+                                                root.openContextFor(targetWin, anchorRef);
                                             }
                                         }
                                     }
@@ -879,11 +936,12 @@ Item {
                         label: contextPopup.isMinimized ? "Restore" : "Minimize"
                         onTriggered: {
                             if (contextPopup.win) {
+                                const targetId = contextPopup.win.id;
                                 if (contextPopup.isMinimized) {
-                                    GwmIpc.focusWindow(contextPopup.win.id);
-                                } else {
-                                    GwmIpc.minimizeWindow(contextPopup.win.id);
+                                    root.focusWindowAfterClose(targetId);
+                                    return;
                                 }
+                                GwmIpc.minimizeWindow(targetId);
                             }
                             root.closeMenu();
                         }

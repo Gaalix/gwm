@@ -19,23 +19,27 @@ use slotmap::SecondaryMap;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::surface::{
-    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
-};
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
-use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::desktop::utils::{send_frames_surface_tree, with_surfaces_surface_tree};
 use smithay::desktop::{PopupManager, WindowSurface, layer_map_for_output};
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
-use smithay::wayland::compositor::{SurfaceAttributes, SurfaceData};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::wayland::compositor::{
+    SurfaceAttributes, SurfaceData, TraversalAction, with_surface_tree_downward,
+};
 use smithay::wayland::shell::wlr_layer::Layer;
+use tracing::warn;
 
 use crate::decorations::{DecorationRenderCache, RoundedSurfaceElement};
+use crate::protocols::color_management;
 use crate::shaders::{
-    OutputShaderPass, OutputShaderPipeline, PostProcessElement, resolve_output_shader_pass,
+    ColorTransformSurfaceElement, OutputShaderPass, OutputShaderPipeline, PostProcessElement,
+    resolve_output_shader_pass, resolve_surface_color_transform,
 };
 use crate::state::CompositorState;
 
@@ -60,6 +64,7 @@ smithay::render_elements! {
     pub(crate) GwmRenderElement<=GlesRenderer>;
     Surface = WaylandSurfaceRenderElement<GlesRenderer>,
     RoundedSurface = RoundedSurfaceElement,
+    ColorTransform = ColorTransformSurfaceElement,
     Cursor = MemoryRenderBufferRenderElement<GlesRenderer>,
     RoundedBorder = PixelShaderElement,
     PostProcess = PostProcessElement,
@@ -238,6 +243,9 @@ pub(crate) fn output_shader_pass(
     now: Instant,
     direct_scanout_bypass: bool,
 ) -> OutputShaderPass {
+    if state.output_is_hdr10_active(output_id) {
+        return OutputShaderPass::None;
+    }
     let Some(role) = state
         .core
         .topology
@@ -337,24 +345,32 @@ fn push_raw_output_scene_elements(
     };
 
     let output_origin = Point::<i32, Logical>::new(output_bounds.x, output_bounds.y);
+    let color_ctx = OutputColorRenderCtx {
+        output_is_hdr10: state.output_is_hdr10_active(output_id),
+        sdr_white_nits: state.config.hdr.clamped_sdr_white_nits(),
+    };
 
     // 2. `Layer::Overlay` (+ popups) on this output (layer geometry is already output-local).
     push_single_output_layer_elements(
         renderer,
+        cache,
         &output,
         Point::new(0, 0),
         scale,
         Layer::Overlay,
+        color_ctx,
         elements,
     );
 
     // 3. `Layer::Top` (+ popups) on this output.
     push_single_output_layer_elements(
         renderer,
+        cache,
         &output,
         Point::new(0, 0),
         scale,
         Layer::Top,
+        color_ctx,
         elements,
     );
 
@@ -366,24 +382,29 @@ fn push_raw_output_scene_elements(
         Some((output_id, output_bounds)),
         output_origin,
         scale,
+        color_ctx,
         elements,
     );
 
     // 5. `Layer::Bottom` & `Layer::Background` on this output.
     push_single_output_layer_elements(
         renderer,
+        cache,
         &output,
         Point::new(0, 0),
         scale,
         Layer::Bottom,
+        color_ctx,
         elements,
     );
     push_single_output_layer_elements(
         renderer,
+        cache,
         &output,
         Point::new(0, 0),
         scale,
         Layer::Background,
+        color_ctx,
         elements,
     );
 }
@@ -528,11 +549,32 @@ pub(crate) fn build_combined_canvas_elements(
         .cursor
         .push_render_elements(renderer, pointer_canvas, scale, elapsed_ms, elements);
 
+    let color_ctx = OutputColorRenderCtx {
+        output_is_hdr10: false,
+        sdr_white_nits: state.config.hdr.clamped_sdr_white_nits(),
+    };
+
     // 2. `Layer::Overlay` (+ popups) across all outputs.
-    push_all_outputs_layer_elements(renderer, state, scale, Layer::Overlay, elements);
+    push_all_outputs_layer_elements(
+        renderer,
+        state,
+        cache,
+        scale,
+        Layer::Overlay,
+        color_ctx,
+        elements,
+    );
 
     // 3. `Layer::Top` (+ popups) across all outputs.
-    push_all_outputs_layer_elements(renderer, state, scale, Layer::Top, elements);
+    push_all_outputs_layer_elements(
+        renderer,
+        state,
+        cache,
+        scale,
+        Layer::Top,
+        color_ctx,
+        elements,
+    );
 
     // 4. Mapped windows (+ popups + 1px #1E1E2E borders) in global canvas space.
     push_window_elements(
@@ -542,12 +584,29 @@ pub(crate) fn build_combined_canvas_elements(
         None,
         Point::new(0, 0),
         scale,
+        color_ctx,
         elements,
     );
 
     // 5. `Layer::Bottom` & `Layer::Background` across all outputs.
-    push_all_outputs_layer_elements(renderer, state, scale, Layer::Bottom, elements);
-    push_all_outputs_layer_elements(renderer, state, scale, Layer::Background, elements);
+    push_all_outputs_layer_elements(
+        renderer,
+        state,
+        cache,
+        scale,
+        Layer::Bottom,
+        color_ctx,
+        elements,
+    );
+    push_all_outputs_layer_elements(
+        renderer,
+        state,
+        cache,
+        scale,
+        Layer::Background,
+        color_ctx,
+        elements,
+    );
 
     // 6a. Subtle 1px seam divider spanning the shared vertical bezel derived from topology bounds.
     if let (Some((_, primary)), Some((_, secondary))) = (
@@ -728,11 +787,142 @@ fn clock_elapsed_ms(state: &CompositorState) -> u32 {
     u32::try_from(elapsed.as_millis() & u128::from(u32::MAX)).unwrap_or(0)
 }
 
+/// Target output color-space context threaded into per-surface render-element emission.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct OutputColorRenderCtx {
+    output_is_hdr10: bool,
+    sdr_white_nits: u16,
+}
+
+/// Emits every mapped `WlSurface` (and child `wl_subsurface`) in `root`'s tree in front-to-back
+/// order, applying per-surface GLES color conversion whenever a surface's committed
+/// `wp_color_management_v1` description differs from `color_ctx.output_is_hdr10` (with zero
+/// wrapping on normal SDR surfaces on SDR desktop or native `BT.2020 ST2084 PQ` on HDR10).
+#[allow(clippy::too_many_arguments)]
+fn push_surface_tree_with_color(
+    renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
+    root: &WlSurface,
+    location: Point<i32, Physical>,
+    scale: Scale<f64>,
+    color_ctx: OutputColorRenderCtx,
+    rounded_clip: Option<(Rectangle<i32, Physical>, f32, f32)>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    let origin = location.to_f64();
+    let mut raw_pairs: Vec<(
+        WaylandSurfaceRenderElement<GlesRenderer>,
+        Option<gwm_core::SurfaceImageDescription>,
+    )> = Vec::new();
+
+    with_surface_tree_downward(
+        root,
+        origin,
+        |_, states, loc| {
+            let mut next_loc = *loc;
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return TraversalAction::SkipChildren;
+            };
+            let Ok(guard) = data.lock() else {
+                return TraversalAction::SkipChildren;
+            };
+            if let Some(view) = guard.view() {
+                next_loc += view.offset.to_f64().to_physical(scale);
+                TraversalAction::DoChildren(next_loc)
+            } else {
+                TraversalAction::SkipChildren
+            }
+        },
+        |surface, states, loc| {
+            let mut draw_loc = *loc;
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let has_view = data.lock().is_ok_and(|guard| {
+                if let Some(view) = guard.view() {
+                    draw_loc += view.offset.to_f64().to_physical(scale);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !has_view {
+                return;
+            }
+            match WaylandSurfaceRenderElement::from_surface(
+                renderer,
+                surface,
+                states,
+                draw_loc,
+                1.0,
+                Kind::Unspecified,
+            ) {
+                Ok(Some(elem)) => {
+                    let desc = color_management::surface_image_description_from_states(states);
+                    raw_pairs.push((elem, desc));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(?err, "failed to import surface render element");
+                }
+            }
+        },
+        |_, _, _| true,
+    );
+
+    for (elem, desc) in raw_pairs {
+        push_single_surface_with_color(
+            renderer,
+            cache,
+            elem,
+            desc,
+            color_ctx,
+            rounded_clip,
+            elements,
+        );
+    }
+}
+
+fn push_single_surface_with_color(
+    renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
+    elem: WaylandSurfaceRenderElement<GlesRenderer>,
+    desc: Option<gwm_core::SurfaceImageDescription>,
+    color_ctx: OutputColorRenderCtx,
+    rounded_clip: Option<(Rectangle<i32, Physical>, f32, f32)>,
+    elements: &mut Vec<GwmRenderElement>,
+) {
+    if let Some(spec) =
+        resolve_surface_color_transform(desc, color_ctx.output_is_hdr10, color_ctx.sdr_white_nits)
+        && let Some(program) = cache.shaders.color_transform_program(renderer)
+    {
+        elements.push(GwmRenderElement::ColorTransform(
+            ColorTransformSurfaceElement::new(elem, program, spec, rounded_clip),
+        ));
+        return;
+    }
+
+    if let Some((clip_phys, top_radius, bottom_radius)) = rounded_clip
+        && (top_radius > 0.0 || bottom_radius > 0.0)
+        && let Some(program) = cache.decorations.rounded_clip_program(renderer)
+    {
+        elements.push(GwmRenderElement::RoundedSurface(
+            RoundedSurfaceElement::new(elem, program, clip_phys, top_radius, bottom_radius),
+        ));
+        return;
+    }
+
+    elements.push(GwmRenderElement::Surface(elem));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_all_outputs_layer_elements(
     renderer: &mut GlesRenderer,
     state: &CompositorState,
+    cache: &mut RenderCache,
     scale: Scale<f64>,
     layer_kind: Layer,
+    color_ctx: OutputColorRenderCtx,
     elements: &mut Vec<GwmRenderElement>,
 ) {
     for (output_id, output) in &state.desktop.outputs {
@@ -743,16 +933,21 @@ fn push_all_outputs_layer_elements(
             output_record.spec.logical_bounds.x,
             output_record.spec.logical_bounds.y,
         );
-        push_single_output_layer_elements(renderer, output, origin, scale, layer_kind, elements);
+        push_single_output_layer_elements(
+            renderer, cache, output, origin, scale, layer_kind, color_ctx, elements,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_single_output_layer_elements(
     renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
     output: &Output,
     offset: Point<i32, Logical>,
     scale: Scale<f64>,
     layer_kind: Layer,
+    color_ctx: OutputColorRenderCtx,
     elements: &mut Vec<GwmRenderElement>,
 ) {
     let map = layer_map_for_output(output);
@@ -766,15 +961,16 @@ fn push_single_output_layer_elements(
         let layer_loc = (offset + geo.loc).to_physical_precise_round(scale);
         for (popup, popup_offset) in PopupManager::popups_for_surface(layer_surface.wl_surface()) {
             let popup_rel = (popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
-            let popup_elements: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+            push_surface_tree_with_color(
                 renderer,
+                cache,
                 popup.wl_surface(),
                 layer_loc + popup_rel,
                 scale,
-                1.0,
-                Kind::Unspecified,
+                color_ctx,
+                None,
+                elements,
             );
-            elements.extend(popup_elements);
         }
     }
     // Pass 2: emit the layer surfaces themselves behind all popups on this plane.
@@ -783,18 +979,20 @@ fn push_single_output_layer_elements(
             continue;
         };
         let render_loc = (offset + geo.loc).to_physical_precise_round(scale);
-        let layer_elements: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+        push_surface_tree_with_color(
             renderer,
+            cache,
             layer_surface.wl_surface(),
             render_loc,
             scale,
-            1.0,
-            Kind::Unspecified,
+            color_ctx,
+            None,
+            elements,
         );
-        elements.extend(layer_elements);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_window_elements(
     renderer: &mut GlesRenderer,
     state: &CompositorState,
@@ -802,6 +1000,7 @@ fn push_window_elements(
     output_filter: Option<(OutputId, LogicalRect)>,
     output_origin: Point<i32, Logical>,
     scale: Scale<f64>,
+    color_ctx: OutputColorRenderCtx,
     elements: &mut Vec<GwmRenderElement>,
 ) {
     // `space.elements()` is bottom-to-top, so `.rev()` yields front-to-back order.
@@ -820,9 +1019,13 @@ fn push_window_elements(
             let local_loc = global_to_output_local(loc, output_origin);
             let win_geo = window.geometry();
             let render_loc = (local_loc - win_geo.loc).to_physical_precise_round(scale);
-            let win_elements: Vec<GwmRenderElement> =
+            let raw_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 window.render_elements(renderer, render_loc, scale, 1.0);
-            elements.extend(win_elements);
+            for elem in raw_elems {
+                push_single_surface_with_color(
+                    renderer, cache, elem, None, color_ctx, None, elements,
+                );
+            }
             continue;
         };
 
@@ -859,7 +1062,9 @@ fn push_window_elements(
         );
 
         // 1. Window popups (strictly frontmost and UNCLIPPED so menus/tooltips extend freely).
-        push_window_popup_elements(renderer, window, render_loc, scale, elements);
+        push_window_popup_elements(
+            renderer, cache, window, render_loc, scale, color_ctx, elements,
+        );
 
         // 2. Perimeter-only anti-aliased `1px` rounded hairline border on floating/snapped windows
         //    (zero overdraw across the window interior).
@@ -897,7 +1102,8 @@ fn push_window_elements(
             }
         }
 
-        // 4. Window surface tree (clipped to smooth rounded corners when `corner_radius > 0`).
+        // 4. Window surface tree (clipped to smooth rounded corners when `corner_radius > 0`
+        //    and color-transformed per surface/subsurface for HDR10 or windowed HDR->SDR).
         push_window_surface_elements(
             renderer,
             cache,
@@ -906,6 +1112,7 @@ fn push_window_elements(
             output_origin,
             layout,
             scale,
+            color_ctx,
             elements,
         );
     }
@@ -955,9 +1162,11 @@ fn push_managed_window_border(
 /// Emits unclipped `xdg_popup` render elements belonging to a Wayland `window`.
 fn push_window_popup_elements(
     renderer: &mut GlesRenderer,
+    cache: &mut RenderCache,
     window: &smithay::desktop::Window,
-    render_loc: Point<i32, smithay::utils::Physical>,
+    render_loc: Point<i32, Physical>,
     scale: Scale<f64>,
+    color_ctx: OutputColorRenderCtx,
     elements: &mut Vec<GwmRenderElement>,
 ) {
     let WindowSurface::Wayland(toplevel) = window.underlying_surface() else {
@@ -968,50 +1177,35 @@ fn push_window_popup_elements(
     for (popup, popup_offset) in PopupManager::popups_for_surface(root) {
         let offset =
             (geo_loc + popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
-        let popup_elems: Vec<GwmRenderElement> = render_elements_from_surface_tree(
+        push_surface_tree_with_color(
             renderer,
+            cache,
             popup.wl_surface(),
             render_loc + offset,
             scale,
-            1.0,
-            Kind::Unspecified,
+            color_ctx,
+            None,
+            elements,
         );
-        elements.extend(popup_elems);
     }
 }
 
 /// Emits a managed window's surface tree, wrapping each surface element in
-/// [`RoundedSurfaceElement`] whenever `layout.corner_radius > 0` so floating/snapped SSD and
-/// CSD windows share unbroken anti-aliased `10px` rounded corners.
+/// [`ColorTransformSurfaceElement`] when HDR/SDR color conversion is needed and/or
+/// [`RoundedSurfaceElement`] whenever `layout.corner_radius > 0`.
 #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
 fn push_window_surface_elements(
     renderer: &mut GlesRenderer,
     cache: &mut RenderCache,
     window: &smithay::desktop::Window,
-    render_loc: Point<i32, smithay::utils::Physical>,
+    render_loc: Point<i32, Physical>,
     output_origin: Point<i32, Logical>,
     layout: SsdLayout,
     scale: Scale<f64>,
+    color_ctx: OutputColorRenderCtx,
     elements: &mut Vec<GwmRenderElement>,
 ) {
-    let raw_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        match window.underlying_surface() {
-            WindowSurface::Wayland(toplevel) => render_elements_from_surface_tree(
-                renderer,
-                toplevel.wl_surface(),
-                render_loc,
-                scale,
-                1.0,
-                Kind::Unspecified,
-            ),
-            WindowSurface::X11(x11) => {
-                AsRenderElements::render_elements(x11, renderer, render_loc, scale, 1.0)
-            }
-        };
-
-    if layout.corner_radius > 0
-        && let Some(program) = cache.decorations.rounded_clip_program(renderer)
-    {
+    let rounded_clip = if layout.corner_radius > 0 {
         let content_local = Rectangle::new(
             global_to_output_local(
                 Point::new(layout.content_rect.x, layout.content_rect.y),
@@ -1026,23 +1220,42 @@ fn push_window_surface_elements(
         } else {
             radius_phys
         };
+        Some((clip_phys, top_radius, radius_phys))
+    } else {
+        None
+    };
 
-        for elem in raw_elements {
-            elements.push(GwmRenderElement::RoundedSurface(
-                RoundedSurfaceElement::new(
-                    elem,
-                    program.clone(),
-                    clip_phys,
-                    top_radius,
-                    radius_phys,
-                ),
-            ));
+    match window.underlying_surface() {
+        WindowSurface::Wayland(toplevel) => {
+            push_surface_tree_with_color(
+                renderer,
+                cache,
+                toplevel.wl_surface(),
+                render_loc,
+                scale,
+                color_ctx,
+                rounded_clip,
+                elements,
+            );
         }
-        return;
-    }
-
-    for elem in raw_elements {
-        elements.push(GwmRenderElement::Surface(elem));
+        WindowSurface::X11(x11) => {
+            let desc = x11
+                .wl_surface()
+                .and_then(|s| color_management::surface_image_description(&s));
+            let raw_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                AsRenderElements::render_elements(x11, renderer, render_loc, scale, 1.0);
+            for elem in raw_elements {
+                push_single_surface_with_color(
+                    renderer,
+                    cache,
+                    elem,
+                    desc,
+                    color_ctx,
+                    rounded_clip,
+                    elements,
+                );
+            }
+        }
     }
 }
 

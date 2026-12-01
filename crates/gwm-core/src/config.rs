@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::color::HdrConfig;
 use crate::error::CoreError;
 use crate::geometry::{NormalizedRect, SnapPreset};
 use crate::ids::MonitorRole;
@@ -772,6 +773,9 @@ pub struct GwmConfig {
     /// Smart Variable Refresh Rate policy for `DP-1` WOLED (`[vrr]`).
     #[serde(default)]
     pub vrr: VrrConfig,
+    /// Fullscreen Auto-HDR10 policy and luminance settings for `DP-1` WOLED (`[hdr]`).
+    #[serde(default)]
+    pub hdr: HdrConfig,
     /// Dual-CCD CPU pinning, real-time priority, and memory-locking settings (`[runtime]`).
     #[serde(default)]
     pub runtime: RuntimeConfig,
@@ -795,6 +799,7 @@ impl Default for GwmConfig {
             idle: IdleConfig::default(),
             shaders: ShaderConfig::default(),
             vrr: VrrConfig::default(),
+            hdr: HdrConfig::default(),
             runtime: RuntimeConfig::default(),
             keybindings: default_keybindings(),
             autostart: Vec::new(),

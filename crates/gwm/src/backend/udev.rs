@@ -11,9 +11,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gwm_core::{
-    AccelProfile, CoalesceAction, CoalescedMotion, DesktopPointerCoalescer, DpmsAction,
-    FollowUpCoalesce, InputConfig, IpcEvent, LogicalPoint, MonitorRole, MonitorSpec, MonitorTarget,
-    OutputId, OutputPresence, OutputSnapshot, Topology, WindowMode,
+    AccelProfile, CoalesceAction, CoalescedMotion, DRM_HDR_OUTPUT_METADATA_LEN,
+    DesktopPointerCoalescer, DpmsAction, FollowUpCoalesce, InputConfig, IpcEvent, LogicalPoint,
+    MonitorRole, MonitorSpec, MonitorTarget, OutputId, OutputPresence, OutputSnapshot,
+    SurfaceImageDescription, Topology, WindowMode,
 };
 use slotmap::SecondaryMap;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
@@ -42,7 +43,8 @@ use smithay::reexports::calloop::{
     EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
 };
 use smithay::reexports::drm::control::{
-    Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, connector, crtc,
+    AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags,
+    atomic::AtomicModeReq, connector, crtc, property,
 };
 use smithay::reexports::input::{
     AccelProfile as LibinputAccelProfile, Device as LibinputDevice, Libinput,
@@ -60,7 +62,8 @@ use crate::error::CompositorError;
 use crate::input;
 use crate::ipc;
 use crate::protocols::{
-    companion, dmabuf, drm_syncobj, layer_shell, pointer_constraints, screencopy, xwayland,
+    color_management, companion, dmabuf, drm_syncobj, layer_shell, pointer_constraints, screencopy,
+    xwayland,
 };
 use crate::render::{self, GwmRenderElement, RenderCache};
 use crate::shaders::{self, DirectScanoutEligibility, OutputShaderPass};
@@ -395,6 +398,156 @@ impl VrrGuardState {
     }
 }
 
+/// Probed DRM connector & CRTC property handles required for atomic HDR10 (`Colorspace=BT2020_RGB`
+/// + `HDR_OUTPUT_METADATA` Static Metadata Type 1 + legacy `GAMMA_LUT=0` clear) switching on `DP-1`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ConnectorHdrProps {
+    connector: connector::Handle,
+    crtc: crtc::Handle,
+    colorspace_prop: property::Handle,
+    colorspace_default: u64,
+    colorspace_bt2020_rgb: u64,
+    hdr_metadata_prop: property::Handle,
+    gamma_lut_prop: Option<property::Handle>,
+    degamma_lut_prop: Option<property::Handle>,
+    ctm_prop: Option<property::Handle>,
+}
+
+/// Live DRM HDR10 connector state tracked per active output (zero per-frame ioctl churn).
+#[derive(Copy, Clone, Debug, Default)]
+struct ConnectorHdrState {
+    props: Option<ConnectorHdrProps>,
+    active: bool,
+    active_blob_id: Option<u64>,
+    active_light_levels: Option<(u16, u16)>,
+    /// Latched when a DRM error rejects an HDR10 transition; cleared upon fullscreen exit
+    /// so we gracefully stay in GLES SDR tone-mapping instead of stalling or spamming modesets.
+    fallback_latched: bool,
+}
+
+impl ConnectorHdrState {
+    fn new(props: Option<ConnectorHdrProps>) -> Self {
+        Self {
+            props,
+            active: false,
+            active_blob_id: None,
+            active_light_levels: None,
+            fallback_latched: false,
+        }
+    }
+
+    fn build_atomic_req(
+        props: ConnectorHdrProps,
+        colorspace_val: u64,
+        blob_val: property::Value<'static>,
+    ) -> AtomicModeReq {
+        let mut req = AtomicModeReq::new();
+        req.add_raw_property(
+            props.connector.into(),
+            props.colorspace_prop,
+            colorspace_val,
+        );
+        req.add_property(props.connector, props.hdr_metadata_prop, blob_val);
+        // Ensure legacy console/fbcon CRTC LUTs never stay active (matches Mutter/KWin).
+        if let Some(prop) = props.gamma_lut_prop {
+            req.add_property(props.crtc, prop, property::Value::Blob(0));
+        }
+        if let Some(prop) = props.degamma_lut_prop {
+            req.add_property(props.crtc, prop, property::Value::Blob(0));
+        }
+        if let Some(prop) = props.ctm_prop {
+            req.add_property(props.crtc, prop, property::Value::Blob(0));
+        }
+        req
+    }
+
+    fn is_busy_error(err: &std::io::Error) -> bool {
+        err.kind() == std::io::ErrorKind::ResourceBusy || err.raw_os_error() == Some(libc::EBUSY)
+    }
+
+    /// Only transitions on `SDR -> HDR10` (never re-modesets mid-video when already in HDR10).
+    fn needs_hdr10_enable(&self) -> bool {
+        self.props.is_some() && !self.fallback_latched && !self.active
+    }
+
+    fn needs_sdr_reset(&self, force: bool) -> bool {
+        self.props.is_some() && (force || self.active || self.active_blob_id.is_some())
+    }
+
+    /// Stages `Colorspace=BT2020_RGB` + `HDR_OUTPUT_METADATA` + `GAMMA_LUT=0` on an **inactive**
+    /// (`CRTC_ID=0`, `ACTIVE=0`, after `DrmCompositor::clear()`) connector so Smithay's very next
+    /// `AtomicDrmSurface::commit()` brings `DP-1` cleanly from `ACTIVE=0 -> 1` directly into
+    /// native HDR10 with the first PQ framebuffer (avoiding NVIDIA `NVKMS_IOCTL_SET_MODE` hangs on
+    /// active DP 1.4 DSC heads).
+    fn stage_hdr10_inactive(
+        &mut self,
+        fd: &DrmDeviceFd,
+        metadata_bytes: [u8; DRM_HDR_OUTPUT_METADATA_LEN],
+        light_levels: (u16, u16),
+    ) -> Result<bool, CompositorError> {
+        let Some(props) = self.props else {
+            return Ok(false);
+        };
+        if self.fallback_latched || self.active {
+            return Ok(false);
+        }
+
+        let _normal_prio = crate::rt::temporarily_drop_rt_priority();
+
+        let blob_val = fd.create_property_blob(&metadata_bytes).map_err(|err| {
+            CompositorError::Drm(format!("failed to create HDR_OUTPUT_METADATA blob: {err}"))
+        })?;
+        let property::Value::Blob(new_blob_id) = blob_val else {
+            return Err(CompositorError::Drm(String::from(
+                "create_property_blob did not return Value::Blob",
+            )));
+        };
+
+        let req = Self::build_atomic_req(props, props.colorspace_bt2020_rgb, blob_val);
+        if let Err(err) = fd.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req) {
+            let _ = fd.destroy_property_blob(new_blob_id);
+            return Err(CompositorError::Drm(format!(
+                "inactive HDR10 property staging failed: {err}"
+            )));
+        }
+
+        if let Some(old_blob) = self.active_blob_id.replace(new_blob_id)
+            && old_blob != new_blob_id
+        {
+            let _ = fd.destroy_property_blob(old_blob);
+        }
+        self.active = true;
+        self.active_light_levels = Some(light_levels);
+        Ok(true)
+    }
+
+    /// Stages `Colorspace=Default` + `HDR_OUTPUT_METADATA=0` + `GAMMA_LUT=0` (pure 10-bit SDR).
+    /// Call after `DrmCompositor::clear()` on live outputs, or directly during idle boot/park/exit.
+    fn reset_to_sdr(&mut self, fd: &DrmDeviceFd, force: bool) -> Result<bool, CompositorError> {
+        self.fallback_latched = false;
+        let Some(props) = self.props else {
+            return Ok(false);
+        };
+        if !force && !self.active && self.active_blob_id.is_none() {
+            return Ok(false);
+        }
+
+        let _normal_prio = crate::rt::temporarily_drop_rt_priority();
+        let req = Self::build_atomic_req(props, props.colorspace_default, property::Value::Blob(0));
+        fd.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+            .map_err(|err| {
+                CompositorError::Drm(format!("atomic SDR property restore failed: {err}"))
+            })?;
+
+        if let Some(old_blob) = self.active_blob_id.take() {
+            let _ = fd.destroy_property_blob(old_blob);
+        }
+        self.active = false;
+        self.active_light_levels = None;
+        Ok(true)
+    }
+}
+
 /// Live DRM scanout surface owned by an active output.
 struct ActiveOutputSurface {
     compositor: GbmDrmCompositor,
@@ -403,6 +556,10 @@ struct ActiveOutputSurface {
     vrr_support: VrrSupport,
     /// Tracked DRM `VRR_ENABLED` state and Smithay 0.7 `use_vrr` failure-recovery guard.
     vrr: VrrGuardState,
+    /// Tracked DRM HDR10 connector state (`DP-1` only; starts explicitly SDR).
+    hdr: ConnectorHdrState,
+    /// Last `CompositorState::hdr_render_generation` applied to this output's damage tracker.
+    applied_hdr_generation: u64,
     /// Last logged `wp-tearing-control-v1` async presentation hint on this output.
     async_tearing_requested: bool,
 }
@@ -416,6 +573,12 @@ struct OutputSlot {
     /// One-shot refresh-paced timer delivering fallback `wl_surface::frame` callbacks
     /// when a client commits bare frame callbacks or `DrmCompositor::render_frame` is empty.
     frame_callback_timer: Option<RegistrationToken>,
+    /// One-shot timer scheduling the first frame (or retry) right after a non-blocking DRM
+    /// HDR10/SDR connector flip completes on `DP-1`.
+    hdr_retry_timer: Option<RegistrationToken>,
+    /// Set when `DP-1` deferred an HDR transition because another output on `card1` (`HDMI-A-1`)
+    /// had an in-flight flip on the shared GPU EVO channel.
+    hdr_waiting_other_vblank: bool,
     /// Recycled post-vblank buffer holder avoiding per-frame allocations at 240 Hz.
     spare_retained_buffers: drm_syncobj::RetainedFrameBuffers,
 }
@@ -700,7 +863,7 @@ fn run_event_loop(
     schedule_all_active_outputs(loop_data);
     flush_scheduled_outputs(loop_data);
 
-    event_loop
+    let loop_result = event_loop
         .run(None, loop_data, |data| {
             data.state.cleanup_dead_windows();
             layer_shell::cleanup_dead_layers(&mut data.state);
@@ -722,7 +885,11 @@ fn run_event_loop(
                 loop_signal.stop();
             }
         })
-        .map_err(|err| CompositorError::EventLoop(err.to_string()))
+        .map_err(|err| CompositorError::EventLoop(err.to_string()));
+
+    // Always restore DP-1 to pure SDR before exiting so the next session/TTY never inherits HDR10.
+    reset_all_outputs_hdr_to_sdr(loop_data);
+    loop_result
 }
 
 /// Registers `zwp_linux_dmabuf_v1` v4/v5 feedback (targeting `renderD128`) and `linux-drm-syncobj-v1`.
@@ -930,6 +1097,7 @@ fn initial_modeset(data: &mut UdevLoopData) -> Result<(), CompositorError> {
 }
 
 /// Activates a connected DRM connector onto its dedicated CRTC and [`DrmCompositor`].
+#[allow(clippy::too_many_lines)]
 fn activate_scanned_connector(
     data: &mut UdevLoopData,
     output_id: OutputId,
@@ -1012,6 +1180,22 @@ fn activate_scanned_connector(
     )?;
 
     let (vrr_support, vrr_active) = init_connector_vrr(&mut compositor, conn.handle, &conn.name);
+    clear_crtc_legacy_color_luts(&data.drm_device, crtc_handle, &conn.name);
+    let hdr_props = if matches!(spec.role, MonitorRole::Primary) {
+        probe_connector_hdr_props(&data.drm_device, conn.handle, crtc_handle, &conn.name)
+    } else {
+        None
+    };
+    let mut hdr_state = ConnectorHdrState::new(hdr_props);
+    if hdr_props.is_some()
+        && let Err(err) = hdr_state.reset_to_sdr(data.drm_device.device_fd(), true)
+    {
+        warn!(
+            connector = %conn.name,
+            %err,
+            "failed to explicitly initialize DP-1 connector to SDR at modeset"
+        );
+    }
 
     let chosen_format = compositor.format();
     let chosen_modifiers = compositor.modifiers().to_vec();
@@ -1028,6 +1212,7 @@ fn activate_scanned_connector(
         modifiers = ?chosen_modifiers,
         ?vrr_support,
         vrr_active,
+        hdr_capable = hdr_props.is_some(),
         "activated DRM output with independent DrmCompositor"
     );
 
@@ -1037,16 +1222,196 @@ fn activate_scanned_connector(
             crtc: crtc_handle,
             vrr_support,
             vrr: VrrGuardState::new(vrr_active),
+            hdr: hdr_state,
+            applied_hdr_generation: data.state.hdr_render_generation,
             async_tearing_requested: false,
         });
         slot.park_reason = None;
         slot.render_state.mark_dirty();
     }
 
+    if matches!(spec.role, MonitorRole::Primary) {
+        data.state.set_dp1_hdr_capable(hdr_props.is_some());
+        data.state.set_dp1_hdr_active(false, None, None);
+    }
     data.state
         .update_output_telemetry(output_id, false, vrr_active);
     set_topology_presence_and_emit(&mut data.state, output_id, OutputPresence::Active);
     Ok(())
+}
+
+/// Probes CRTC legacy color properties (`GAMMA_LUT`, `DEGAMMA_LUT`, `CTM`) and clears any
+/// non-zero blobs inherited from `fbcon`/`greetd` (matching GNOME Mutter & `KWin`).
+fn probe_crtc_legacy_color_props(
+    drm_device: &DrmDevice,
+    crtc_handle: crtc::Handle,
+) -> (
+    Option<property::Handle>,
+    Option<property::Handle>,
+    Option<property::Handle>,
+    bool,
+) {
+    let Ok(props) = drm_device.get_properties(crtc_handle) else {
+        return (None, None, None, false);
+    };
+    let mut gamma = None;
+    let mut degamma = None;
+    let mut ctm = None;
+    let mut has_nonzero = false;
+
+    for (&prop_handle, &value) in props.iter() {
+        let Ok(info) = drm_device.get_property(prop_handle) else {
+            continue;
+        };
+        let Ok(name) = info.name().to_str() else {
+            continue;
+        };
+        match name {
+            "GAMMA_LUT" => {
+                gamma = Some(prop_handle);
+                has_nonzero |= value != 0;
+            }
+            "DEGAMMA_LUT" => {
+                degamma = Some(prop_handle);
+                has_nonzero |= value != 0;
+            }
+            "CTM" => {
+                ctm = Some(prop_handle);
+                has_nonzero |= value != 0;
+            }
+            _ => {}
+        }
+    }
+    (gamma, degamma, ctm, has_nonzero)
+}
+
+/// Clears any inherited `fbcon`/`greetd` `GAMMA_LUT`/`DEGAMMA_LUT`/`CTM` blobs on `crtc_handle`.
+fn clear_crtc_legacy_color_luts(
+    drm_device: &DrmDevice,
+    crtc_handle: crtc::Handle,
+    connector_name: &str,
+) {
+    let (gamma, degamma, ctm, has_nonzero) = probe_crtc_legacy_color_props(drm_device, crtc_handle);
+    if !has_nonzero {
+        return;
+    }
+    let _normal_prio = crate::rt::temporarily_drop_rt_priority();
+    let mut req = AtomicModeReq::new();
+    if let Some(prop) = gamma {
+        req.add_property(crtc_handle, prop, property::Value::Blob(0));
+    }
+    if let Some(prop) = degamma {
+        req.add_property(crtc_handle, prop, property::Value::Blob(0));
+    }
+    if let Some(prop) = ctm {
+        req.add_property(crtc_handle, prop, property::Value::Blob(0));
+    }
+    match drm_device
+        .device_fd()
+        .atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+    {
+        Ok(()) => info!(
+            connector = connector_name,
+            ?crtc_handle,
+            "cleared inherited legacy CRTC GAMMA_LUT/DEGAMMA_LUT/CTM blobs"
+        ),
+        Err(err) => warn!(
+            connector = connector_name,
+            ?crtc_handle,
+            %err,
+            "failed clearing inherited CRTC GAMMA_LUT/DEGAMMA_LUT/CTM blobs"
+        ),
+    }
+}
+
+/// Probes `Colorspace` (`Default` / `BT2020_RGB`), `HDR_OUTPUT_METADATA`, and CRTC legacy LUT
+/// property handles so `DP-1` can atomically toggle hardware HDR10 strictly on fullscreen HDR content.
+fn probe_connector_hdr_props(
+    drm_device: &DrmDevice,
+    connector_handle: connector::Handle,
+    crtc_handle: crtc::Handle,
+    connector_name: &str,
+) -> Option<ConnectorHdrProps> {
+    let props = drm_device.get_properties(connector_handle).ok()?;
+    let mut colorspace_prop = None;
+    let mut colorspace_default = 0_u64;
+    let mut colorspace_bt2020_rgb = None;
+    let mut hdr_metadata_prop = None;
+
+    for (&prop_handle, _) in props.iter() {
+        let Ok(info) = drm_device.get_property(prop_handle) else {
+            continue;
+        };
+        let Ok(name) = info.name().to_str() else {
+            continue;
+        };
+        match name {
+            "Colorspace" => {
+                if let property::ValueType::Enum(enum_values) = info.value_type() {
+                    let (_, enums) = enum_values.values();
+                    for ev in enums {
+                        if let Ok(ev_name) = ev.name().to_str() {
+                            if ev_name == "Default" {
+                                colorspace_default = ev.value();
+                            } else if ev_name == "BT2020_RGB" {
+                                colorspace_bt2020_rgb = Some(ev.value());
+                            }
+                        }
+                    }
+                    colorspace_prop = Some(prop_handle);
+                }
+            }
+            "HDR_OUTPUT_METADATA" => {
+                hdr_metadata_prop = Some(prop_handle);
+            }
+            _ => {}
+        }
+    }
+
+    let (gamma_lut_prop, degamma_lut_prop, ctm_prop, _) =
+        probe_crtc_legacy_color_props(drm_device, crtc_handle);
+
+    match (colorspace_prop, colorspace_bt2020_rgb, hdr_metadata_prop) {
+        (Some(cs_prop), Some(bt2020_val), Some(hdr_prop)) => {
+            debug!(
+                connector = connector_name,
+                colorspace_default,
+                colorspace_bt2020_rgb = bt2020_val,
+                "probed DRM HDR10 connector properties (Colorspace + HDR_OUTPUT_METADATA)"
+            );
+            Some(ConnectorHdrProps {
+                connector: connector_handle,
+                crtc: crtc_handle,
+                colorspace_prop: cs_prop,
+                colorspace_default,
+                colorspace_bt2020_rgb: bt2020_val,
+                hdr_metadata_prop: hdr_prop,
+                gamma_lut_prop,
+                degamma_lut_prop,
+                ctm_prop,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Restores all active outputs from HDR10 back to pure SDR (called on VT pause and compositor exit).
+fn reset_all_outputs_hdr_to_sdr(data: &mut UdevLoopData) {
+    if !data.session_active {
+        return;
+    }
+    let fd = data.drm_device.device_fd();
+    for (_, slot) in &mut data.outputs {
+        if let Some(active) = slot.active.as_mut() {
+            if active.hdr.active {
+                let _ = active.compositor.clear();
+            }
+            if let Err(err) = active.hdr.reset_to_sdr(fd, false) {
+                debug!(%err, "failed to reset connector HDR state to SDR");
+            }
+        }
+    }
+    data.state.set_dp1_hdr_active(false, None, None);
 }
 
 /// Probes connector VRR support and explicitly locks `VRR_ENABLED = 0` at desktop startup to
@@ -1237,6 +1602,25 @@ fn handle_drm_event(data: &mut UdevLoopData, event: DrmEvent) {
             if should_render_next {
                 render_output(data, output_id);
             }
+
+            // If DP-1 deferred an HDR transition waiting for this output's in-flight flip on the
+            // shared GPU EVO channel to finish, wake DP-1 now.
+            let waiting_hdr_output = data
+                .outputs
+                .iter()
+                .find(|&(id, slot)| id != output_id && slot.hdr_waiting_other_vblank)
+                .map(|(id, _)| id);
+            if let Some(hdr_out_id) = waiting_hdr_output
+                && !other_output_waiting_for_vblank(&data.outputs, hdr_out_id)
+            {
+                let should_render_hdr = data.outputs.get_mut(hdr_out_id).is_some_and(|slot| {
+                    slot.hdr_waiting_other_vblank = false;
+                    slot.render_state.mark_dirty()
+                });
+                if should_render_hdr {
+                    render_output(data, hdr_out_id);
+                }
+            }
         }
         DrmEvent::Error(err) => {
             error!(?err, "DRM device event error on card1");
@@ -1349,6 +1733,7 @@ fn handle_session_event(data: &mut UdevLoopData, event: SessionEvent) {
     match event {
         SessionEvent::PauseSession => {
             info!("libseat session paused — suspending libinput and pausing card1 DRM device");
+            reset_all_outputs_hdr_to_sdr(data);
             data.session_active = false;
             data.state.protocols.screencopy.fail_all_pending();
             pointer_constraints::deactivate_active_constraint(&mut data.state);
@@ -1748,16 +2133,29 @@ fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason)
         .screencopy
         .fail_pending_for_output(output_id);
     data.state.update_output_telemetry(output_id, false, false);
+    if data
+        .state
+        .core
+        .topology
+        .get(output_id)
+        .is_some_and(|record| record.spec.role == MonitorRole::Primary)
+    {
+        data.state.set_dp1_hdr_active(false, None, None);
+    }
+    cancel_hdr_retry_timer(data, output_id);
     if let Some(slot) = data.outputs.get_mut(output_id) {
+        slot.hdr_waiting_other_vblank = false;
         if let Some(mut active) = slot.active.take()
             && data.session_active
-            && let Err(err) = active.compositor.clear()
         {
-            debug!(
-                ?output_id,
-                ?err,
-                "DrmCompositor::clear returned error while parking"
-            );
+            if let Err(err) = active.compositor.clear() {
+                debug!(
+                    ?output_id,
+                    ?err,
+                    "DrmCompositor::clear returned error while parking"
+                );
+            }
+            let _ = active.hdr.reset_to_sdr(data.drm_device.device_fd(), false);
         }
         slot.park_reason = Some(reason);
         slot.render_state.reset();
@@ -2180,17 +2578,82 @@ fn cancel_fallback_frame_callback_timer(data: &mut UdevLoopData, output_id: Outp
     }
 }
 
-/// Cancels all per-output fallback frame-callback timers (used on VT pause and shutdown).
+/// Cancels all per-output fallback frame-callback and HDR retry timers (used on VT pause and shutdown).
 fn cancel_all_fallback_frame_callback_timers(data: &mut UdevLoopData) {
     data.scheduled_outputs_buf.clear();
     for (id, slot) in &data.outputs {
-        if slot.frame_callback_timer.is_some() {
+        if slot.frame_callback_timer.is_some() || slot.hdr_retry_timer.is_some() {
             data.scheduled_outputs_buf.push(id);
         }
     }
     for idx in 0..data.scheduled_outputs_buf.len() {
         let output_id = data.scheduled_outputs_buf[idx];
         cancel_fallback_frame_callback_timer(data, output_id);
+        cancel_hdr_retry_timer(data, output_id);
+        if let Some(slot) = data.outputs.get_mut(output_id) {
+            slot.hdr_waiting_other_vblank = false;
+        }
+    }
+}
+
+/// Returns `true` when any other active output on `card1` currently has a page flip in flight.
+fn other_output_waiting_for_vblank(
+    outputs: &SecondaryMap<OutputId, OutputSlot>,
+    exclude: OutputId,
+) -> bool {
+    outputs.iter().any(|(id, slot)| {
+        id != exclude
+            && slot.active.is_some()
+            && matches!(slot.render_state, RenderState::WaitingForVBlank { .. })
+    })
+}
+
+/// Arms a short one-shot timer to render (or retry) `output_id` right after a non-blocking DRM
+/// HDR10/SDR connector flip completes on `DP-1`.
+fn arm_hdr_retry_timer(data: &mut UdevLoopData, output_id: OutputId, delay: Duration) {
+    if !data.session_active {
+        return;
+    }
+    let Some(slot) = data.outputs.get(output_id) else {
+        return;
+    };
+    if slot.active.is_none() || slot.hdr_retry_timer.is_some() {
+        return;
+    }
+
+    match data
+        .loop_handle
+        .insert_source(Timer::from_duration(delay), move |_, (), loop_data| {
+            let should_render = loop_data.outputs.get_mut(output_id).is_some_and(|slot| {
+                slot.hdr_retry_timer = None;
+                loop_data.session_active && slot.active.is_some() && slot.render_state.mark_dirty()
+            });
+            if should_render {
+                render_output(loop_data, output_id);
+            }
+            TimeoutAction::Drop
+        }) {
+        Ok(token) => {
+            if let Some(slot) = data.outputs.get_mut(output_id) {
+                slot.hdr_retry_timer = Some(token);
+            }
+        }
+        Err(err) => {
+            warn!(
+                ?output_id,
+                ?err,
+                "failed to arm HDR post-commit retry timer"
+            );
+        }
+    }
+}
+
+/// Cancels any pending one-shot HDR post-commit retry timer for `output_id`.
+fn cancel_hdr_retry_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    if let Some(slot) = data.outputs.get_mut(output_id)
+        && let Some(token) = slot.hdr_retry_timer.take()
+    {
+        data.loop_handle.remove(token);
     }
 }
 
@@ -2291,15 +2754,20 @@ fn flush_scheduled_outputs(data: &mut UdevLoopData) {
     }
 }
 
-/// Snapshot of per-output window and layer state used for Direct Scanout, VRR, and async tearing.
+/// Snapshot of per-output window and layer state used for Direct Scanout, VRR, HDR10, and async tearing.
+#[allow(clippy::struct_excessive_bools)]
 struct OutputScanoutInspection {
     has_single_eligible_window: bool,
     has_vrr_eligible_fullscreen: bool,
     fullscreen_surface: Option<WlSurface>,
+    fullscreen_hdr_description: Option<SurfaceImageDescription>,
+    /// `true` only when the fullscreen root surface itself is native `BT.2020 + ST2084 PQ`
+    /// (eligible for zero-copy HDR10 Direct Scanout without GLES color conversion).
+    fullscreen_hdr_passthrough: bool,
     has_blocking_layers: bool,
 }
 
-/// Inspects visible windows and `Overlay`/`Top` layers on `output_id` for Direct Scanout & VRR.
+/// Inspects visible windows and `Overlay`/`Top` layers on `output_id` for Direct Scanout, VRR, & HDR10.
 fn inspect_output_scanout_state(
     state: &CompositorState,
     output_id: OutputId,
@@ -2320,7 +2788,9 @@ fn inspect_output_scanout_state(
                 if vrr_eligible {
                     vrr_fullscreen = true;
                 }
-                if let Some(win) = state.desktop.windows.get(window_id) {
+                if (fullscreen_surface.is_none() || state.core.windows.focused() == Some(window_id))
+                    && let Some(win) = state.desktop.windows.get(window_id)
+                {
                     fullscreen_surface = xwayland::window_wl_surface(win);
                 }
             }
@@ -2334,6 +2804,14 @@ fn inspect_output_scanout_state(
         }
     }
 
+    let fullscreen_hdr_description = fullscreen_surface
+        .as_ref()
+        .and_then(color_management::find_tree_hdr_description);
+    let fullscreen_hdr_passthrough = fullscreen_surface
+        .as_ref()
+        .and_then(color_management::surface_image_description)
+        .is_some_and(|desc| desc.is_direct_hdr10_passthrough());
+
     let has_blocking_layers = state.desktop.outputs.get(output_id).is_some_and(|output| {
         let map = layer_map_for_output(output);
         map.layers_on(Layer::Overlay).next().is_some() || map.layers_on(Layer::Top).next().is_some()
@@ -2343,8 +2821,168 @@ fn inspect_output_scanout_state(
         has_single_eligible_window: visible_count == 1 && eligible_window,
         has_vrr_eligible_fullscreen: vrr_fullscreen,
         fullscreen_surface,
+        fullscreen_hdr_description,
+        fullscreen_hdr_passthrough,
         has_blocking_layers,
     }
+}
+
+/// Retry pacing delay for transient `-EBUSY` on `DrmCompositor::queue_frame`.
+const HDR_NONBLOCK_RETRY_DELAY: Duration = Duration::from_millis(6);
+
+/// Synchronizes `DP-1` hardware HDR10 (`Colorspace=BT2020_RGB` + `HDR_OUTPUT_METADATA` +
+/// `GAMMA_LUT=0`) strictly on `SDR <-> HDR10` fullscreen transitions BEFORE frame elements are
+/// built, returning `(hdr_active, hdr_transitioned)`.
+///
+/// Uses a clean Smithay-native `DrmCompositor::clear()` (`ACTIVE=0, CRTC_ID=0`) -> stage inactive
+/// connector/CRTC color properties -> Smithay `AtomicDrmSurface::commit()` (`ACTIVE=1, MODE_ID,
+/// CRTC_ID`, first real target-transfer-function framebuffer) under `ScopedNormalPriority`,
+/// matching GNOME Mutter's proven `NVKMS_IOCTL_SET_MODE` sequence on NVIDIA `DisplayPort` 1.4 DSC.
+#[allow(clippy::too_many_lines)]
+fn sync_output_hdr(
+    data: &mut UdevLoopData,
+    output_id: OutputId,
+    role: MonitorRole,
+    scanout: &OutputScanoutInspection,
+) -> (bool, bool) {
+    if !matches!(role, MonitorRole::Primary) {
+        return (false, false);
+    }
+
+    let hdr_cfg = data.state.config.hdr;
+    let desired_hdr = if hdr_cfg.allows_fullscreen_hdr(role) {
+        scanout.fullscreen_hdr_description
+    } else {
+        None
+    };
+
+    let (needs_commit, current_active) =
+        match data.outputs.get(output_id).and_then(|s| s.active.as_ref()) {
+            Some(active) => {
+                let needs = if desired_hdr.is_some() {
+                    active.hdr.needs_hdr10_enable()
+                } else {
+                    active.hdr.needs_sdr_reset(false)
+                };
+                (needs, active.hdr.active)
+            }
+            None => return (false, false),
+        };
+
+    // Wait for HDMI-A-1 (or any other active output on card1) to finish any in-flight flip on
+    // the shared GPU EVO channel before running a clean DP-1 HDR modeset transition.
+    if needs_commit && other_output_waiting_for_vblank(&data.outputs, output_id) {
+        if let Some(slot) = data.outputs.get_mut(output_id) {
+            slot.hdr_waiting_other_vblank = true;
+        }
+        return (current_active, false);
+    }
+
+    let Some(slot) = data.outputs.get_mut(output_id) else {
+        return (false, false);
+    };
+    slot.hdr_waiting_other_vblank = false;
+    let Some(active) = slot.active.as_mut() else {
+        return (false, false);
+    };
+    let fd = data.drm_device.device_fd();
+
+    let (hdr_active, transitioned, light_levels) = if let Some(desc) = desired_hdr {
+        if needs_commit {
+            let blob = desc.to_drm_hdr_metadata_blob(&hdr_cfg);
+            let levels = desc.resolved_light_levels(&hdr_cfg);
+            info!(
+                ?output_id,
+                tf = ?desc.transfer_function,
+                primaries = ?desc.primaries,
+                max_cll = levels.0,
+                max_fall = levels.1,
+                "clearing DP-1 CRTC for clean HDR10 modeset (BT2020_RGB + ST2084 PQ)"
+            );
+            let _normal_prio = crate::rt::temporarily_drop_rt_priority();
+            if let Err(err) = active.compositor.clear() {
+                warn!(
+                    ?output_id,
+                    ?err,
+                    "DrmCompositor::clear failed before DP-1 HDR10 transition; latching SDR fallback"
+                );
+                active.hdr.fallback_latched = true;
+                (active.hdr.active, false, active.hdr.active_light_levels)
+            } else {
+                match active.hdr.stage_hdr10_inactive(fd, blob, levels) {
+                    Ok(true) => {
+                        info!(
+                            ?output_id,
+                            max_cll = levels.0,
+                            max_fall = levels.1,
+                            "staged DP-1 HDR10 connector properties; committing fresh HDR10 frame"
+                        );
+                        (true, true, Some(levels))
+                    }
+                    Ok(false) => (active.hdr.active, true, active.hdr.active_light_levels),
+                    Err(err) => {
+                        warn!(
+                            ?output_id,
+                            %err,
+                            "failed staging DP-1 HDR10 properties; restoring SDR fallback"
+                        );
+                        let _ = active.hdr.reset_to_sdr(fd, true);
+                        active.hdr.fallback_latched = true;
+                        (false, true, None)
+                    }
+                }
+            }
+        } else {
+            (active.hdr.active, false, active.hdr.active_light_levels)
+        }
+    } else if needs_commit {
+        info!(
+            ?output_id,
+            "clearing DP-1 CRTC for clean restore to pure 10-bit SDR sRGB"
+        );
+        let _normal_prio = crate::rt::temporarily_drop_rt_priority();
+        if let Err(err) = active.compositor.clear() {
+            warn!(
+                ?output_id,
+                ?err,
+                "DrmCompositor::clear failed before DP-1 SDR restore; attempting property reset"
+            );
+        }
+        match active.hdr.reset_to_sdr(fd, false) {
+            Ok(changed) => {
+                if changed {
+                    info!(
+                        ?output_id,
+                        "staged DP-1 SDR connector properties; committing fresh SDR frame"
+                    );
+                }
+                (false, true, None)
+            }
+            Err(err) => {
+                warn!(?output_id, %err, "failed restoring DP-1 connector to SDR");
+                (active.hdr.active, true, active.hdr.active_light_levels)
+            }
+        }
+    } else {
+        active.hdr.fallback_latched = false;
+        (false, false, None)
+    };
+
+    let hdr_gen_changed = active.applied_hdr_generation != data.state.hdr_render_generation;
+    if hdr_gen_changed {
+        active.applied_hdr_generation = data.state.hdr_render_generation;
+    }
+    if transitioned || hdr_gen_changed {
+        active.compositor.reset_buffers();
+        data.render_cache.shaders.invalidate_output(output_id);
+    }
+
+    let (max_cll, max_fall) = match light_levels {
+        Some((cll, fall)) if hdr_active => (Some(cll), Some(fall)),
+        _ => (None, None),
+    };
+    data.state.set_dp1_hdr_active(hdr_active, max_cll, max_fall);
+    (hdr_active, transitioned)
 }
 
 /// Applies conditional fullscreen-only VRR (`DP-1`) and tracks `wp-tearing-control-v1` hints,
@@ -2435,23 +3073,38 @@ fn prepare_output_frame_elements(
     bounds: gwm_core::LogicalRect,
     clear_color: Color32F,
     scanout: &OutputScanoutInspection,
+    hdr_active: bool,
 ) -> (bool, FrameFlags) {
     let scale = Scale::from(1.0);
     let now = Instant::now();
     let shader_cfg = *data.state.shader_state();
     let dim_mult = data.state.oled_dim_multiplier(now);
-    let ds_eligible = shaders::is_direct_scanout_eligible(DirectScanoutEligibility {
-        role,
-        has_single_eligible_window: scanout.has_single_eligible_window,
-        has_blocking_layers: scanout.has_blocking_layers,
-        has_pending_screencopy: data
-            .state
-            .protocols
-            .screencopy
-            .has_actionable_pending_for(output_id),
-        oled_dim_active: shader_cfg.oled_idle_dim && dim_mult < 0.999,
-    });
-    let pass = render::output_shader_pass(&data.state, output_id, now, ds_eligible);
+    // Gate primary-plane Direct Scanout when GLES color conversion is needed:
+    // - HDR10 output active with non-PQ/BT.2020 surface (e.g. scRGB FP16, HLG, or SDR overlays)
+    // - SDR output hosting an HDR surface (e.g. HDR mode = "off") that needs HDR->SDR tone-mapping.
+    let hdr_requires_gles_transform = if hdr_active {
+        !scanout.fullscreen_hdr_passthrough
+    } else {
+        scanout.fullscreen_hdr_description.is_some()
+    };
+    let ds_eligible = !hdr_requires_gles_transform
+        && shaders::is_direct_scanout_eligible(DirectScanoutEligibility {
+            role,
+            has_single_eligible_window: scanout.has_single_eligible_window,
+            has_blocking_layers: scanout.has_blocking_layers,
+            has_pending_screencopy: data
+                .state
+                .protocols
+                .screencopy
+                .has_actionable_pending_for(output_id),
+            oled_dim_active: !hdr_active && shader_cfg.oled_idle_dim && dim_mult < 0.999,
+        });
+    // Never run the sRGB gamut-clamp / SDR idle-dim post-process pass on an active HDR10 PQ frame.
+    let pass = if hdr_active {
+        OutputShaderPass::None
+    } else {
+        render::output_shader_pass(&data.state, output_id, now, ds_eligible)
+    };
 
     data.elements_buf.clear();
     data.post_elements_buf.clear();
@@ -2521,6 +3174,7 @@ fn prepare_output_frame_elements(
 /// Renders and queues a single frame for `output_id` via its independent [`DrmCompositor`],
 /// applying Direct Scanout + conditional fullscreen-only VRR (`DP-1`) and per-output GLES
 /// post-process shaders (`DP-1` OLED sRGB/idle-dim, `HDMI-A-1` CAS sharpening).
+#[allow(clippy::too_many_lines)]
 fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     if !data.session_active {
         return;
@@ -2536,8 +3190,18 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     };
     let clear_color = Color32F::from(render::background_color_for_role(role));
     let scanout = inspect_output_scanout_state(&data.state, output_id);
-    let (use_post_buf, frame_flags) =
-        prepare_output_frame_elements(data, output_id, role, bounds, clear_color, &scanout);
+    // Sync DP-1 hardware HDR10 BEFORE building frame elements so color-transform shaders and
+    // Direct Scanout eligibility match the target transfer function on this exact frame.
+    let (hdr_active, hdr_transitioned) = sync_output_hdr(data, output_id, role, &scanout);
+    let (use_post_buf, frame_flags) = prepare_output_frame_elements(
+        data,
+        output_id,
+        role,
+        bounds,
+        clear_color,
+        &scanout,
+        hdr_active,
+    );
 
     let Some(slot) = data.outputs.get_mut(output_id) else {
         return;
@@ -2581,6 +3245,10 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     if render_result.is_empty {
         drop(render_result);
         slot.render_state.on_empty_frame();
+        if hdr_transitioned {
+            // Never leave an output cleared/inactive after an HDR modeset transition.
+            arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
+        }
         data.state
             .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
         maybe_fulfill_screencopy(data, output_id);
@@ -2612,7 +3280,30 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         retained.extend_from_elements(&mut data.renderer, &data.post_elements_buf);
     }
 
-    let vrr_active = submit_queued_output_frame(slot, output_id, retained, vrr_active);
+    let (vrr_active, retry_busy, hdr_failed) = {
+        let _normal_prio = hdr_transitioned.then(crate::rt::temporarily_drop_rt_priority);
+        submit_queued_output_frame(slot, output_id, retained, vrr_active, hdr_transitioned)
+    };
+    if hdr_failed {
+        let fd = data.drm_device.device_fd();
+        if let Some(active) = data
+            .outputs
+            .get_mut(output_id)
+            .and_then(|s| s.active.as_mut())
+        {
+            let _ = active.hdr.reset_to_sdr(fd, true);
+            active.hdr.fallback_latched = true;
+            active.compositor.reset_buffers();
+        }
+        data.render_cache.shaders.invalidate_output(output_id);
+        data.state.set_dp1_hdr_active(false, None, None);
+        arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
+        return;
+    }
+    if retry_busy {
+        arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
+        return;
+    }
 
     data.state
         .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
@@ -2625,32 +3316,61 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
 
 /// Submits a rendered frame to `DrmCompositor::queue_frame`, applying Smithay 0.7 `use_vrr`
 /// error recovery (`VRR_ENABLED = 0` fallback + latch + immediate retry) if a VRR transition
-/// causes `queue_frame` to fail.
+/// causes `queue_frame` to fail, or signaling `hdr_failed` / `retry_busy` cleanly on HDR modesets.
 fn submit_queued_output_frame(
     slot: &mut OutputSlot,
     output_id: OutputId,
     retained: drm_syncobj::RetainedFrameBuffers,
     vrr_active: bool,
-) -> bool {
+    hdr_transitioned: bool,
+) -> (bool, bool, bool) {
     let Some(active) = slot.active.as_mut() else {
         slot.render_state.reset();
-        return vrr_active;
+        return (vrr_active, false, false);
     };
 
     match active.compositor.queue_frame(retained) {
         Ok(()) => {
+            if hdr_transitioned {
+                info!(
+                    ?output_id,
+                    hdr_active = active.hdr.active,
+                    "completed DP-1 HDR/SDR modeset commit cleanly"
+                );
+            }
             active.vrr.on_queue_frame_ok();
             slot.render_state.on_frame_queued();
-            vrr_active
+            (vrr_active, false, false)
         }
         Err(err) => {
+            let is_busy = matches!(
+                &err,
+                smithay::backend::drm::compositor::FrameError::DrmError(
+                    smithay::backend::drm::DrmError::Access(access)
+                ) if ConnectorHdrState::is_busy_error(&access.source)
+            );
+            if is_busy {
+                debug!(
+                    ?output_id,
+                    crtc = ?active.crtc,
+                    "DrmCompositor::queue_frame returned EBUSY; retrying shortly"
+                );
+                slot.render_state.on_empty_frame();
+                return (vrr_active, true, false);
+            }
             warn!(
                 ?output_id,
                 crtc = ?active.crtc,
                 vrr_active = active.vrr.active,
+                hdr_active = active.hdr.active,
+                hdr_transitioned,
                 ?err,
                 "DrmCompositor::queue_frame failed"
             );
+            if hdr_transitioned && active.hdr.active {
+                slot.render_state.on_empty_frame();
+                return (vrr_active, false, true);
+            }
             // Smithay 0.7 `AtomicDrmSurface::use_vrr` tests stale `pending.vrr` before mutating it;
             // if a VRR transition causes `queue_frame` to fail, gracefully fall back to
             // `VRR_ENABLED = 0`, latch until fullscreen exits, and reschedule a clean retry frame.
@@ -2671,10 +3391,10 @@ fn submit_queued_output_frame(
                 active.vrr.on_fallback_applied(actual);
                 slot.render_state.reset();
                 slot.render_state.mark_dirty();
-                active.vrr.active
+                (active.vrr.active, false, false)
             } else {
                 slot.render_state.on_empty_frame();
-                vrr_active
+                (vrr_active, false, false)
             }
         }
     }
@@ -2702,6 +3422,10 @@ fn maybe_fulfill_screencopy(data: &mut UdevLoopData, output_id: OutputId) {
 /// Drains queued client DMA-BUF imports, explicit-sync acquire blockers, and X11 -> Wayland
 /// selection transfers immediately after `Display::dispatch_clients()`.
 fn drain_protocol_queues(data: &mut UdevLoopData) {
+    data.state
+        .protocols
+        .color_management
+        .flush_pending_info_done();
     let imported = dmabuf::drain_pending_imports(&mut data.state, &mut data.renderer);
     let blocked = drm_syncobj::register_pending_blockers(
         &mut data.state,

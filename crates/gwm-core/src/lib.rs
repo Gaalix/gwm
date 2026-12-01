@@ -5,6 +5,7 @@
 //! generational window state, window placement memory, `config.toml` schema, and `NDJSON`
 //! IPC DTOs with zero Wayland, Smithay, or OS I/O dependencies.
 
+pub mod color;
 pub mod config;
 pub mod decoration;
 pub mod error;
@@ -18,6 +19,13 @@ pub mod switcher;
 pub mod topology;
 pub mod window;
 
+pub use color::{
+    ChromaticityPrimaries, ColorPrimaries, DEFAULT_HDR_MAX_FALL_NITS,
+    DEFAULT_HDR_MAX_LUMINANCE_NITS, DEFAULT_HDR_MIN_LUMINANCE_10K, DEFAULT_HDR_SDR_WHITE_NITS,
+    DRM_HDMI_EOTF_SMPTE_ST2084, DRM_HDMI_STATIC_METADATA_TYPE1, DRM_HDR_OUTPUT_METADATA_LEN,
+    HdrConfig, HdrMode, HdrPatch, HdrState, MAX_HDR_SDR_WHITE_NITS, MIN_HDR_SDR_WHITE_NITS,
+    MasteringDisplayMetadata, SurfaceImageDescription, TransferFunction,
+};
 pub use config::{
     AccelProfile, CommandConfig, DEFAULT_STARTUP_DELAY_MS, GwmConfig, IdleConfig, InputConfig,
     KeyAction, KeybindingSpec, Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig,

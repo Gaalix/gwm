@@ -288,6 +288,10 @@ fn maybe_start_xwayland(
 
 /// Drains queued X11 -> Wayland selection transfers right after `Display::dispatch_clients()`.
 fn drain_xwayland_selection_sends(data: &mut WinitLoopData) {
+    data.state
+        .protocols
+        .color_management
+        .flush_pending_info_done();
     if data.state.protocols.xwayland.has_pending_selection_sends() {
         let loop_handle = data.loop_handle.clone();
         xwayland::drain_pending_selection_sends(

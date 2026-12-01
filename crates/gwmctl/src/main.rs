@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use gwm_core::{
-    DpmsAction, IpcEvent, IpcRequest, IpcResponse, LogicalRect, MemorySnapshot, MonitorRole,
-    MonitorTarget, OsdKind, OutputPresence, OutputSnapshot, OverlayKind, PersistedMode,
-    ShaderPatch, ShaderState, SnapDropZone, SnapPreset, StateSnapshot, VrrMode, VrrState,
-    WindowMode, WindowSnapshot, decode_ndjson_line, encode_ndjson_line,
+    DpmsAction, HdrMode, HdrPatch, HdrState, IpcEvent, IpcRequest, IpcResponse, LogicalRect,
+    MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputPresence, OutputSnapshot,
+    OverlayKind, PersistedMode, ShaderPatch, ShaderState, SnapDropZone, SnapPreset, StateSnapshot,
+    VrrMode, VrrState, WindowMode, WindowSnapshot, decode_ndjson_line, encode_ndjson_line,
 };
 use serde::Serialize;
 
@@ -132,6 +132,11 @@ enum Command {
         #[command(subcommand)]
         action: VrrCommand,
     },
+    /// Inspect or configure `DP-1` WOLED Fullscreen Auto-HDR10 (`status`, `mode`, `sdr-white`).
+    Hdr {
+        #[command(subcommand)]
+        action: HdrCommand,
+    },
     /// Live-reload `config.toml` without restarting the compositor.
     Reload,
     /// Control display power state (DPMS off/on/toggle) without scrambling windows.
@@ -214,6 +219,57 @@ impl From<CliVrrMode> for VrrMode {
             CliVrrMode::Games => Self::Games,
             CliVrrMode::Fullscreen => Self::Fullscreen,
             CliVrrMode::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand, Eq, PartialEq)]
+enum HdrCommand {
+    /// Print current `DP-1` Fullscreen Auto-HDR10 policy, capability, and live hardware status.
+    Status,
+    /// Switch `DP-1` Auto-HDR10 policy live (`fullscreen` or `off`).
+    Mode {
+        /// Desired Auto-HDR10 activation policy.
+        mode: CliHdrMode,
+    },
+    /// Adjust SDR-in-HDR reference white luminance in cd/m² (`80..=400`, default `203`).
+    SdrWhite {
+        /// Target SDR reference white luminance in nits (`80..=400`).
+        nits: u16,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliHdrMode {
+    Fullscreen,
+    Off,
+}
+
+impl From<CliHdrMode> for HdrMode {
+    fn from(value: CliHdrMode) -> Self {
+        match value {
+            CliHdrMode::Fullscreen => Self::Fullscreen,
+            CliHdrMode::Off => Self::Off,
+        }
+    }
+}
+
+impl HdrCommand {
+    fn to_ipc_request(&self) -> IpcRequest {
+        match self {
+            Self::Status => IpcRequest::GetHdrState,
+            Self::Mode { mode } => IpcRequest::SetHdrState {
+                patch: HdrPatch {
+                    mode: Some((*mode).into()),
+                    sdr_white_nits: None,
+                },
+            },
+            Self::SdrWhite { nits } => IpcRequest::SetHdrState {
+                patch: HdrPatch {
+                    mode: None,
+                    sdr_white_nits: Some(*nits),
+                },
+            },
         }
     }
 }
@@ -572,6 +628,7 @@ impl Command {
             } => IpcRequest::SetVrrMode {
                 mode: (*mode).into(),
             },
+            Self::Hdr { action } => action.to_ipc_request(),
             Self::Reload => IpcRequest::ReloadConfig,
             Self::Dpms { action, target } => IpcRequest::SetDpms {
                 action: (*action).into(),
@@ -649,6 +706,7 @@ impl SubscriberState {
             | IpcEvent::ConfigReloaded
             | IpcEvent::ShaderStateChanged { .. }
             | IpcEvent::VrrStateChanged { .. }
+            | IpcEvent::HdrStateChanged { .. }
             | IpcEvent::SwitcherStateChanged { .. }
             | IpcEvent::OverlayRequested { .. }
             | IpcEvent::OsdRequested { .. }
@@ -891,8 +949,9 @@ fn format_outputs_human(outputs: &[OutputSnapshot]) -> String {
                 ""
             };
             let vrr = if out.vrr_active { " [VRR]" } else { "" };
+            let hdr = if out.hdr_active { " [HDR10]" } else { "" };
             format!(
-                "{:<10} {:<9} edid={:<8} {:<12} full={:<18} usable={:<18} {hz:.0}Hz{ds}{vrr}",
+                "{:<10} {:<9} edid={:<8} {:<12} full={:<18} usable={:<18} {hz:.0}Hz{ds}{vrr}{hdr}",
                 out.connector,
                 format_role(out.role),
                 out.edid_id,
@@ -977,6 +1036,31 @@ fn format_vrr_state_human(vrr: &VrrState) -> String {
     )
 }
 
+const fn format_hdr_mode(mode: HdrMode) -> &'static str {
+    match mode {
+        HdrMode::Fullscreen => "fullscreen",
+        HdrMode::Off => "off",
+    }
+}
+
+fn format_hdr_state_human(hdr: &HdrState) -> String {
+    let cll = hdr
+        .active_max_cll
+        .map_or_else(|| String::from("-"), |v| format!("{v}nits"));
+    let fall = hdr
+        .active_max_fall
+        .map_or_else(|| String::from("-"), |v| format!("{v}nits"));
+    format!(
+        "mode={} dp1_hdr_capable={} dp1_hdr_active={} sdr_white={}nits peak={}nits fall={}nits active_cll={cll} active_fall={fall}",
+        format_hdr_mode(hdr.mode),
+        hdr.dp1_hdr_capable,
+        hdr.dp1_hdr_active,
+        hdr.sdr_white_nits,
+        hdr.max_luminance_nits,
+        hdr.max_fall_nits,
+    )
+}
+
 fn format_shader_state_human(shaders: &ShaderState) -> String {
     format!(
         "srgb_clamp={} ips_sharpen={} (strength={:.2}) oled_idle_dim={} (timeout={}s factor={:.2} current={:.2})",
@@ -1037,6 +1121,13 @@ fn format_event_human(event: &IpcEvent) -> String {
             "vrr_state_changed mode={} dp1_vrr_active={}",
             format_vrr_mode(vrr.mode),
             vrr.dp1_vrr_active
+        ),
+        IpcEvent::HdrStateChanged { hdr } => format!(
+            "hdr_state_changed mode={} dp1_hdr_capable={} dp1_hdr_active={} sdr_white={}nits",
+            format_hdr_mode(hdr.mode),
+            hdr.dp1_hdr_capable,
+            hdr.dp1_hdr_active,
+            hdr.sdr_white_nits,
         ),
         IpcEvent::ConfigReloaded => String::from("config_reloaded"),
         IpcEvent::SwitcherStateChanged {
@@ -1101,6 +1192,7 @@ fn format_response_output(response: &IpcResponse, json: bool) -> Result<Option<S
         IpcResponse::Memory { entries } => Ok(Some(format_memory_human(entries))),
         IpcResponse::ShaderState { shaders } => Ok(Some(format_shader_state_human(shaders))),
         IpcResponse::VrrState { vrr } => Ok(Some(format_vrr_state_human(vrr))),
+        IpcResponse::HdrState { hdr } => Ok(Some(format_hdr_state_human(hdr))),
         IpcResponse::Subscribed { .. } => Ok(None),
         IpcResponse::Error { message } => bail!("{message}"),
     }
@@ -1287,6 +1379,7 @@ mod tests {
             presence: OutputPresence::Active,
             direct_scanout_active: false,
             vrr_active: false,
+            hdr_active: false,
         }
     }
 
@@ -1513,6 +1606,7 @@ mod tests {
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
             vrr_mode: VrrMode::Games,
+            hdr_mode: HdrMode::Fullscreen,
         };
 
         let mut state = SubscriberState::from_snapshot(snapshot);
@@ -1608,6 +1702,7 @@ mod tests {
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
             vrr_mode: VrrMode::Games,
+            hdr_mode: HdrMode::Fullscreen,
         };
 
         let close_line = encode_ndjson_line(&IpcEvent::WindowClosed { window_id: 10 }).unwrap();
@@ -1641,6 +1736,7 @@ mod tests {
             has_fullscreen_on_primary: false,
             shaders: ShaderState::default(),
             vrr_mode: VrrMode::Games,
+            hdr_mode: HdrMode::Fullscreen,
         };
         let mut state = SubscriberState::from_snapshot(snapshot);
 
@@ -1973,6 +2069,56 @@ mod tests {
         assert_eq!(
             format_event_human(&IpcEvent::VrrStateChanged { vrr }),
             "vrr_state_changed mode=games dp1_vrr_active=true"
+        );
+    }
+
+    #[test]
+    fn cli_parses_hdr_commands_and_formats_hdr_responses_and_events() {
+        let status = Cli::try_parse_from(["gwmctl", "hdr", "status"]).unwrap();
+        assert_eq!(status.command.to_ipc_request(), IpcRequest::GetHdrState);
+
+        let mode_off = Cli::try_parse_from(["gwmctl", "hdr", "mode", "off"]).unwrap();
+        assert_eq!(
+            mode_off.command.to_ipc_request(),
+            IpcRequest::SetHdrState {
+                patch: HdrPatch {
+                    mode: Some(HdrMode::Off),
+                    sdr_white_nits: None,
+                },
+            }
+        );
+
+        let sdr_white = Cli::try_parse_from(["gwmctl", "hdr", "sdr-white", "240"]).unwrap();
+        assert_eq!(
+            sdr_white.command.to_ipc_request(),
+            IpcRequest::SetHdrState {
+                patch: HdrPatch {
+                    mode: None,
+                    sdr_white_nits: Some(240),
+                },
+            }
+        );
+
+        let hdr = HdrState {
+            mode: HdrMode::Fullscreen,
+            sdr_white_nits: 203,
+            max_luminance_nits: 604,
+            max_fall_nits: 277,
+            dp1_hdr_capable: true,
+            dp1_hdr_active: true,
+            active_max_cll: Some(1000),
+            active_max_fall: Some(400),
+        };
+        let human = format_response_output(&IpcResponse::HdrState { hdr }, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            human,
+            "mode=fullscreen dp1_hdr_capable=true dp1_hdr_active=true sdr_white=203nits peak=604nits fall=277nits active_cll=1000nits active_fall=400nits"
+        );
+        assert_eq!(
+            format_event_human(&IpcEvent::HdrStateChanged { hdr }),
+            "hdr_state_changed mode=fullscreen dp1_hdr_capable=true dp1_hdr_active=true sdr_white=203nits"
         );
     }
 }

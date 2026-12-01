@@ -11,10 +11,13 @@
 //! If any shader fails to compile on a driver, the pipeline logs a structured `tracing::warn!`
 //! and degrades cleanly to direct passthrough without panicking.
 
-use gwm_core::{MonitorRole, OutputId, ShaderState};
+use gwm_core::{
+    ColorPrimaries, MonitorRole, OutputId, ShaderState, SurfaceImageDescription, TransferFunction,
+};
 use slotmap::SecondaryMap;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{
     GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName,
@@ -24,8 +27,12 @@ use smithay::backend::renderer::utils::{
     CommitCounter, DamageBag, DamageSet, DamageSnapshot, OpaqueRegions,
 };
 use smithay::backend::renderer::{Bind, Color32F, Offscreen, Texture};
-use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Scale, Size, Transform};
+use smithay::utils::{
+    Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+};
 use tracing::{debug, info, warn};
+
+use crate::decorations::{compute_frame_y_params, rounded_corner_non_opaque_rects};
 
 /// Minimum allowed OLED idle dimming brightness multiplier (never blacks out completely).
 pub(crate) const MIN_OLED_DIM_FACTOR: f32 = 0.2;
@@ -178,6 +185,220 @@ void main() {
 #else
     vec4 color = vec4(out_rgb, center.a) * alpha;
 #endif
+
+#if defined(DEBUG_FLAGS)
+    if (tint == 1.0)
+        color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
+#endif
+
+    gl_FragColor = color;
+}
+";
+
+/// Per-surface GLES 2.0/3.0 color-management fragment shader supporting:
+/// - **Windowed HDR -> SDR desktop tone-mapping** (`u_dst_mode == 0.0`): decodes `ST2084 PQ`,
+///   `HLG`, or `ExtLinear` (Windows-scRGB), converts BT.2020/Display-P3 -> linear BT.709, applies
+///   a luminance-preserving Reinhard/shoulder tone-map anchored to `u_sdr_white_nits`, and encodes
+///   to sRGB (with optional anti-aliased rounded-corner clipping).
+/// - **HDR10 PQ compositing** (`u_dst_mode == 1.0`): converts SDR overlays/UI (`sRGB`), FP16
+///   `Windows-scRGB` (`ExtLinear`), `HLG`, or non-BT.2020 `ST2084 PQ` surfaces into native
+///   `BT.2020 ST2084 PQ` with accurate straight-alpha EOTF/OETF unpremultiply & re-premultiply.
+const SURFACE_COLOR_TRANSFORM_FRAG_SHADER: &str = r"#version 100
+
+//_DEFINES_
+
+#if defined(EXTERNAL)
+#extension GL_OES_EGL_image_external : require
+#endif
+
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#if defined(EXTERNAL)
+uniform samplerExternalOES tex;
+#else
+uniform sampler2D tex;
+#endif
+
+uniform float alpha;
+// 0.0 = sRGB/Gamma22 SDR, 1.0 = ExtLinear scRGB (1.0 = 80 nits), 2.0 = ST2084 PQ, 3.0 = HLG
+uniform float u_src_tf;
+// 0.0 = sRGB/BT.709, 1.0 = BT.2020, 2.0 = Display-P3/DCI-P3
+uniform float u_src_primaries;
+// 0.0 = SDR sRGB output (tone-map HDR -> SDR), 1.0 = HDR10 BT.2020 ST2084 PQ output
+uniform float u_dst_mode;
+// SDR reference white in cd/m^2 (e.g. 203.0)
+uniform float u_sdr_white_nits;
+// Estimated content peak / sdr_white_nits ratio for HDR -> SDR shoulder rolloff
+uniform float u_peak_ratio;
+// Optional rounded-corner clip rect (active when u_radii.x > 0.0 || u_radii.y > 0.0)
+uniform vec4 u_clip_rect;
+uniform vec2 u_radii;
+uniform vec2 u_frame_y;
+varying vec2 v_coords;
+
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped / 12.92;
+    vec3 hi = pow((max(clamped, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), clamped));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(max(clamped, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
+
+vec3 pq_to_nits(vec3 pq) {
+    vec3 v = clamp(pq, 0.0, 1.0);
+    vec3 np = pow(v, vec3(1.0 / PQ_M2));
+    vec3 num = max(np - PQ_C1, vec3(0.0));
+    vec3 den = max(PQ_C2 - PQ_C3 * np, vec3(0.000001));
+    return pow(num / den, vec3(1.0 / PQ_M1)) * 10000.0;
+}
+
+vec3 nits_to_pq(vec3 nits) {
+    vec3 l = clamp(nits / 10000.0, 0.0, 1.0);
+    vec3 lm = pow(l, vec3(PQ_M1));
+    return pow((PQ_C1 + PQ_C2 * lm) / (1.0 + PQ_C3 * lm), vec3(PQ_M2));
+}
+
+vec3 hlg_to_nits(vec3 hlg) {
+    vec3 e = clamp(hlg, 0.0, 1.0);
+    vec3 lo = (e * e) / 3.0;
+    vec3 hi = (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    vec3 scene = mix(lo, hi, step(vec3(0.5), e));
+    float ys = max(0.2627 * scene.r + 0.6780 * scene.g + 0.0593 * scene.b, 0.000001);
+    return scene * pow(ys, 0.2) * 1000.0;
+}
+
+vec3 bt709_to_bt2020(vec3 c) {
+    return vec3(
+        0.627404 * c.r + 0.329283 * c.g + 0.043313 * c.b,
+        0.069097 * c.r + 0.919540 * c.g + 0.011362 * c.b,
+        0.016391 * c.r + 0.088013 * c.g + 0.895595 * c.b
+    );
+}
+
+vec3 p3_to_bt2020(vec3 c) {
+    return vec3(
+        0.753833 * c.r + 0.198597 * c.g + 0.047570 * c.b,
+        0.045744 * c.r + 0.941777 * c.g + 0.012479 * c.b,
+       -0.001210 * c.r + 0.017602 * c.g + 0.983609 * c.b
+    );
+}
+
+vec3 bt2020_to_bt709(vec3 c) {
+    return vec3(
+        1.660491 * c.r - 0.587641 * c.g - 0.072850 * c.b,
+       -0.124550 * c.r + 1.132900 * c.g - 0.008349 * c.b,
+       -0.018151 * c.r - 0.100579 * c.g + 1.118730 * c.b
+    );
+}
+
+vec3 p3_to_bt709(vec3 c) {
+    return vec3(
+        1.224940 * c.r - 0.224940 * c.g,
+       -0.042057 * c.r + 1.042057 * c.g,
+       -0.019638 * c.r - 0.078636 * c.g + 1.098274 * c.b
+    );
+}
+
+float rounded_box_sdf(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec4 sample_color = texture2D(tex, v_coords);
+
+#if defined(NO_ALPHA)
+    float src_a = 1.0;
+    vec3 src_rgb = sample_color.rgb;
+#else
+    float src_a = clamp(sample_color.a, 0.0, 1.0);
+    vec3 src_rgb = (src_a > 0.0001) ? (sample_color.rgb / src_a) : vec3(0.0);
+#endif
+
+    // 1. Decode input electrical values into linear nits (cd/m^2) in source primaries.
+    vec3 lin_nits;
+    if (u_src_tf < 0.5) {
+        lin_nits = srgb_to_linear(src_rgb) * u_sdr_white_nits;
+    } else if (u_src_tf < 1.5) {
+        lin_nits = src_rgb * 80.0;
+    } else if (u_src_tf < 2.5) {
+        lin_nits = pq_to_nits(src_rgb);
+    } else {
+        lin_nits = hlg_to_nits(src_rgb);
+    }
+
+    // 2. Gamut convert and encode for destination pipeline (HDR10 PQ vs SDR sRGB).
+    vec3 out_rgb;
+    if (u_dst_mode > 0.5) {
+        vec3 bt2020_nits;
+        if (u_src_primaries < 0.5) {
+            bt2020_nits = bt709_to_bt2020(lin_nits);
+        } else if (u_src_primaries > 1.5) {
+            bt2020_nits = p3_to_bt2020(lin_nits);
+        } else {
+            bt2020_nits = lin_nits;
+        }
+        out_rgb = nits_to_pq(max(bt2020_nits, vec3(0.0)));
+    } else {
+        vec3 bt709_nits;
+        if (u_src_primaries > 1.5) {
+            bt709_nits = p3_to_bt709(lin_nits);
+        } else if (u_src_primaries > 0.5) {
+            bt709_nits = bt2020_to_bt709(lin_nits);
+        } else {
+            bt709_nits = lin_nits;
+        }
+        vec3 rel = max(bt709_nits, vec3(0.0)) / max(u_sdr_white_nits, 80.0);
+        float lum = max(dot(rel, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        // Preserve 0..0.80 SDR luminance 1:1 (zero darkening on white UI/midtones) and roll off
+        // HDR highlights smoothly above the 0.80 knee so `u_peak_ratio` maps cleanly to 1.0
+        // with C1 slope continuity at the knee.
+        const float knee = 0.80;
+        const float headroom = 1.0 - knee;
+        float mapped_lum = lum;
+        if (lum > knee) {
+            float excess = lum - knee;
+            float max_excess = max(max(u_peak_ratio, 1.5) - knee, headroom + 0.05);
+            float k = (1.0 / headroom) - (1.0 / max_excess);
+            mapped_lum = knee + (excess / (1.0 + excess * k));
+        }
+        vec3 sdr_lin = (lum > 0.0001) ? (rel * (mapped_lum / lum)) : vec3(0.0);
+        out_rgb = linear_to_srgb(clamp(sdr_lin, 0.0, 1.0));
+    }
+
+    float clip_alpha = 1.0;
+    if (u_radii.x > 0.0 || u_radii.y > 0.0) {
+        float phys_y = mix(gl_FragCoord.y, u_frame_y.x - gl_FragCoord.y, u_frame_y.y);
+        vec2 phys_pos = vec2(gl_FragCoord.x, phys_y);
+        vec2 half_size = u_clip_rect.zw * 0.5;
+        vec2 local = phys_pos - (u_clip_rect.xy + half_size);
+        float raw_r = local.y < 0.0 ? u_radii.x : u_radii.y;
+        float r = clamp(raw_r, 0.0, min(half_size.x, half_size.y));
+        float d = rounded_box_sdf(local, half_size, r);
+        clip_alpha = 1.0 - smoothstep(-0.5, 0.5, d);
+    }
+
+    float out_a = src_a * clip_alpha * alpha;
+    vec4 color = vec4(out_rgb * out_a, out_a);
 
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0)
@@ -480,6 +701,8 @@ pub(crate) struct OutputShaderPipeline {
     oled_compile_failed: bool,
     ips_cas_program: Option<GlesTexProgram>,
     ips_cas_compile_failed: bool,
+    color_transform_program: Option<GlesTexProgram>,
+    color_transform_compile_failed: bool,
     targets: SecondaryMap<OutputId, CachedOutputTarget>,
 }
 
@@ -489,16 +712,27 @@ impl OutputShaderPipeline {
         Self::default()
     }
 
-    /// Eagerly compiles both `DP-1` OLED and `HDMI-A-1` CAS shaders once at renderer startup,
-    /// logging structured info/warnings and never panicking if a driver rejects a shader.
+    /// Eagerly compiles `DP-1` OLED, `HDMI-A-1` CAS, and per-surface HDR/SDR color-transform
+    /// shaders once at renderer startup, logging structured info/warnings and never panicking.
     pub(crate) fn precompile(&mut self, renderer: &mut GlesRenderer) {
         let oled_ok = self.ensure_oled_program(renderer).is_some();
         let cas_ok = self.ensure_ips_cas_program(renderer).is_some();
+        let color_ok = self.ensure_color_transform_program(renderer).is_some();
         info!(
             oled_shader_ready = oled_ok,
             ips_cas_shader_ready = cas_ok,
+            color_transform_shader_ready = color_ok,
             "initialized per-output GLES shader pipeline"
         );
+    }
+
+    /// Returns the compiled per-surface HDR/SDR color-transform [`GlesTexProgram`], compiling
+    /// lazily if `precompile` has not run yet.
+    pub(crate) fn color_transform_program(
+        &mut self,
+        renderer: &mut GlesRenderer,
+    ) -> Option<GlesTexProgram> {
+        self.ensure_color_transform_program(renderer).cloned()
     }
 
     /// Prunes offscreen targets for outputs no longer present in `Topology`.
@@ -741,6 +975,269 @@ impl OutputShaderPipeline {
             }
         }
     }
+
+    fn ensure_color_transform_program(
+        &mut self,
+        renderer: &mut GlesRenderer,
+    ) -> Option<&GlesTexProgram> {
+        if self.color_transform_program.is_some() {
+            return self.color_transform_program.as_ref();
+        }
+        if self.color_transform_compile_failed {
+            return None;
+        }
+        let uniforms = [
+            UniformName::new("u_src_tf", UniformType::_1f),
+            UniformName::new("u_src_primaries", UniformType::_1f),
+            UniformName::new("u_dst_mode", UniformType::_1f),
+            UniformName::new("u_sdr_white_nits", UniformType::_1f),
+            UniformName::new("u_peak_ratio", UniformType::_1f),
+            UniformName::new("u_clip_rect", UniformType::_4f),
+            UniformName::new("u_radii", UniformType::_2f),
+            UniformName::new("u_frame_y", UniformType::_2f),
+        ];
+        match renderer.compile_custom_texture_shader(SURFACE_COLOR_TRANSFORM_FRAG_SHADER, &uniforms)
+        {
+            Ok(prog) => {
+                debug!("compiled per-surface HDR/SDR color-transform GLES shader");
+                self.color_transform_program = Some(prog);
+                self.color_transform_program.as_ref()
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "failed compiling per-surface HDR/SDR color-transform shader; continuing with passthrough"
+                );
+                self.color_transform_compile_failed = true;
+                None
+            }
+        }
+    }
+}
+
+/// Pure shader uniform specification resolved from `(surface_desc, output_is_hdr10, sdr_white_nits)`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct SurfaceColorTransformSpec {
+    pub(crate) src_tf: f32,
+    pub(crate) src_primaries: f32,
+    pub(crate) dst_mode: f32,
+    pub(crate) sdr_white_nits: f32,
+    pub(crate) peak_ratio: f32,
+}
+
+/// Resolves whether a Wayland surface with `desc` needs per-surface GLES color conversion on an
+/// output whose current hardware scanout mode is `output_is_hdr10`.
+///
+/// Returns `None` for zero-overhead 1:1 passthrough in both common cases:
+/// - SDR desktop (`!output_is_hdr10`) with SDR/unmanaged surface.
+/// - HDR10 output (`output_is_hdr10`) with native `BT.2020 + ST2084 PQ` surface.
+#[must_use]
+pub(crate) fn resolve_surface_color_transform(
+    desc: Option<SurfaceImageDescription>,
+    output_is_hdr10: bool,
+    sdr_white_nits: u16,
+) -> Option<SurfaceColorTransformSpec> {
+    let white = f32::from(sdr_white_nits.clamp(80, 400));
+    match (output_is_hdr10, desc) {
+        // Pure SDR desktop + normal SDR surface -> ZERO color-transform overhead!
+        (false, None) => None,
+        (false, Some(d)) if !d.is_hdr() => None,
+        // Pure SDR desktop + windowed HDR surface -> tone-map HDR -> SDR in GLES!
+        (false, Some(d)) => {
+            let content_peak = d
+                .mastering
+                .max_cll
+                .or(d.mastering.max_luminance_nits)
+                .filter(|&v| v > 0)
+                .map_or(1000.0, |v| {
+                    f32::from(u16::try_from(v.min(4000)).unwrap_or(4000))
+                });
+            Some(SurfaceColorTransformSpec {
+                src_tf: encode_src_tf(d.transfer_function),
+                src_primaries: encode_src_primaries(d.primaries),
+                dst_mode: 0.0,
+                sdr_white_nits: white,
+                peak_ratio: (content_peak / white).clamp(2.0, 12.0),
+            })
+        }
+        // Active HDR10 output + native BT.2020 ST2084 PQ surface -> 1:1 passthrough!
+        (true, Some(d)) if d.is_direct_hdr10_passthrough() => None,
+        // Active HDR10 output + SDR/scRGB/HLG/non-BT2020 surface -> convert to BT.2020 ST2084 PQ!
+        (true, maybe_d) => {
+            let d = maybe_d.unwrap_or_else(SurfaceImageDescription::sdr_srgb);
+            Some(SurfaceColorTransformSpec {
+                src_tf: encode_src_tf(d.transfer_function),
+                src_primaries: encode_src_primaries(d.primaries),
+                dst_mode: 1.0,
+                sdr_white_nits: white,
+                peak_ratio: 4.0,
+            })
+        }
+    }
+}
+
+const fn encode_src_tf(tf: TransferFunction) -> f32 {
+    match tf {
+        TransferFunction::Srgb | TransferFunction::Gamma22 | TransferFunction::Gamma28 => 0.0,
+        TransferFunction::ExtLinear => 1.0,
+        TransferFunction::St2084Pq => 2.0,
+        TransferFunction::Hlg => 3.0,
+    }
+}
+
+const fn encode_src_primaries(primaries: ColorPrimaries) -> f32 {
+    match primaries {
+        ColorPrimaries::Srgb => 0.0,
+        ColorPrimaries::Bt2020 => 1.0,
+        ColorPrimaries::DisplayP3 | ColorPrimaries::DciP3 => 2.0,
+    }
+}
+
+/// Wraps a [`WaylandSurfaceRenderElement<GlesRenderer>`] to perform per-surface HDR/SDR color
+/// space conversion (and optional anti-aliased rounded-corner clipping for windowed HDR surfaces).
+///
+/// Intentionally returns `None` from [`RenderElement::underlying_storage`] so `DrmCompositor`
+/// never bypasses required GLES color conversion via zero-copy primary-plane direct scanout.
+pub(crate) struct ColorTransformSurfaceElement {
+    inner: WaylandSurfaceRenderElement<GlesRenderer>,
+    program: GlesTexProgram,
+    spec: SurfaceColorTransformSpec,
+    clip_rect_i32: Option<Rectangle<i32, Physical>>,
+    clip_rect_phys: [f32; 4],
+    radii_phys: [f32; 2],
+}
+
+impl ColorTransformSurfaceElement {
+    /// Creates a color-transforming surface wrapper with optional rounded-corner clip geometry.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn new(
+        inner: WaylandSurfaceRenderElement<GlesRenderer>,
+        program: GlesTexProgram,
+        spec: SurfaceColorTransformSpec,
+        rounded_clip: Option<(Rectangle<i32, Physical>, f32, f32)>,
+    ) -> Self {
+        let (clip_rect_i32, clip_rect_phys, radii_phys) = match rounded_clip {
+            Some((rect, top_r, bot_r)) if top_r > 0.0 || bot_r > 0.0 => (
+                Some(rect),
+                [
+                    rect.loc.x as f32,
+                    rect.loc.y as f32,
+                    rect.size.w as f32,
+                    rect.size.h as f32,
+                ],
+                [top_r.max(0.0), bot_r.max(0.0)],
+            ),
+            _ => (None, [0.0; 4], [0.0; 2]),
+        };
+        Self {
+            inner,
+            program,
+            spec,
+            clip_rect_i32,
+            clip_rect_phys,
+            radii_phys,
+        }
+    }
+}
+
+impl Element for ColorTransformSurfaceElement {
+    fn id(&self) -> &Id {
+        self.inner.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.inner.current_commit()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.inner.geometry(scale)
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.inner.location(scale)
+    }
+
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        self.inner.src()
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        self.inner.damage_since(scale, commit)
+    }
+
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        let inner_opaque = self.inner.opaque_regions(scale);
+        let Some(clip_rect) = self.clip_rect_i32 else {
+            return inner_opaque;
+        };
+        if inner_opaque.is_empty() {
+            return inner_opaque;
+        }
+        let elem_loc = self.inner.geometry(scale).loc;
+        let clip_local = Rectangle::new(
+            (clip_rect.loc.x - elem_loc.x, clip_rect.loc.y - elem_loc.y).into(),
+            clip_rect.size,
+        );
+        let clipped: Vec<Rectangle<i32, Physical>> = inner_opaque
+            .into_iter()
+            .filter_map(|r| r.intersection(clip_local))
+            .collect();
+        let corners = rounded_corner_non_opaque_rects(
+            elem_loc,
+            clip_rect,
+            self.radii_phys[0],
+            self.radii_phys[1],
+        );
+        let remaining = Rectangle::subtract_rects_many(clipped, corners);
+        OpaqueRegions::from_slice(&remaining)
+    }
+
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+}
+
+impl RenderElement<GlesRenderer> for ColorTransformSurfaceElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let (output_h, y_flip) = compute_frame_y_params(frame.projection());
+        let uniforms = vec![
+            Uniform::new("u_src_tf", self.spec.src_tf),
+            Uniform::new("u_src_primaries", self.spec.src_primaries),
+            Uniform::new("u_dst_mode", self.spec.dst_mode),
+            Uniform::new("u_sdr_white_nits", self.spec.sdr_white_nits),
+            Uniform::new("u_peak_ratio", self.spec.peak_ratio),
+            Uniform::new("u_clip_rect", self.clip_rect_phys),
+            Uniform::new("u_radii", self.radii_phys),
+            Uniform::new("u_frame_y", [output_h, y_flip]),
+        ];
+        frame.override_default_tex_program(self.program.clone(), uniforms);
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        frame.clear_tex_program_override();
+        result
+    }
+
+    fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
 }
 
 /// Allocates a per-output offscreen shader FBO texture, preferring FP16 (`Abgr16161616f`) then
@@ -976,5 +1473,61 @@ mod tests {
         );
         assert!(OLED_POST_FRAG_SHADER.contains("precision highp float;"));
         assert!(IPS_CAS_FRAG_SHADER.contains("precision highp float;"));
+        assert!(SURFACE_COLOR_TRANSFORM_FRAG_SHADER.contains("precision highp float;"));
+    }
+
+    #[test]
+    fn surface_color_transform_resolver_preserves_zero_overhead_passthrough_paths() {
+        let sdr = SurfaceImageDescription::sdr_srgb();
+        let scrgb = SurfaceImageDescription::windows_scrgb();
+        let pq_bt2020 = SurfaceImageDescription {
+            transfer_function: TransferFunction::St2084Pq,
+            primaries: ColorPrimaries::Bt2020,
+            primaries_xy: gwm_core::ChromaticityPrimaries::BT2020,
+            reference_white_nits: 203,
+            mastering: gwm_core::MasteringDisplayMetadata::default(),
+        };
+
+        // Desktop SDR output: normal SDR surfaces have ZERO color-transform wrapping.
+        assert!(resolve_surface_color_transform(None, false, 203).is_none());
+        assert!(resolve_surface_color_transform(Some(sdr), false, 203).is_none());
+
+        // Desktop SDR output: windowed HDR PQ video tone-maps HDR -> SDR (dst_mode == 0.0).
+        let windowed_pq = resolve_surface_color_transform(Some(pq_bt2020), false, 203);
+        assert!(matches!(
+            windowed_pq,
+            Some(SurfaceColorTransformSpec {
+                dst_mode,
+                src_tf,
+                src_primaries,
+                ..
+            }) if dst_mode == 0.0 && src_tf == 2.0 && src_primaries == 1.0
+        ));
+
+        // HDR10 output: native BT.2020 ST2084 PQ is 1:1 passthrough (None).
+        assert!(resolve_surface_color_transform(Some(pq_bt2020), true, 203).is_none());
+
+        // HDR10 output: SDR overlays & scRGB games convert cleanly to BT.2020 ST2084 PQ.
+        assert_eq!(
+            resolve_surface_color_transform(None, true, 203),
+            Some(SurfaceColorTransformSpec {
+                src_tf: 0.0,
+                src_primaries: 0.0,
+                dst_mode: 1.0,
+                sdr_white_nits: 203.0,
+                peak_ratio: 4.0,
+            })
+        );
+
+        assert_eq!(
+            resolve_surface_color_transform(Some(scrgb), true, 203),
+            Some(SurfaceColorTransformSpec {
+                src_tf: 1.0,
+                src_primaries: 0.0,
+                dst_mode: 1.0,
+                sdr_white_nits: 203.0,
+                peak_ratio: 4.0,
+            })
+        );
     }
 }

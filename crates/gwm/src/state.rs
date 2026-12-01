@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gwm_core::{
-    DpmsAction, GwmConfig, IpcEvent, IpcRequest, IpcResponse, KeyAction, LogicalPoint, LogicalRect,
-    LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind, OutputId, OutputSnapshot,
-    OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT, ShaderState, SnapDropZone,
-    SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig, StartupAppMode, StateSnapshot,
-    Topology, VrrState, WindowArena, WindowId, WindowMemoryStore, WindowMode, WindowRecord,
-    WindowSnapshot, WindowSwitcherState, evaluate_drag_snap_on_output, resolve_initial_placement,
+    DpmsAction, GwmConfig, HdrPatch, HdrState, IpcEvent, IpcRequest, IpcResponse, KeyAction,
+    LogicalPoint, LogicalRect, LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind,
+    OutputId, OutputSnapshot, OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT,
+    ShaderState, SnapDropZone, SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig,
+    StartupAppMode, StateSnapshot, Topology, VrrState, WindowArena, WindowId, WindowMemoryStore,
+    WindowMode, WindowRecord, WindowSnapshot, WindowSwitcherState, evaluate_drag_snap_on_output,
+    resolve_initial_placement,
 };
 use slotmap::SecondaryMap;
 use smithay::desktop::{LayerSurface, PopupGrab, PopupManager, Space, Window};
@@ -58,6 +59,7 @@ use crate::cursor::CursorState;
 use crate::error::CompositorError;
 use crate::ipc::{self, IpcBroadcaster};
 use crate::memory::{self, MemoryWriter};
+use crate::protocols::color_management::ColorManagementState;
 use crate::protocols::companion::{self, IdleInhibitTracker};
 use crate::protocols::data_control;
 use crate::protocols::dmabuf::{DmabufFeedbackRegistration, DmabufImportQueue};
@@ -82,6 +84,7 @@ const MAX_TRACKED_OUTPUTS: usize = 8;
 pub(crate) struct OutputTelemetry {
     pub(crate) direct_scanout_active: bool,
     pub(crate) vrr_active: bool,
+    pub(crate) hdr_active: bool,
 }
 
 /// Zero-allocation fixed-capacity set of [`OutputId`]s for hot-path redraw scheduling.
@@ -264,6 +267,8 @@ pub(crate) struct ProtocolState {
     pub(crate) screencopy: ScreencopyState,
     /// Keeps the `wp_tearing_control_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _tearing_control: TearingControlState,
+    /// `wp_color_manager_v1` (v1) protocol global & output/feedback notifications for Auto-HDR10.
+    pub(crate) color_management: ColorManagementState,
     /// Keeps the `zwp_idle_inhibit_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _idle_inhibit: IdleInhibitManagerState,
     pub(crate) idle_inhibitors: IdleInhibitTracker,
@@ -282,6 +287,7 @@ impl ProtocolState {
         let data_control = data_control::init_data_control(display_handle, &primary_selection);
         let screencopy = ScreencopyState::new(display_handle);
         let tearing_control = TearingControlState::new(display_handle);
+        let color_management = ColorManagementState::new(display_handle);
         Self {
             compositor: WlCompositorState::new::<CompositorState>(display_handle),
             xdg_shell: XdgShellState::new_with_capabilities::<CompositorState>(
@@ -307,6 +313,7 @@ impl ProtocolState {
             data_control,
             screencopy,
             _tearing_control: tearing_control,
+            color_management,
             _idle_inhibit: IdleInhibitManagerState::new::<CompositorState>(display_handle),
             idle_inhibitors: IdleInhibitTracker::default(),
             xdg_activation: XdgActivationState::new::<CompositorState>(display_handle),
@@ -355,6 +362,7 @@ impl Default for DragSnapState {
 }
 
 /// Top-level compositor state with disjoint ownership domains for split borrows.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct CompositorState {
     pub(crate) core: CoreState,
     pub(crate) desktop: DesktopState,
@@ -405,8 +413,19 @@ pub(crate) struct CompositorState {
     pub(crate) pending_auto_minimize: Vec<String>,
     /// Monotonic timestamp of the most recent user keyboard/pointer input (drives OLED idle dim).
     pub(crate) last_input_at: Instant,
-    /// Live Direct Scanout & VRR telemetry per output (`Milestone 4B.1`).
+    /// Live Direct Scanout, VRR, and HDR10 telemetry per output (`Milestone 4B.1`).
     pub(crate) output_telemetry: SecondaryMap<OutputId, OutputTelemetry>,
+    /// `true` once `DP-1`'s DRM connector exposes `Colorspace` (`BT2020_RGB`) + `HDR_OUTPUT_METADATA`.
+    pub(crate) dp1_hdr_capable: bool,
+    /// `true` while `DP-1` hardware is actively scanning out native HDR10 (`BT2020_RGB` + ST2084 PQ).
+    pub(crate) dp1_hdr_active: bool,
+    /// Active content `MaxCLL` (cd/m²) programmed in `HDR_OUTPUT_METADATA` while `dp1_hdr_active`.
+    pub(crate) dp1_hdr_active_max_cll: Option<u16>,
+    /// Active content `MaxFALL` (cd/m²) programmed in `HDR_OUTPUT_METADATA` while `dp1_hdr_active`.
+    pub(crate) dp1_hdr_active_max_fall: Option<u16>,
+    /// Monotonic counter bumped whenever HDR config (e.g. `sdr_white_nits`) changes live so
+    /// `udev.rs` forces a clean full-frame repaint even on a paused fullscreen frame.
+    pub(crate) hdr_render_generation: u64,
     pub(crate) modifiers: ModifiersState,
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) running: bool,
@@ -517,6 +536,11 @@ impl CompositorState {
             pending_auto_minimize: Vec::new(),
             last_input_at: Instant::now(),
             output_telemetry: SecondaryMap::new(),
+            dp1_hdr_capable: false,
+            dp1_hdr_active: false,
+            dp1_hdr_active_max_cll: None,
+            dp1_hdr_active_max_fall: None,
+            hdr_render_generation: 0,
             modifiers: ModifiersState::default(),
             clock: Clock::new(),
             running: true,
@@ -961,24 +985,96 @@ impl CompositorState {
         direct_scanout: bool,
         vrr: bool,
     ) {
-        let next = OutputTelemetry {
-            direct_scanout_active: direct_scanout,
-            vrr_active: vrr,
-        };
         let prev = self
             .output_telemetry
             .get(output_id)
             .copied()
             .unwrap_or_default();
+        let next = OutputTelemetry {
+            direct_scanout_active: direct_scanout,
+            vrr_active: vrr,
+            hdr_active: prev.hdr_active,
+        };
         if prev == next {
             return;
         }
         self.output_telemetry.insert(output_id, next);
         if let Some(record) = self.core.topology.get(output_id) {
             let output = OutputSnapshot::from_record(output_id, record)
-                .with_telemetry(next.direct_scanout_active, next.vrr_active);
+                .with_telemetry(next.direct_scanout_active, next.vrr_active)
+                .with_hdr_active(next.hdr_active);
             self.emit_ipc_event(&IpcEvent::OutputTelemetryChanged { output });
         }
+    }
+
+    /// Records whether `DP-1` exposes DRM HDR10 connector properties (`Colorspace` +
+    /// `HDR_OUTPUT_METADATA`), notifying `wp_color_management_v1` clients on transitions.
+    pub(crate) fn set_dp1_hdr_capable(&mut self, capable: bool) {
+        if self.dp1_hdr_capable == capable {
+            return;
+        }
+        self.dp1_hdr_capable = capable;
+        if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
+            self.protocols
+                .color_management
+                .notify_output_image_description_changed(primary_id);
+        }
+        self.protocols
+            .color_management
+            .notify_all_surface_feedback_changed();
+        let hdr = self.effective_hdr_state();
+        self.emit_ipc_event(&IpcEvent::HdrStateChanged { hdr });
+    }
+
+    /// Updates live `DP-1` hardware HDR10 active state and static metadata light levels,
+    /// broadcasting IPC & `wp_color_management_v1` surface-feedback notifications on changes.
+    pub(crate) fn set_dp1_hdr_active(
+        &mut self,
+        active: bool,
+        max_cll: Option<u16>,
+        max_fall: Option<u16>,
+    ) {
+        let active_changed = self.dp1_hdr_active != active;
+        let meta_changed =
+            self.dp1_hdr_active_max_cll != max_cll || self.dp1_hdr_active_max_fall != max_fall;
+        if !active_changed && !meta_changed {
+            return;
+        }
+        self.dp1_hdr_active = active;
+        self.dp1_hdr_active_max_cll = if active { max_cll } else { None };
+        self.dp1_hdr_active_max_fall = if active { max_fall } else { None };
+
+        if active_changed
+            && let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary)
+        {
+            let mut tel = self
+                .output_telemetry
+                .get(primary_id)
+                .copied()
+                .unwrap_or_default();
+            tel.hdr_active = active;
+            self.output_telemetry.insert(primary_id, tel);
+            if let Some(record) = self.core.topology.get(primary_id) {
+                let output = OutputSnapshot::from_record(primary_id, record)
+                    .with_telemetry(tel.direct_scanout_active, tel.vrr_active)
+                    .with_hdr_active(tel.hdr_active);
+                self.emit_ipc_event(&IpcEvent::OutputTelemetryChanged { output });
+            }
+        }
+
+        let hdr = self.effective_hdr_state();
+        self.emit_ipc_event(&IpcEvent::HdrStateChanged { hdr });
+    }
+
+    /// Returns `true` when `output_id` is `DP-1` and currently scanning out native HDR10 PQ.
+    #[must_use]
+    pub(crate) fn output_is_hdr10_active(&self, output_id: OutputId) -> bool {
+        self.dp1_hdr_active
+            && self
+                .core
+                .topology
+                .get(output_id)
+                .is_some_and(|record| record.spec.role == MonitorRole::Primary)
     }
 
     /// Returns `true` when `window_id` uses `gwm`'s Obsidian server-side decorations.
@@ -1545,6 +1641,9 @@ impl CompositorState {
         }
         if !start_minimized {
             self.mark_output_dirty(output_id);
+            if matches!(effective_mode, WindowMode::Fullscreen { .. }) {
+                self.notify_window_color_feedback_changed(window_id);
+            }
         }
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
@@ -1656,6 +1755,18 @@ impl CompositorState {
             .and_then(|(id, _)| self.output_telemetry.get(id))
             .is_some_and(|t| t.vrr_active);
         VrrState::from_config(&self.config.vrr, dp1_vrr_active)
+    }
+
+    /// Builds a live [`HdrState`] snapshot combining `[hdr]` policy and `DP-1` hardware HDR10 status.
+    #[must_use]
+    pub(crate) fn effective_hdr_state(&self) -> HdrState {
+        HdrState::from_config(
+            &self.config.hdr,
+            self.dp1_hdr_capable,
+            self.dp1_hdr_active,
+            self.dp1_hdr_active_max_cll,
+            self.dp1_hdr_active_max_fall,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1951,10 +2062,18 @@ impl CompositorState {
             return;
         }
         if was_minimized {
+            let is_fullscreen = self
+                .core
+                .windows
+                .get(window_id)
+                .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }));
             if let Some(record) = self.core.windows.get_mut(window_id) {
                 record.minimized = false;
             }
             self.sync_window_to_space(window_id);
+            if is_fullscreen {
+                self.notify_window_color_feedback_changed(window_id);
+            }
             if let Some(snap) = self.window_snapshot(window_id) {
                 self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
             }
@@ -2032,9 +2151,17 @@ impl CompositorState {
             return true;
         }
 
+        let was_fullscreen = self
+            .core
+            .windows
+            .get(window_id)
+            .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }));
         self.mark_window_outputs_dirty(window_id);
         if let Some(record) = self.core.windows.get_mut(window_id) {
             record.minimized = true;
+        }
+        if was_fullscreen {
+            self.notify_window_color_feedback_changed(window_id);
         }
         if self
             .hovered_ssd_button
@@ -2552,6 +2679,9 @@ impl CompositorState {
             };
         }
         self.sync_window_to_space(window_id);
+        if matches!(current_mode, WindowMode::Fullscreen { .. }) {
+            self.notify_window_color_feedback_changed(window_id);
+        }
         self.record_window_memory(window_id);
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
@@ -2560,7 +2690,12 @@ impl CompositorState {
 
     /// Explicitly sets maximized state in response to `xdg_toplevel` requests.
     pub(crate) fn set_maximized(&mut self, window_id: WindowId, maximized: bool) {
-        let Some(output_id) = self.core.windows.get(window_id).map(|r| r.output) else {
+        let Some((output_id, was_fullscreen)) = self
+            .core
+            .windows
+            .get(window_id)
+            .map(|r| (r.output, matches!(r.mode, WindowMode::Fullscreen { .. })))
+        else {
             return;
         };
         let usable = self
@@ -2581,9 +2716,25 @@ impl CompositorState {
             };
         }
         self.sync_window_to_space(window_id);
+        if was_fullscreen {
+            self.notify_window_color_feedback_changed(window_id);
+        }
         self.record_window_memory(window_id);
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+        }
+    }
+
+    /// Notifies `wp_color_management_surface_feedback_v1` objects in `window_id`'s surface tree
+    /// that their preferred image description may have changed (e.g. entering/exiting fullscreen
+    /// on `DP-1` or moving a fullscreen window between outputs).
+    pub(crate) fn notify_window_color_feedback_changed(&mut self, window_id: WindowId) {
+        if let Some(win) = self.desktop.windows.get(window_id)
+            && let Some(root) = xwayland::window_wl_surface(win)
+        {
+            self.protocols
+                .color_management
+                .notify_surface_tree_feedback_changed(&root);
         }
     }
 
@@ -2635,6 +2786,7 @@ impl CompositorState {
             };
         }
         self.sync_window_to_space(window_id);
+        self.notify_window_color_feedback_changed(window_id);
         if !fullscreen {
             self.record_window_memory(window_id);
         }
@@ -2669,11 +2821,15 @@ impl CompositorState {
                 window_id.to_raw()
             )));
         };
+        let was_fullscreen = matches!(record.mode, WindowMode::Fullscreen { .. });
         record.mode = match preset {
             SnapPreset::Maximize => WindowMode::Maximized,
             other => WindowMode::Snapped(other),
         };
         self.sync_window_to_space(window_id);
+        if was_fullscreen {
+            self.notify_window_color_feedback_changed(window_id);
+        }
         self.record_window_memory(window_id);
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
@@ -2728,6 +2884,14 @@ impl CompositorState {
         self.mark_output_dirty(current_output);
         self.mark_output_dirty(target_output);
         self.sync_window_to_space(window_id);
+        if self
+            .core
+            .windows
+            .get(window_id)
+            .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }))
+        {
+            self.notify_window_color_feedback_changed(window_id);
+        }
         self.record_window_memory(window_id);
         if let Some(snap) = self.window_snapshot(window_id) {
             self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
@@ -2777,6 +2941,14 @@ impl CompositorState {
         let window_ids: Vec<WindowId> = self.core.windows.iter().map(|(id, _)| id).collect();
         for &window_id in &window_ids {
             self.sync_window_to_space(window_id);
+            if self
+                .core
+                .windows
+                .get(window_id)
+                .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }))
+            {
+                self.notify_window_color_feedback_changed(window_id);
+            }
             self.record_window_memory(window_id);
         }
         self.mark_all_outputs_dirty();
@@ -2866,6 +3038,7 @@ impl CompositorState {
         );
         let shaders_changed = self.shader_state != next_shaders;
         let vrr_changed = self.config.vrr != reloaded.vrr;
+        let hdr_changed = self.config.hdr != reloaded.hdr;
         self.config = reloaded;
         self.shader_state = next_shaders;
         self.config_generation = self.config_generation.wrapping_add(1);
@@ -2885,6 +3058,19 @@ impl CompositorState {
         if vrr_changed {
             let vrr = self.effective_vrr_state();
             self.emit_ipc_event(&IpcEvent::VrrStateChanged { vrr });
+        }
+        if hdr_changed {
+            self.hdr_render_generation = self.hdr_render_generation.wrapping_add(1);
+            if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
+                self.protocols
+                    .color_management
+                    .notify_output_image_description_changed(primary_id);
+            }
+            self.protocols
+                .color_management
+                .notify_all_surface_feedback_changed();
+            let hdr = self.effective_hdr_state();
+            self.emit_ipc_event(&IpcEvent::HdrStateChanged { hdr });
         }
         info!(path = %self.config_path.display(), "reloaded gwm configuration live");
         Ok(())
@@ -3017,6 +3203,7 @@ impl CompositorState {
                 let telemetry = self.output_telemetry.get(id).copied().unwrap_or_default();
                 OutputSnapshot::from_record(id, record)
                     .with_telemetry(telemetry.direct_scanout_active, telemetry.vrr_active)
+                    .with_hdr_active(telemetry.hdr_active)
             })
             .collect()
     }
@@ -3060,6 +3247,7 @@ impl CompositorState {
                 .has_fullscreen_on_primary(&self.core.topology),
             shaders: self.effective_shader_state(),
             vrr_mode: self.config.vrr.mode,
+            hdr_mode: self.config.hdr.mode,
         }
     }
 
@@ -3139,6 +3327,13 @@ impl CompositorState {
                 false,
             ),
             IpcRequest::SetVrrMode { mode } => self.handle_ipc_set_vrr_mode(mode),
+            IpcRequest::GetHdrState => (
+                IpcResponse::HdrState {
+                    hdr: self.effective_hdr_state(),
+                },
+                false,
+            ),
+            IpcRequest::SetHdrState { patch } => self.handle_ipc_set_hdr_state(patch),
             IpcRequest::SetDpms { action, target } => {
                 self.request_dpms(action, target);
                 (IpcResponse::Ok, self.backend_kind == BackendKind::Udev)
@@ -3193,6 +3388,55 @@ impl CompositorState {
             (
                 IpcResponse::VrrState {
                     vrr: self.effective_vrr_state(),
+                },
+                false,
+            )
+        }
+    }
+
+    fn handle_ipc_set_hdr_state(&mut self, patch: HdrPatch) -> (IpcResponse, bool) {
+        let mut changed = false;
+        let mut output_desc_changed = false;
+        if let Some(mode) = patch.mode
+            && self.config.hdr.mode != mode
+        {
+            self.config.hdr.mode = mode;
+            changed = true;
+            output_desc_changed = true;
+        }
+        if let Some(nits) = patch.sdr_white_nits {
+            let clamped = nits.clamp(
+                gwm_core::MIN_HDR_SDR_WHITE_NITS,
+                gwm_core::MAX_HDR_SDR_WHITE_NITS,
+            );
+            if self.config.hdr.sdr_white_nits != clamped {
+                self.config.hdr.sdr_white_nits = clamped;
+                changed = true;
+                output_desc_changed = true;
+            }
+        }
+        if changed {
+            self.hdr_render_generation = self.hdr_render_generation.wrapping_add(1);
+            if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
+                self.mark_output_dirty(primary_id);
+                if output_desc_changed {
+                    self.protocols
+                        .color_management
+                        .notify_output_image_description_changed(primary_id);
+                }
+            }
+            if output_desc_changed {
+                self.protocols
+                    .color_management
+                    .notify_all_surface_feedback_changed();
+            }
+            let hdr = self.effective_hdr_state();
+            self.emit_ipc_event(&IpcEvent::HdrStateChanged { hdr });
+            (IpcResponse::HdrState { hdr }, true)
+        } else {
+            (
+                IpcResponse::HdrState {
+                    hdr: self.effective_hdr_state(),
                 },
                 false,
             )

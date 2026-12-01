@@ -3,6 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::color::{HdrMode, HdrPatch, HdrState};
 use crate::config::{ShaderConfig, VrrConfig, VrrMode};
 use crate::error::CoreError;
 use crate::geometry::{LogicalRect, NormalizedRect, SnapPreset};
@@ -93,6 +94,10 @@ pub struct OutputSnapshot {
     /// `true` when DRM Variable Refresh Rate (`VRR_ENABLED`) is currently active on this output.
     #[serde(default)]
     pub vrr_active: bool,
+    /// `true` when native hardware HDR10 (`Colorspace=BT2020_RGB` + `HDR_OUTPUT_METADATA`) is
+    /// currently active on this output.
+    #[serde(default)]
+    pub hdr_active: bool,
 }
 
 impl OutputSnapshot {
@@ -110,6 +115,7 @@ impl OutputSnapshot {
             presence: record.presence,
             direct_scanout_active: false,
             vrr_active: false,
+            hdr_active: false,
         }
     }
 
@@ -118,6 +124,13 @@ impl OutputSnapshot {
     pub const fn with_telemetry(mut self, direct_scanout_active: bool, vrr_active: bool) -> Self {
         self.direct_scanout_active = direct_scanout_active;
         self.vrr_active = vrr_active;
+        self
+    }
+
+    /// Attaches live DRM HDR10 telemetry flag to this [`OutputSnapshot`].
+    #[must_use]
+    pub const fn with_hdr_active(mut self, hdr_active: bool) -> Self {
+        self.hdr_active = hdr_active;
         self
     }
 }
@@ -380,6 +393,9 @@ pub struct StateSnapshot {
     /// Active `DP-1` VRR policy mode (`"games"`, `"fullscreen"`, or `"off"`).
     #[serde(default)]
     pub vrr_mode: VrrMode,
+    /// Active `DP-1` Auto-HDR10 policy mode (`"fullscreen"` or `"off"`).
+    #[serde(default)]
+    pub hdr_mode: HdrMode,
 }
 
 /// Client-to-compositor `NDJSON` request payload.
@@ -492,6 +508,14 @@ pub enum IpcRequest {
         /// New VRR activation policy.
         mode: VrrMode,
     },
+    /// Query current `DP-1` Fullscreen Auto-HDR10 policy & hardware state (`gwmctl hdr status`).
+    GetHdrState,
+    /// Partially update live `DP-1` Fullscreen Auto-HDR10 settings (`gwmctl hdr mode|sdr-white`).
+    SetHdrState {
+        /// Partial update fields flattened directly onto the JSON request object.
+        #[serde(flatten)]
+        patch: HdrPatch,
+    },
     /// Live-reload `config.toml` (`gwmctl reload`).
     ReloadConfig,
     /// Control display power state (`gwmctl dpms <off|on|toggle> [primary|secondary]`).
@@ -538,6 +562,11 @@ pub enum IpcResponse {
     VrrState {
         /// Current live `DP-1` VRR policy, allowlist, and hardware active status.
         vrr: VrrState,
+    },
+    /// Response to [`IpcRequest::GetHdrState`] and [`IpcRequest::SetHdrState`].
+    HdrState {
+        /// Current live `DP-1` Fullscreen Auto-HDR10 policy and hardware status.
+        hdr: HdrState,
     },
     /// Initial acknowledgement for [`IpcRequest::Subscribe`], carrying current state.
     ///
@@ -603,6 +632,11 @@ pub enum IpcEvent {
     VrrStateChanged {
         /// Updated live VRR state.
         vrr: VrrState,
+    },
+    /// `DP-1` Fullscreen Auto-HDR10 policy or hardware active state changed.
+    HdrStateChanged {
+        /// Updated live HDR10 state.
+        hdr: HdrState,
     },
     /// `config.toml` was reloaded live.
     ConfigReloaded,
@@ -902,6 +936,7 @@ mod tests {
                     has_fullscreen_on_primary: true,
                     shaders: ShaderState::default(),
                     vrr_mode: VrrMode::Games,
+                    hdr_mode: HdrMode::Fullscreen,
                 },
             },
             IpcResponse::Error {

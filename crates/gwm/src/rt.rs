@@ -270,6 +270,69 @@ fn lock_process_memory() -> io::Result<()> {
     }
 }
 
+/// RAII guard that temporarily drops the compositor thread from `SCHED_RR`/`SCHED_FIFO` back to
+/// `SCHED_OTHER` around DRM atomic commits where `nvidia-modeset` may call `nvkms_yield()`
+/// (`schedule()`), preventing RT priority inversion against `SCHED_OTHER` `nvidia-modeset`
+/// kernel worker threads on the same CCD.
+pub(crate) struct ScopedNormalPriority {
+    restore: Option<(libc::c_int, libc::sched_param)>,
+}
+
+impl Drop for ScopedNormalPriority {
+    fn drop(&mut self) {
+        if let Some((policy, param)) = self.restore.take() {
+            // SAFETY: Restores the exact scheduling policy and `sched_param` previously returned
+            // by `sched_getscheduler(0)` / `sched_getparam(0)` for the calling thread.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = libc::sched_setscheduler(0, policy, &raw const param);
+            }
+        }
+    }
+}
+
+/// Temporarily lowers the calling thread from realtime (`SCHED_RR`/`SCHED_FIFO`) to `SCHED_OTHER`
+/// until the returned [`ScopedNormalPriority`] guard is dropped. Safe no-op when already normal.
+#[must_use]
+pub(crate) fn temporarily_drop_rt_priority() -> ScopedNormalPriority {
+    // SAFETY: `sched_getscheduler(0)` and `sched_getparam(0, &mut param)` query the calling
+    // thread using stack-allocated `libc::sched_param`.
+    #[allow(unsafe_code)]
+    let current = unsafe {
+        let policy = libc::sched_getscheduler(0);
+        if policy < 0 {
+            None
+        } else {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            if libc::sched_getparam(0, &raw mut param) == 0 {
+                Some((policy, param))
+            } else {
+                None
+            }
+        }
+    };
+
+    let Some((policy, param)) = current else {
+        return ScopedNormalPriority { restore: None };
+    };
+    let base_policy = policy & !libc::SCHED_RESET_ON_FORK;
+    if base_policy != libc::SCHED_RR && base_policy != libc::SCHED_FIFO {
+        return ScopedNormalPriority { restore: None };
+    }
+
+    let normal_param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: Lowers calling thread to `SCHED_OTHER` with priority 0 using stack-allocated param.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_OTHER, &raw const normal_param) };
+    if rc == 0 {
+        ScopedNormalPriority {
+            restore: Some((policy | libc::SCHED_RESET_ON_FORK, param)),
+        }
+    } else {
+        ScopedNormalPriority { restore: None }
+    }
+}
+
 /// Applies configured Dual-CCD CPU pinning, `SCHED_RR`, and `mlockall` hardening for native
 /// `--udev` sessions (skipped cleanly in nested `--winit` dev sessions).
 ///
@@ -441,5 +504,12 @@ mod tests {
 
         assert_eq!(restored.0, original);
         assert_eq!(restored.1 & !libc::SCHED_RESET_ON_FORK, libc::SCHED_OTHER);
+    }
+
+    #[test]
+    fn scoped_normal_priority_is_noop_on_normal_thread() {
+        let guard = temporarily_drop_rt_priority();
+        assert!(guard.restore.is_none());
+        drop(guard);
     }
 }

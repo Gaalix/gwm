@@ -1,5 +1,6 @@
 //! Smithay `0.7` Wayland protocol handler implementations and delegate wiring.
 
+pub(crate) mod color_management;
 pub(crate) mod companion;
 pub(crate) mod data_control;
 pub(crate) mod decoration;
@@ -242,7 +243,11 @@ impl CompositorHandler for CompositorState {
         // XWayland managed and override-redirect surface bbox synchronization.
         let _ = xwayland::on_surface_commit(self, surface);
 
-        let visual_damage = impact.visual_damage || popup_configured;
+        // `wp_color_management_v1` image-description transitions require an immediate redraw &
+        // fullscreen HDR10 sync even when the client commits metadata without fresh pixel damage.
+        let color_changed = !sync_subsurface && color_management::take_tree_color_changed(surface);
+
+        let visual_damage = impact.visual_damage || popup_configured || color_changed;
         if visual_damage || impact.has_frame_callbacks {
             self.mark_surface_outputs(surface, visual_damage, impact.has_frame_callbacks);
         }

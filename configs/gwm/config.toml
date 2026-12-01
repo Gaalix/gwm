@@ -62,6 +62,16 @@ allow_app_ids = ["ferrite", "gamescope", "mpv"]
 # deny_app_ids = []             # optional exact/prefix exclusions overriding matches in "games" mode
 
 # ---------------------------------------------------------------------------
+# Fullscreen Auto-HDR10 (DP-1 WOLED — pure 10-bit SDR desktop, native HDR10
+# only when a fullscreen app attaches an HDR wp_color_management_v1 surface)
+# ---------------------------------------------------------------------------
+[hdr]
+mode = "fullscreen"             # "fullscreen" (default) or "off"
+sdr_white_nits = 203            # SDR UI/OSD reference white during HDR10 (80..400 cd/m^2)
+max_luminance_nits = 604        # LG UltraGear 27GS95QE EDID peak luminance (cd/m^2)
+max_fall_nits = 277             # LG UltraGear 27GS95QE EDID MaxFALL luminance (cd/m^2)
+
+# ---------------------------------------------------------------------------
 # Dual-CCD RT Runtime Hardening (Ryzen 9 7900X: CCD 1 compositor, CCD 0 games)
 # ---------------------------------------------------------------------------
 [runtime]

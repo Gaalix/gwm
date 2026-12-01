@@ -83,16 +83,23 @@ Singleton {
     }
 
     property bool _prefsLoaded: false
+    property bool _hasSavedEthPref: false
+    property bool _savedEthEnabled: true
+    property bool _ethPrefApplied: false
+    property int _ethApplyAttempts: 0
     property bool _hasSavedBtPref: false
     property bool _savedBtPowered: false
     property bool _btPrefApplied: false
+    property int _btApplyAttempts: 0
     property bool _hasSavedWifiPref: false
     property bool _savedWifiEnabled: false
     property bool _wifiPrefApplied: false
+    property int _wifiApplyAttempts: 0
     property bool _nmProbed: false
     property bool _btProbed: false
     property string _queuedStateJson: ""
     property bool _hasQueuedStateSave: false
+    readonly property int _maxPrefApplyAttempts: 6
 
     FileView {
         id: networkStateFile
@@ -264,6 +271,18 @@ Singleton {
         }
     }
 
+    // Retry timer for boot-time radio preference restoration if BlueZ / NetworkManager
+    // were still initializing on the first probe.
+    Timer {
+        id: prefRetryTimer
+        interval: 1500
+        repeat: false
+        onTriggered: {
+            root.refresh();
+            root._maybeApplySavedPrefs();
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Public Actions
     // -------------------------------------------------------------------------
@@ -292,12 +311,27 @@ Singleton {
             return;
         }
 
+        const target = !(ethernetConnected || ethernetState === "connecting");
+        _hasSavedEthPref = true;
+        _savedEthEnabled = target;
+        _ethPrefApplied = true;
+        _ethApplyAttempts = 0;
+        _persistNetworkState();
+        _applyEthernetEnabled(target);
+    }
+
+    function _applyEthernetEnabled(targetEnabled) {
+        if (ethActionProc.running || !ethernetAvailable || ethernetDevice.length === 0)
+            return;
+        if (ethernetState === "unmanaged")
+            return;
+
         lastError = "";
         ethernetBusy = true;
         const dev = ethernetDevice;
         const conn = ethernetConnection;
 
-        if (ethernetConnected || ethernetState === "connecting") {
+        if (!targetEnabled) {
             ethActionProc.command = ["nmcli", "device", "disconnect", dev];
         } else if (conn.length > 0) {
             ethActionProc.command = [
@@ -318,6 +352,10 @@ Singleton {
         try {
             const parsed = JSON.parse(text);
             if (parsed && typeof parsed === "object") {
+                if (typeof parsed.ethernet_enabled === "boolean") {
+                    _hasSavedEthPref = true;
+                    _savedEthEnabled = parsed.ethernet_enabled;
+                }
                 if (typeof parsed.bluetooth_powered === "boolean") {
                     _hasSavedBtPref = true;
                     _savedBtPowered = parsed.bluetooth_powered;
@@ -337,6 +375,9 @@ Singleton {
             bluetooth_powered: _hasSavedBtPref ? _savedBtPowered : bluetoothPowered,
             wifi_enabled: _hasSavedWifiPref ? _savedWifiEnabled : wifiEnabled
         };
+        if (_hasSavedEthPref) {
+            payload.ethernet_enabled = _savedEthEnabled;
+        }
         const json = JSON.stringify(payload, null, 2) + "\n";
         if (saveStateProc.running) {
             _queuedStateJson = json;
@@ -361,16 +402,82 @@ Singleton {
         if (!_prefsLoaded)
             return;
 
-        if (_btProbed && !_btPrefApplied && _hasSavedBtPref && bluetoothAvailable) {
-            _btPrefApplied = true;
-            if (bluetoothPowered !== _savedBtPowered && !btActionProc.running)
-                _applyBluetoothPowered(_savedBtPowered);
+        let needsRetry = false;
+
+        if (_btProbed && !_btPrefApplied && _hasSavedBtPref) {
+            // When target is OFF, also require rfkill soft-block so systemd-rfkill
+            // keeps Bluetooth powered down across reboots before BlueZ AutoEnable runs.
+            const btMatches = _savedBtPowered
+                ? (bluetoothPowered && !bluetoothSoftBlocked)
+                : (!bluetoothPowered && bluetoothSoftBlocked);
+
+            if (btMatches) {
+                _btPrefApplied = true;
+            } else if (!bluetoothAvailable && _btApplyAttempts < _maxPrefApplyAttempts) {
+                _btApplyAttempts += 1;
+                needsRetry = true;
+            } else if (bluetoothAvailable) {
+                if (btActionProc.running) {
+                    needsRetry = true;
+                } else if (_btApplyAttempts < _maxPrefApplyAttempts) {
+                    _btApplyAttempts += 1;
+                    _applyBluetoothPowered(_savedBtPowered);
+                    needsRetry = true;
+                } else {
+                    _btPrefApplied = true;
+                }
+            } else {
+                _btPrefApplied = true;
+            }
         }
 
-        if (_nmProbed && !_wifiPrefApplied && _hasSavedWifiPref && wifiAvailable) {
-            _wifiPrefApplied = true;
-            if (wifiEnabled !== _savedWifiEnabled && !wifiActionProc.running)
+        if (_nmProbed && !_wifiPrefApplied && _hasSavedWifiPref) {
+            if (!wifiAvailable) {
+                if (_wifiApplyAttempts < _maxPrefApplyAttempts) {
+                    _wifiApplyAttempts += 1;
+                    needsRetry = true;
+                } else {
+                    _wifiPrefApplied = true;
+                }
+            } else if (wifiEnabled === _savedWifiEnabled) {
+                _wifiPrefApplied = true;
+            } else if (wifiActionProc.running) {
+                needsRetry = true;
+            } else if (_wifiApplyAttempts < _maxPrefApplyAttempts) {
+                _wifiApplyAttempts += 1;
                 _applyWifiEnabled(_savedWifiEnabled);
+                needsRetry = true;
+            } else {
+                _wifiPrefApplied = true;
+            }
+        }
+
+        if (_nmProbed && !_ethPrefApplied && _hasSavedEthPref) {
+            const ethActive = ethernetConnected || ethernetState === "connecting";
+            if (!ethernetAvailable || ethernetState === "unmanaged") {
+                if (_ethApplyAttempts < _maxPrefApplyAttempts) {
+                    _ethApplyAttempts += 1;
+                    needsRetry = true;
+                } else {
+                    _ethPrefApplied = true;
+                }
+            } else if (ethActive === _savedEthEnabled) {
+                _ethPrefApplied = true;
+            } else if (ethActionProc.running) {
+                needsRetry = true;
+            } else if (_ethApplyAttempts < _maxPrefApplyAttempts) {
+                _ethApplyAttempts += 1;
+                _applyEthernetEnabled(_savedEthEnabled);
+                needsRetry = true;
+            } else {
+                _ethPrefApplied = true;
+            }
+        }
+
+        if (needsRetry) {
+            prefRetryTimer.restart();
+        } else {
+            prefRetryTimer.stop();
         }
     }
 
@@ -398,7 +505,18 @@ Singleton {
         lastError = "";
         bluetoothBusy = true;
         if (!targetPowered) {
-            btActionProc.command = ["bluetoothctl", "power", "off"];
+            // Power down via BlueZ and soft-block via rfkill so systemd-rfkill persists
+            // the off state across reboots (preventing BlueZ AutoEnable=true from
+            // turning the adapter back on before Quickshell starts).
+            btActionProc.command = [
+                "sh", "-c",
+                "bluetoothctl power off >/dev/null 2>&1 || true; "
+                + "rfkill block bluetooth 2>/dev/null || true; "
+                + "show=\"$(bluetoothctl show 2>/dev/null || true)\"; "
+                + "if printf '%s\\n' \"$show\" | grep -q 'Powered: yes'; then "
+                + "  bluetoothctl power off; "
+                + "fi"
+            ];
         } else {
             // Unblock rfkill first; wait cleanly through BlueZ's off-enabling transition
             // so we never hit org.bluez.Error.Busy or leave stale errors.
@@ -430,6 +548,7 @@ Singleton {
         _hasSavedWifiPref = true;
         _savedWifiEnabled = target;
         _wifiPrefApplied = true;
+        _wifiApplyAttempts = 0;
         _persistNetworkState();
         _applyWifiEnabled(target);
     }
@@ -472,6 +591,7 @@ Singleton {
         _hasSavedBtPref = true;
         _savedBtPowered = target;
         _btPrefApplied = true;
+        _btApplyAttempts = 0;
         _persistNetworkState();
         _applyBluetoothPowered(target);
     }

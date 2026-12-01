@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gwm_core::{ShaderPatch, ShaderState, WindowMemoryStore};
+use gwm_core::{ShaderPatch, ShaderState, VrrMode, WindowMemoryStore};
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::error::CompositorError;
@@ -129,6 +130,80 @@ pub(crate) fn write_shader_state_atomic(
         ips_sharpen = state.ips_sharpen,
         oled_idle_dim = state.oled_idle_dim,
         "atomically persisted shader state"
+    );
+    Ok(())
+}
+
+/// Resolves the persisted VRR mode file (`vrr_state[.dev].json`) beside `state_path`.
+#[must_use]
+pub(crate) fn resolve_vrr_state_path(state_path: &Path, dev_mode: bool) -> PathBuf {
+    let filename = if dev_mode {
+        "vrr_state.dev.json"
+    } else {
+        "vrr_state.json"
+    };
+    state_path.with_file_name(filename)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PersistedVrrState {
+    mode: VrrMode,
+}
+
+/// Loads persisted [`VrrMode`] from `path`, falling back cleanly to `default_mode`.
+#[must_use]
+pub(crate) fn load_vrr_mode(path: &Path, default_mode: VrrMode) -> VrrMode {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            debug!(
+                path = %path.display(),
+                "VRR state file does not exist yet; using config default"
+            );
+            return default_mode;
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to read VRR state file; using config default"
+            );
+            backup_corrupt_file(path);
+            return default_mode;
+        }
+    };
+
+    match serde_json::from_str::<PersistedVrrState>(&raw) {
+        Ok(persisted) => {
+            info!(
+                path = %path.display(),
+                mode = ?persisted.mode,
+                "loaded persisted VRR mode"
+            );
+            persisted.mode
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "corrupt VRR state file; backing up and using config default"
+            );
+            backup_corrupt_file(path);
+            default_mode
+        }
+    }
+}
+
+/// Atomically writes persistent [`VrrMode`] to `path`.
+pub(crate) fn write_vrr_mode_atomic(path: &Path, mode: VrrMode) -> Result<(), CompositorError> {
+    let persisted = PersistedVrrState { mode };
+    let payload = serde_json::to_string_pretty(&persisted)
+        .map_err(|err| CompositorError::Memory(format!("failed to serialize VRR state: {err}")))?;
+    write_payload_atomic(path, &payload, "vrr_state.json")?;
+    debug!(
+        path = %path.display(),
+        ?mode,
+        "atomically persisted VRR mode"
     );
     Ok(())
 }
@@ -565,6 +640,32 @@ mod tests {
         fs::write(&prod_path, "{ corrupt shader json").unwrap();
         let recovered = load_shader_state(&prod_path, defaults);
         assert_eq!(recovered, defaults);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vrr_mode_atomic_roundtrip_and_missing_or_corrupt_fallback() {
+        let dir = unique_temp_dir("vrr_state");
+        let memory_path = dir.join("window_memory.json");
+        let prod_path = resolve_vrr_state_path(&memory_path, false);
+        let dev_path = resolve_vrr_state_path(&memory_path, true);
+        assert_eq!(prod_path, dir.join("vrr_state.json"));
+        assert_eq!(dev_path, dir.join("vrr_state.dev.json"));
+
+        assert_eq!(load_vrr_mode(&prod_path, VrrMode::Games), VrrMode::Games);
+
+        write_vrr_mode_atomic(&prod_path, VrrMode::Off).unwrap();
+        assert_eq!(load_vrr_mode(&prod_path, VrrMode::Games), VrrMode::Off);
+
+        write_vrr_mode_atomic(&prod_path, VrrMode::Fullscreen).unwrap();
+        assert_eq!(
+            load_vrr_mode(&prod_path, VrrMode::Games),
+            VrrMode::Fullscreen
+        );
+
+        fs::write(&prod_path, "{ corrupt vrr json").unwrap();
+        assert_eq!(load_vrr_mode(&prod_path, VrrMode::Games), VrrMode::Games);
 
         let _ = fs::remove_dir_all(&dir);
     }

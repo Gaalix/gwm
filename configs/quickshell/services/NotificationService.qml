@@ -1,6 +1,7 @@
 pragma Singleton
 
 import Quickshell
+import Quickshell.Io
 import Quickshell.Services.Notifications
 import QtQuick
 
@@ -15,12 +16,52 @@ Singleton {
     property int timeTick: 0
     property var _pausedToasts: ({})
 
+    // Persistent DND & Muted Apps State ($XDG_STATE_HOME/gwm/notification_state.json)
+    readonly property string stateFilePath: {
+        const xdgState = Quickshell.env("XDG_STATE_HOME");
+        if (xdgState && xdgState.length > 0)
+            return xdgState + "/gwm/notification_state.json";
+        const home = Quickshell.env("HOME") || "/tmp";
+        return home + "/.local/state/gwm/notification_state.json";
+    }
+    property bool _prefsLoaded: false
+    property bool _userMutated: false
+    property string _queuedStateJson: ""
+    property bool _hasQueuedStateSave: false
+
     readonly property int totalCount: history.length
     readonly property var mutedAppList: Object.keys(mutedApps).filter(k => !!mutedApps[k]).sort()
 
     readonly property int maxHistory: 50
     readonly property int maxVisibleToasts: 4
     readonly property int unhoverGraceMs: 1500
+
+    FileView {
+        id: notifStateFile
+        path: root.stateFilePath
+        preload: true
+        printErrors: false
+        onLoaded: {
+            root._parseStoredState(notifStateFile.text());
+            root._prefsLoaded = true;
+        }
+        onLoadFailed: {
+            // Normal on first boot before user toggles DND or mutes an app.
+            root._prefsLoaded = true;
+        }
+    }
+
+    Process {
+        id: saveStateProc
+        onExited: {
+            if (root._hasQueuedStateSave) {
+                const nextJson = root._queuedStateJson;
+                root._queuedStateJson = "";
+                root._hasQueuedStateSave = false;
+                root._writeStateJson(nextJson);
+            }
+        }
+    }
 
     NotificationServer {
         id: server
@@ -179,20 +220,83 @@ Singleton {
             history = nextHistory;
     }
 
+    function _parseStoredState(raw) {
+        if (_userMutated)
+            return;
+        const text = (raw || "").trim();
+        if (text.length === 0)
+            return;
+        try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === "object") {
+                if (typeof parsed.dnd === "boolean") {
+                    dnd = parsed.dnd;
+                    if (dnd) {
+                        _pausedToasts = ({});
+                        activeToasts = [];
+                    }
+                }
+                if (Array.isArray(parsed.muted_apps)) {
+                    const nextMuted = ({});
+                    for (let i = 0; i < parsed.muted_apps.length; i++) {
+                        const name = String(parsed.muted_apps[i] || "").trim().toLowerCase();
+                        if (name.length > 0)
+                            nextMuted[name] = true;
+                    }
+                    mutedApps = nextMuted;
+                }
+            }
+        } catch (e) {
+            console.warn("[NotificationService] Failed to parse notification_state.json:", e);
+        }
+    }
+
+    function _persistState() {
+        const payload = {
+            dnd: !!dnd,
+            muted_apps: Object.keys(mutedApps).filter(k => !!mutedApps[k]).sort()
+        };
+        const json = JSON.stringify(payload, null, 2) + "\n";
+        if (saveStateProc.running) {
+            _queuedStateJson = json;
+            _hasQueuedStateSave = true;
+            return;
+        }
+        _writeStateJson(json);
+    }
+
+    function _writeStateJson(jsonStr) {
+        saveStateProc.command = [
+            "sh", "-c",
+            "dir=\"$(dirname -- \"$1\")\" && mkdir -p -- \"$dir\" && tmp=\"$1.tmp.$$\" && printf '%s' \"$2\" > \"$tmp\" && mv -f -- \"$tmp\" \"$1\"",
+            "gwm-save-notif-state",
+            root.stateFilePath,
+            jsonStr
+        ];
+        saveStateProc.running = true;
+    }
+
     function toggleDnd() {
+        _userMutated = true;
         dnd = !dnd;
         if (dnd) {
             _pausedToasts = ({});
             activeToasts = [];
         }
+        _persistState();
     }
 
     function setDnd(enabled) {
-        dnd = !!enabled;
+        const next = !!enabled;
+        if (dnd === next && _userMutated)
+            return;
+        _userMutated = true;
+        dnd = next;
         if (dnd) {
             _pausedToasts = ({});
             activeToasts = [];
         }
+        _persistState();
     }
 
     function markAllRead() {
@@ -237,21 +341,25 @@ Singleton {
     function muteApp(appName) {
         if (!appName)
             return;
+        _userMutated = true;
         const key = appName.toLowerCase();
         const copy = Object.assign({}, mutedApps);
         copy[key] = true;
         mutedApps = copy;
         activeToasts = activeToasts.filter(t => (t.appName || "").toLowerCase() !== key);
         _prunePausedToasts();
+        _persistState();
     }
 
     function unmuteApp(appName) {
         if (!appName)
             return;
+        _userMutated = true;
         const key = appName.toLowerCase();
         const copy = Object.assign({}, mutedApps);
         delete copy[key];
         mutedApps = copy;
+        _persistState();
     }
 
     function invokeAction(entry, action) {

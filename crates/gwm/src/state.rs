@@ -398,6 +398,8 @@ pub(crate) struct CompositorState {
     pub(crate) shader_state: ShaderState,
     /// Atomic persistence path for user-toggled shader state (`shader_state[.dev].json`).
     pub(crate) shader_state_path: PathBuf,
+    /// Atomic persistence path for user-selected VRR mode (`vrr_state[.dev].json`).
+    pub(crate) vrr_state_path: PathBuf,
     /// One-shot `app_id` matchers registered by `[[startup_apps]]` with `mode = "minimized"` so
     /// each launched app's first mapped toplevel starts cleanly minimized.
     pub(crate) pending_auto_minimize: Vec<String>,
@@ -435,10 +437,12 @@ impl CompositorState {
         socket_name: OsString,
         options: &RuntimeOptions,
     ) -> Result<Self, CompositorError> {
-        let (config, config_path) = config::load_config(options.config_path.as_deref())?;
+        let (mut config, config_path) = config::load_config(options.config_path.as_deref())?;
         let state_path =
             memory::resolve_state_path(options.state_file.as_deref(), options.dev_mode);
         let shader_state_path = memory::resolve_shader_state_path(&state_path, options.dev_mode);
+        let vrr_state_path = memory::resolve_vrr_state_path(&state_path, options.dev_mode);
+        config.vrr.mode = memory::load_vrr_mode(&vrr_state_path, config.vrr.mode);
         let memory_store = memory::load_memory_store(&state_path);
         let memory_writer = MemoryWriter::new(state_path)?;
 
@@ -509,6 +513,7 @@ impl CompositorState {
             last_titlebar_click: None,
             shader_state,
             shader_state_path,
+            vrr_state_path,
             pending_auto_minimize: Vec::new(),
             last_input_at: Instant::now(),
             output_telemetry: SecondaryMap::new(),
@@ -2853,7 +2858,8 @@ impl CompositorState {
 
     /// Reloads `config.toml` live; leaves existing configuration untouched on parse/IO error.
     pub(crate) fn reload_config(&mut self) -> Result<(), CompositorError> {
-        let reloaded = config::reload_config(&self.config_path)?;
+        let mut reloaded = config::reload_config(&self.config_path)?;
+        reloaded.vrr.mode = memory::load_vrr_mode(&self.vrr_state_path, reloaded.vrr.mode);
         let next_shaders = memory::load_shader_state(
             &self.shader_state_path,
             ShaderState::from_config(&reloaded.shaders),
@@ -3108,17 +3114,19 @@ impl CompositorState {
             IpcRequest::SetShaderState { patch } => {
                 let changed = self.shader_state.apply_patch(&patch);
                 let shaders = self.effective_shader_state();
-                if changed {
-                    if let Err(err) = memory::write_shader_state_atomic(
+                if (changed || !self.shader_state_path.exists())
+                    && let Err(err) = memory::write_shader_state_atomic(
                         &self.shader_state_path,
                         &self.shader_state,
-                    ) {
-                        warn!(
-                            path = %self.shader_state_path.display(),
-                            %err,
-                            "failed to persist shader state"
-                        );
-                    }
+                    )
+                {
+                    warn!(
+                        path = %self.shader_state_path.display(),
+                        %err,
+                        "failed to persist shader state"
+                    );
+                }
+                if changed {
                     self.mark_all_outputs_dirty();
                     self.emit_ipc_event(&IpcEvent::ShaderStateChanged { shaders });
                 }
@@ -3158,6 +3166,17 @@ impl CompositorState {
         let changed = self.config.vrr.mode != mode;
         if changed {
             self.config.vrr.mode = mode;
+        }
+        if (changed || !self.vrr_state_path.exists())
+            && let Err(err) = memory::write_vrr_mode_atomic(&self.vrr_state_path, mode)
+        {
+            warn!(
+                path = %self.vrr_state_path.display(),
+                %err,
+                "failed to persist VRR mode"
+            );
+        }
+        if changed {
             let changed_windows = self.refresh_all_vrr_eligibility();
             for window_id in changed_windows {
                 if let Some(snap) = self.window_snapshot(window_id) {

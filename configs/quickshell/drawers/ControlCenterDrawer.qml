@@ -29,13 +29,6 @@ PanelWindow {
         }
     }
 
-    TextMetrics {
-        id: micReadoutMetrics
-        font.family: Theme.fontMono
-        font.pixelSize: Theme.fontSizeXs
-        text: "Muted"
-    }
-
     Timer {
         id: focusTimer
         interval: 10
@@ -189,10 +182,11 @@ PanelWindow {
 
                         SectionHeader {
                             title: "Microphone"
-                            trailing: ""
+                            trailing: AudioService.sourceMuted ? "Muted" : (AudioService.sourceVolumePercent + "%")
+                            trailingColor: AudioService.sourceMuted ? Theme.danger : Theme.textSecondary
                         }
 
-                        // Microphone Volume Slider Row (Mute + Slider + Mono %)
+                        // Microphone Volume Slider Row (matches Master Output layout)
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: Theme.spacingSm
@@ -212,15 +206,6 @@ PanelWindow {
                                 muted: AudioService.sourceMuted
                                 onSeekValue: v => AudioService.setSourceVolume(v)
                                 onWheelStep: d => AudioService.adjustSourceVolume(d)
-                            }
-
-                            Text {
-                                Layout.preferredWidth: Math.max(46, Math.ceil(Math.max(micReadoutMetrics.width, micReadoutMetrics.advanceWidth)))
-                                horizontalAlignment: Text.AlignRight
-                                text: AudioService.sourceMuted ? "Muted" : (AudioService.sourceVolumePercent + "%")
-                                color: AudioService.sourceMuted ? Theme.danger : Theme.textSecondary
-                                font.family: Theme.fontMono
-                                font.pixelSize: Theme.fontSizeXs
                             }
                         }
 

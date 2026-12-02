@@ -177,6 +177,115 @@ PanelWindow {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 6
 
+            // Compact live dictation indicator (zero footprint when idle)
+            Rectangle {
+                id: dictationBadge
+                visible: DictationService.active
+                Layout.alignment: Qt.AlignVCenter
+                implicitHeight: 26
+                implicitWidth: dictationBadgeRow.implicitWidth + 14
+                radius: Theme.radiusXs
+
+                readonly property bool isRecording: DictationService.recording
+                readonly property color tone: isRecording ? Theme.danger : Theme.accent
+
+                color: isRecording
+                    ? (dictationMouse.containsPress
+                        ? Theme.dangerSoftPressed
+                        : (dictationMouse.containsMouse ? Theme.dangerSoftHover : Theme.dangerSoftOpaque))
+                    : (dictationMouse.containsPress
+                        ? Theme.accentSoftPressed
+                        : (dictationMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
+
+                border.width: Theme.borderWidth
+                border.color: Theme.withAlpha(tone, 0.45)
+
+                Behavior on color {
+                    ColorAnimation { duration: Theme.animFast }
+                }
+
+                Behavior on border.color {
+                    ColorAnimation { duration: Theme.animFast }
+                }
+
+                Row {
+                    id: dictationBadgeRow
+                    anchors.centerIn: parent
+                    spacing: 5
+
+                    Rectangle {
+                        id: barDictationDot
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 6
+                        height: 6
+                        radius: 3
+                        color: dictationBadge.tone
+                        opacity: 1.0
+
+                        SequentialAnimation {
+                            running: DictationService.active
+                            loops: Animation.Infinite
+
+                            onStopped: barDictationDot.opacity = 1.0
+
+                            NumberAnimation {
+                                target: barDictationDot
+                                property: "opacity"
+                                from: 1.0
+                                to: 0.35
+                                duration: 550
+                                easing.type: Easing.InOutSine
+                            }
+
+                            NumberAnimation {
+                                target: barDictationDot
+                                property: "opacity"
+                                from: 0.35
+                                to: 1.0
+                                duration: 550
+                                easing.type: Easing.InOutSine
+                            }
+                        }
+                    }
+
+                    Image {
+                        visible: dictationBadge.isRecording
+                        anchors.verticalCenter: parent.verticalCenter
+                        source: Theme.svgIcon("mic", Theme.danger)
+                        width: 12
+                        height: 12
+                        sourceSize: Qt.size(24, 24)
+                        smooth: true
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: dictationBadge.isRecording ? "REC" : "TRANSCRIBING"
+                        color: dictationBadge.tone
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.fontSizeXs
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                MouseArea {
+                    id: dictationMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+
+                    onClicked: mouse => {
+                        root.closeContextMenus();
+                        if (mouse.button === Qt.RightButton) {
+                            DictationService.cancelDictation();
+                        } else {
+                            DictationService.toggleDictation();
+                        }
+                    }
+                }
+            }
+
             SystemTrayStrip {
                 id: trayStrip
                 Layout.alignment: Qt.AlignVCenter
@@ -184,7 +293,7 @@ PanelWindow {
             }
 
             BarDivider {
-                visible: trayStrip.hasItems
+                visible: trayStrip.hasItems || dictationBadge.visible
             }
 
             // Flat JetBrains Mono Telemetry Readout (no box border)

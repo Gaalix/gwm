@@ -20,6 +20,12 @@ command = "1password --silent"
 mode = "tray"
 delay_ms = 1200
 
+[[startup_apps]]
+name = "hex"
+command = "hex start"
+mode = "tray"
+delay_ms = 1200
+
 [commands]
 terminal = "ghostty --config-file=/run/media/gal-borinc/Second/projects/gwm/configs/ghostty/config"
 
@@ -114,6 +120,17 @@ action = "spawn_terminal"
 modifiers = ["super"]
 key = "e"
 action = { spawn = "dolphin" }
+
+# Hex Voice Dictation
+[[keybindings]]
+modifiers = ["alt"]
+key = "Space"
+action = { spawn = "hex dictation toggle" }
+
+[[keybindings]]
+modifiers = ["alt", "shift"]
+key = "v"
+action = { spawn = "hex paste-last" }
 
 # Hold-Alt Window Switcher
 [[keybindings]]

@@ -7,3 +7,4 @@ singleton ClipboardService 1.0 ClipboardService.qml
 singleton NetworkService 1.0 NetworkService.qml
 singleton PinnedAppsService 1.0 PinnedAppsService.qml
 singleton BrightnessService 1.0 BrightnessService.qml
+singleton DictationService 1.0 DictationService.qml

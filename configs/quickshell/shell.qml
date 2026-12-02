@@ -327,6 +327,11 @@ ShellRoot {
         secondaryScreen: root.secondaryScreen
     }
 
+    DictationPill {
+        primaryScreen: root.primaryScreen
+        secondaryScreen: root.secondaryScreen
+    }
+
     PolkitDialog {
         screen: root.primaryScreen
     }

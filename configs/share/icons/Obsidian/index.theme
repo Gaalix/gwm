@@ -4,7 +4,7 @@ Comment=gwm Crisp Obsidian OLED window-control icon overrides
 Inherits=WhiteSur-dark,breeze-dark,hicolor
 Example=folder
 FollowsColorScheme=true
-Directories=actions/symbolic,actions/16,actions/22,actions/24,scalable/actions
+Directories=actions/symbolic,actions/16,actions/22,actions/24,scalable/actions,scalable/apps
 
 [actions/symbolic]
 Context=Actions
@@ -39,4 +39,11 @@ Context=Actions
 Size=16
 MinSize=8
 MaxSize=256
+Type=Scalable
+
+[scalable/apps]
+Context=Applications
+Size=16
+MinSize=8
+MaxSize=512
 Type=Scalable

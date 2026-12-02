@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Layouts
 
 import "../theme"
+import "../services"
 
 Item {
     id: root
@@ -26,6 +27,81 @@ Item {
     visible: hasItems
     implicitWidth: hasItems ? trayRow.implicitWidth : 0
     implicitHeight: 26
+
+    function _resolveFallbackAppIcon(itemId, itemTitle) {
+        const candidates = [itemId || "", itemTitle || ""];
+        for (let i = 0; i < candidates.length; i++) {
+            const cand = String(candidates[i]).trim();
+            if (cand.length === 0)
+                continue;
+            const entry = Theme.findDesktopEntry(cand);
+            if (entry && entry.icon && entry.icon.length > 0) {
+                const entryIcon = Theme.resolveIconSource(entry.icon);
+                if (entryIcon.length > 0)
+                    return entryIcon;
+            }
+            const direct = Theme.resolveIconSource(cand.toLowerCase());
+            if (direct.length > 0)
+                return direct;
+        }
+        return "";
+    }
+
+    // Prevent Quickshell's 2x2 magenta-and-black missing-texture checkerboard when an SNI
+    // sets IconName to a theme icon that QIcon::fromTheme cannot resolve (e.g., runtime-written
+    // icons not present when Qt6 initialized its icon cache).
+    function resolveTrayIcon(rawIcon, itemId, itemTitle) {
+        const raw = Theme.normalizeIconUrl(rawIcon || "");
+        if (raw.length === 0) {
+            return _resolveFallbackAppIcon(itemId, itemTitle);
+        }
+
+        if (raw.startsWith("image://icon/")) {
+            const qIdx = raw.indexOf("?");
+            if (qIdx !== -1 && raw.slice(qIdx).indexOf("path=") !== -1) {
+                // Custom IconThemePath supplied by the SNI item; let Quickshell load from it directly.
+                return raw;
+            }
+
+            const rawName = (qIdx !== -1
+                ? raw.slice("image://icon/".length, qIdx)
+                : raw.slice("image://icon/".length)).trim();
+            let iconName = rawName;
+            try {
+                iconName = decodeURIComponent(rawName);
+            } catch (e) {
+                iconName = rawName;
+            }
+
+            if (iconName.length > 0) {
+                const checked = Quickshell.iconPath(iconName, true);
+                if (checked && checked.length > 0) {
+                    return raw;
+                }
+                if (iconName.endsWith("-symbolic")) {
+                    const baseName = iconName.slice(0, -"-symbolic".length);
+                    if (baseName.length > 0) {
+                        const baseChecked = Quickshell.iconPath(baseName, true);
+                        if (baseChecked && baseChecked.length > 0) {
+                            return Theme.normalizeIconUrl(baseChecked);
+                        }
+                    }
+                }
+            }
+
+            return _resolveFallbackAppIcon(itemId, itemTitle);
+        }
+
+        if (raw.startsWith("file://") || raw.startsWith("image://") || raw.startsWith("qrc:") || raw.startsWith("data:")) {
+            return raw;
+        }
+
+        const resolved = Theme.resolveIconSource(raw);
+        if (resolved.length > 0) {
+            return resolved;
+        }
+        return _resolveFallbackAppIcon(itemId, itemTitle);
+    }
 
     function closeMenu() {
         menuOpen = false;
@@ -76,7 +152,14 @@ Item {
                 required property var modelData
 
                 readonly property bool isMenuOwner: root.menuOpen && root.activeMenuItem === modelData
+                readonly property bool isHexActive: DictationService.active && DictationService.isHexItem(modelData)
+                readonly property bool isHexRecording: isHexActive && DictationService.recording
                 readonly property string tipTitle: modelData.tooltipTitle || modelData.title || modelData.id || ""
+                readonly property string iconSrc: root.resolveTrayIcon(
+                    modelData.icon || "",
+                    modelData.id || "",
+                    modelData.title || ""
+                )
 
                 width: 26
                 height: 26
@@ -85,31 +168,88 @@ Item {
                     ? (iconArea.containsPress
                         ? Theme.accentSoftPressed
                         : (iconArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque))
-                    : (iconArea.containsPress
-                        ? Theme.bgPressed
-                        : (iconArea.containsMouse ? Theme.bgSurfaceHover : "transparent"))
+                    : (isHexActive
+                        ? (isHexRecording
+                            ? (iconArea.containsPress
+                                ? Theme.dangerSoftPressed
+                                : (iconArea.containsMouse ? Theme.dangerSoftHover : Theme.dangerSoftOpaque))
+                            : (iconArea.containsPress
+                                ? Theme.accentSoftPressed
+                                : (iconArea.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)))
+                        : (iconArea.containsPress
+                            ? Theme.bgPressed
+                            : (iconArea.containsMouse ? Theme.bgSurfaceHover : "transparent")))
+
+                border.width: isHexActive && !isMenuOwner ? Theme.borderWidth : 0
+                border.color: isHexRecording
+                    ? Theme.withAlpha(Theme.danger, 0.55)
+                    : Theme.withAlpha(Theme.accent, 0.55)
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
                 }
 
+                Behavior on border.color {
+                    ColorAnimation { duration: Theme.animFast }
+                }
+
                 IconImage {
                     id: trayImg
+                    visible: iconBtn.iconSrc.length > 0 && status !== Image.Error
                     anchors.centerIn: parent
                     implicitSize: 16
-                    source: modelData.icon || ""
+                    source: iconBtn.iconSrc
                     mipmap: true
                     asynchronous: true
                 }
 
                 Image {
-                    visible: trayImg.status !== Image.Ready && (!modelData.icon || modelData.icon.length === 0)
+                    visible: iconBtn.iconSrc.length === 0 || trayImg.status === Image.Error
                     anchors.centerIn: parent
                     source: Theme.svgIcon("apps", Theme.textSecondary)
                     width: 14
                     height: 14
                     sourceSize: Qt.size(28, 28)
                     smooth: true
+                }
+
+                Rectangle {
+                    id: hexActiveDot
+                    visible: iconBtn.isHexActive
+                    anchors.right: parent.right
+                    anchors.rightMargin: 3
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 3
+                    width: 5
+                    height: 5
+                    radius: 3
+                    color: iconBtn.isHexRecording ? Theme.danger : Theme.accent
+                    opacity: 1.0
+
+                    SequentialAnimation {
+                        running: iconBtn.isHexActive
+                        loops: Animation.Infinite
+
+                        onStopped: hexActiveDot.opacity = 1.0
+
+                        NumberAnimation {
+                            target: hexActiveDot
+                            property: "opacity"
+                            from: 1.0
+                            to: 0.35
+                            duration: 550
+                            easing.type: Easing.InOutSine
+                        }
+
+                        NumberAnimation {
+                            target: hexActiveDot
+                            property: "opacity"
+                            from: 0.35
+                            to: 1.0
+                            duration: 550
+                            easing.type: Easing.InOutSine
+                        }
+                    }
                 }
 
                 Component.onDestruction: {

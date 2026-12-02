@@ -222,20 +222,47 @@ Singleton {
         return null;
     }
 
+    function normalizeIconUrl(raw) {
+        if (!raw)
+            return "";
+        const s = String(raw).trim();
+        if (s.length === 0)
+            return "";
+        if (s.startsWith("/"))
+            return "file://" + s;
+        return s;
+    }
+
+    function resolveIconSource(raw) {
+        if (!raw)
+            return "";
+        const s = String(raw).trim();
+        if (s.length === 0)
+            return "";
+        if (s.startsWith("file://") || s.startsWith("image://") || s.startsWith("qrc:") || s.startsWith("data:"))
+            return s;
+        if (s.startsWith("/"))
+            return "file://" + s;
+        const resolved = Quickshell.iconPath(s, true);
+        if (resolved && resolved.length > 0)
+            return normalizeIconUrl(resolved);
+        return "";
+    }
+
     function resolveAppIcon(appId, fallbackIcon) {
         const entry = findDesktopEntry(appId);
         if (entry && entry.icon && entry.icon.length > 0) {
-            const resolved = Quickshell.iconPath(entry.icon, true);
-            if (resolved && resolved.length > 0)
+            const resolved = resolveIconSource(entry.icon);
+            if (resolved.length > 0)
                 return resolved;
         }
         if (appId && appId.length > 0) {
-            const directIcon = Quickshell.iconPath(appId.toLowerCase(), true);
-            if (directIcon && directIcon.length > 0)
+            const directIcon = resolveIconSource(appId.toLowerCase());
+            if (directIcon.length > 0)
                 return directIcon;
         }
         const fb = fallbackIcon && fallbackIcon.length > 0 ? fallbackIcon : "application-x-executable";
-        return Quickshell.iconPath(fb, true) || "";
+        return resolveIconSource(fb);
     }
 
     function resolveAppName(appId, fallbackTitle) {

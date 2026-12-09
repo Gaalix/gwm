@@ -5,11 +5,12 @@ Zero external dependencies (Python 3 stdlib + ctypes against libnvidia-ml.so.1,
 with nvidia-smi fallback for persistence/clocks/power limit).
 
 Profiles (defaults tuned for RTX 4070 Ti SUPER + Ryzen 9 7900X + open-back MMX 330 PRO):
-  - desktop (Silent Open-Back):
+  - desktop (Responsive & Quiet Desktop):
       * GPU: GPC V/F offset 0 MHz, Mem V/F offset 0 MHz, reset locked clocks,
              power limit 150 W (prevents transient spikes from breaking 0-RPM fan stop).
-      * CPU: all cores scaling_governor=powersave, EPP=balance_power,
-             scaling_min_freq=cpuinfo_min_freq (~415 MHz); aligns PPD to balanced.
+      * CPU: all cores scaling_governor=powersave, EPP=balance_performance,
+             scaling_min_freq=amd_pstate_lowest_nonlinear_freq (~3007 MHz; avoids
+             415 MHz ramp stutter on 240 Hz desktop + 8K mouse); aligns PPD to balanced.
   - game (Cool & Quiet Ada Undervolt + Per-CCD Performance):
       * GPU: persistence=1, GPC V/F offset +150 MHz, Mem V/F offset 0 MHz,
              locked clocks 210..2610 MHz, power limit 220 W.
@@ -87,8 +88,8 @@ class DesktopProfileConfig:
     gpu_mem_vf_offset_mhz: int = 0
     gpu_power_limit_w: int = 150
     cpu_governor: str = "powersave"
-    cpu_epp: str = "balance_power"
-    cpu_set_min_freq: bool = True
+    cpu_epp: str = "balance_performance"
+    cpu_set_min_freq: bool = False
     ppd_profile: str = "balanced"
 
 
@@ -105,7 +106,7 @@ class GameProfileConfig:
     cpu_ccd0_epp: str = "performance"
     cpu_ccd1_governor: str = "powersave"
     cpu_ccd1_epp: str = "balance_performance"
-    cpu_set_min_freq: bool = True
+    cpu_set_min_freq: bool = False
     ppd_profile: str = "balanced"
 
 
@@ -612,13 +613,20 @@ def get_ppd_profile() -> str | None:
     return None
 
 
-def set_ppd_profile(profile: str, dry_run: bool) -> str | None:
+def set_ppd_profile(
+    profile: str,
+    dry_run: bool,
+    *,
+    allow_unavailable: bool = False,
+) -> str | None:
     bin_path = shutil.which("powerprofilesctl")
     if not bin_path:
         return None
     cur = get_ppd_profile()
     if cur == profile:
         return f"ppd:already={profile}"
+    if cur is None and allow_unavailable:
+        return "ppd:skipped(unavailable)"
     if dry_run:
         return f"[dry-run] powerprofilesctl set {profile} (current={cur})"
     try:
@@ -631,9 +639,18 @@ def set_ppd_profile(profile: str, dry_run: bool) -> str | None:
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
+            if allow_unavailable and (
+                "(choose from )" in err
+                or "ServiceUnknown" in err
+                or "NameHasNoOwner" in err
+                or "NoReply" in err
+            ):
+                return "ppd:skipped(unavailable)"
             raise RuntimeError(f"powerprofilesctl set {profile} failed: {err}")
         return f"ppd:{cur}->{profile}"
     except (OSError, subprocess.SubprocessError) as exc:
+        if allow_unavailable:
+            return "ppd:skipped(unavailable)"
         raise RuntimeError(f"powerprofilesctl error: {exc}") from exc
 
 
@@ -700,7 +717,11 @@ def apply_cpu_group(
         return f"cpu[{label}]:none", warnings
 
     if dry_run:
-        min_note = ", scaling_min_freq=cpuinfo_min_freq" if set_min_freq else ""
+        min_note = (
+            ", scaling_min_freq=cpuinfo_min_freq"
+            if set_min_freq
+            else ", scaling_min_freq=lowest_nonlinear_freq"
+        )
         return (
             f"[dry-run] cpu[{label}={format_cpu_list(cpus)}]: "
             f"governor={governor}, epp={epp}{min_note}"
@@ -732,21 +753,25 @@ def apply_cpu_group(
                 except OSError as exc:
                     warnings.append(f"cpu{cid} epp={epp}: {exc}")
 
-        # 3. scaling_min_freq = cpuinfo_min_freq
+        # 3. scaling_min_freq: use cpuinfo_min_freq only when explicitly opted in,
+        # otherwise restore amd_pstate_lowest_nonlinear_freq (~3007 MHz on 7900X) so Zen 4
+        # stays out of the high-latency sub-nonlinear frequency cliff at 240 Hz + 8K mouse.
+        min_dst = base / "scaling_min_freq"
         if set_min_freq:
-            min_src = base / "cpuinfo_min_freq"
-            min_dst = base / "scaling_min_freq"
-            hw_min = _read_sysfs_text(min_src)
+            target_min = _read_sysfs_text(base / "cpuinfo_min_freq")
+        else:
+            target_min = _read_sysfs_text(base / "amd_pstate_lowest_nonlinear_freq")
+        if target_min:
             cur_min = _read_sysfs_text(min_dst)
-            if hw_min and cur_min != hw_min:
+            if cur_min != target_min:
                 try:
-                    _write_sysfs_text(min_dst, hw_min)
+                    _write_sysfs_text(min_dst, target_min)
                 except OSError as exc:
-                    warnings.append(f"cpu{cid} scaling_min_freq={hw_min}: {exc}")
+                    warnings.append(f"cpu{cid} scaling_min_freq={target_min}: {exc}")
 
         written += 1
 
-    min_note = ", min_freq=cpuinfo_min" if set_min_freq else ""
+    min_note = ", min_freq=cpuinfo_min" if set_min_freq else ", min_freq=lowest_nonlinear"
     return (
         f"cpu[{label}={format_cpu_list(cpus)} ({written} CPUs)]: "
         f"governor={governor}, epp={epp}{min_note}"
@@ -966,7 +991,11 @@ class PerfController:
             dc = self.cfg.desktop
             if dc.ppd_profile:
                 try:
-                    note = set_ppd_profile(dc.ppd_profile, dry_run=self.dry_run)
+                    note = set_ppd_profile(
+                        dc.ppd_profile,
+                        dry_run=self.dry_run,
+                        allow_unavailable=True,
+                    )
                     if note:
                         actions.append(note)
                 except Exception as exc:
@@ -990,6 +1019,141 @@ class PerfController:
                 + (f" | warnings={warnings}" if warnings else "")
             )
             return {"ok": len(warnings) == 0, "actions": actions, "warnings": warnings}
+
+    def reconcile_if_drifted(self) -> bool:
+        """Detect & heal external CPU EPP/min_freq or GPU PL drift (e.g., upower/PPD or suspend/resume).
+
+        Uses 2-4 tiny sysfs/NVML reads when clean; only writes if drift is detected.
+        """
+        if self.dry_run or self.active_profile is None:
+            return False
+
+        profile = self.active_profile
+        cpu_root = Path("/sys/devices/system/cpu")
+        cpu_drifted: list[str] = []
+        gpu_drifted: list[str] = []
+
+        def _check_cpu(cid: int, exp_gov: str, exp_epp: str, check_min: bool, label: str) -> None:
+            base = cpu_root / f"cpu{cid}" / "cpufreq"
+            if not base.is_dir():
+                return
+            gov = _read_sysfs_text(base / "scaling_governor")
+            epp = _read_sysfs_text(base / "energy_performance_preference")
+            if gov and gov != exp_gov:
+                cpu_drifted.append(f"{label}:gov={gov}!={exp_gov}")
+            if epp and epp != exp_epp:
+                cpu_drifted.append(f"{label}:epp={epp}!={exp_epp}")
+            if check_min:
+                exp_min = _read_sysfs_text(base / "cpuinfo_min_freq")
+            else:
+                exp_min = _read_sysfs_text(base / "amd_pstate_lowest_nonlinear_freq")
+            cur_min = _read_sysfs_text(base / "scaling_min_freq")
+            if exp_min and cur_min and cur_min != exp_min:
+                cpu_drifted.append(f"{label}:min_freq={cur_min}!={exp_min}")
+
+        if profile == "desktop":
+            dc = self.cfg.desktop
+            if self.topo["ccd0"]:
+                _check_cpu(
+                    self.topo["ccd0"][0],
+                    dc.cpu_governor,
+                    dc.cpu_epp,
+                    dc.cpu_set_min_freq,
+                    "ccd0",
+                )
+            if self.topo["ccd1"]:
+                _check_cpu(
+                    self.topo["ccd1"][0],
+                    dc.cpu_governor,
+                    dc.cpu_epp,
+                    dc.cpu_set_min_freq,
+                    "ccd1",
+                )
+            exp_pl = float(dc.gpu_power_limit_w)
+        elif profile == "game":
+            gc = self.cfg.game
+            if self.topo["ccd0"]:
+                _check_cpu(
+                    self.topo["ccd0"][0],
+                    gc.cpu_ccd0_governor,
+                    gc.cpu_ccd0_epp,
+                    gc.cpu_set_min_freq,
+                    "ccd0",
+                )
+            if self.topo["ccd1"]:
+                _check_cpu(
+                    self.topo["ccd1"][0],
+                    gc.cpu_ccd1_governor,
+                    gc.cpu_ccd1_epp,
+                    gc.cpu_set_min_freq,
+                    "ccd1",
+                )
+            exp_pl = float(gc.gpu_power_limit_w)
+        else:
+            return False
+
+        # Check GPU power limit (catches post-suspend/resume reset back to 285 W)
+        if self.nvml.available:
+            gpu_st = self.nvml.get_status()
+            cur_pl = gpu_st.get("power_limit_w")
+            min_mw, max_mw, _ = self.nvml.get_power_bounds_mw()
+            clamped_pl = _clamp(int(exp_pl * 1000), min_mw, max_mw) / 1000.0
+            if isinstance(cur_pl, (int, float)) and abs(cur_pl - clamped_pl) > 2.0:
+                gpu_drifted.append(f"gpu_pl={cur_pl:.1f}W!={clamped_pl:.1f}W")
+
+        if not cpu_drifted and not gpu_drifted:
+            return False
+
+        if gpu_drifted:
+            log(f"detected hardware drift in profile={profile} ({', '.join(gpu_drifted + cpu_drifted)}); re-applying profile")
+            self.apply_profile(profile)
+            return True
+
+        # CPU-only drift (e.g. upower/PPD reset): re-apply only CPU groups cleanly
+        with self._lock:
+            actions: list[str] = []
+            warnings: list[str] = []
+            if profile == "desktop":
+                dc = self.cfg.desktop
+                act, warns = apply_cpu_group(
+                    self.topo["all_cpus"],
+                    governor=dc.cpu_governor,
+                    epp=dc.cpu_epp,
+                    set_min_freq=dc.cpu_set_min_freq,
+                    dry_run=self.dry_run,
+                    label="all",
+                )
+                actions.append(act)
+                warnings.extend(warns)
+            elif profile == "game":
+                gc = self.cfg.game
+                act0, w0 = apply_cpu_group(
+                    self.topo["ccd0"],
+                    governor=gc.cpu_ccd0_governor,
+                    epp=gc.cpu_ccd0_epp,
+                    set_min_freq=gc.cpu_set_min_freq,
+                    dry_run=self.dry_run,
+                    label="ccd0",
+                )
+                actions.append(act0)
+                warnings.extend(w0)
+                if self.topo["ccd1"]:
+                    act1, w1 = apply_cpu_group(
+                        self.topo["ccd1"],
+                        governor=gc.cpu_ccd1_governor,
+                        epp=gc.cpu_ccd1_epp,
+                        set_min_freq=gc.cpu_set_min_freq,
+                        dry_run=self.dry_run,
+                        label="ccd1",
+                    )
+                    actions.append(act1)
+                    warnings.extend(w1)
+            log(
+                f"healed CPU drift in profile={profile} ({', '.join(cpu_drifted)}): "
+                + "; ".join(actions)
+                + (f" | warnings={warnings}" if warnings else "")
+            )
+        return True
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -1145,17 +1309,28 @@ class PerfDaemon:
             f"pid={os.getpid()}, dry_run={self.controller.dry_run})"
         )
 
+        reconcile_interval = 15.0
+        last_reconcile = time.monotonic()
+
         try:
             while not self._stop_event.is_set():
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
+                    now = time.monotonic()
+                    if (now - last_reconcile) >= reconcile_interval:
+                        last_reconcile = now
+                        try:
+                            self.controller.reconcile_if_drifted()
+                        except Exception as exc:
+                            log(f"warning: drift reconcile check failed: {exc}")
                     continue
                 except OSError:
                     if self._stop_event.is_set():
                         break
                     raise
                 self._handle_client(conn)
+                last_reconcile = time.monotonic()
         finally:
             try:
                 srv.close()

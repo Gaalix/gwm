@@ -24,6 +24,7 @@ fi
 DEPLOY_ROOT="/usr/local/share/gwm"
 DEPLOY_CONFIGS="${DEPLOY_ROOT}/configs"
 SECOND_MOUNTPOINT="/run/media/gal-borinc/Second"
+DEFAULT_DM_FILE="/etc/X11/default-display-manager"
 
 ACTION=""
 DRY_RUN=0
@@ -37,13 +38,18 @@ Actions:
                 deploy self-contained configs to /usr/local/share/gwm/configs,
                 install /usr/share/wayland-sessions/gwm.desktop and /etc/greetd/config.toml,
                 wire pam_gnome_keyring.so in /etc/pam.d/greetd, ensure /etc/fstab auto-mount
-                for /run/media/gal-borinc/Second (with nofail), disable gdm3, enable greetd.
+                for /run/media/gal-borinc/Second (with nofail), write /usr/sbin/greetd to
+                /etc/X11/default-display-manager, disable gdm3, enable greetd.
   --sync        Fast daily-dev update: install latest release gwm/gwmctl/gwm-session/gwm-game-run/
                 gwm-terminal/gwm-shell/gwm-audio-sync/gwm-audio-watcher/gwm-perf-helper/
                 gwm-xhci-irq-pin/gwm-system-tune, re-apply setcap
-                cap_sys_nice,cap_ipc_lock+ep, sync /usr/local/share/gwm/configs, and refresh
-                user PipeWire/WirePlumber audio symlinks (does NOT touch /etc/greetd, PAM, or /etc/fstab).
-  --rollback    Disable greetd and re-enable gdm3 (one-command return to GNOME/GDM).
+                cap_sys_nice,cap_ipc_lock+ep, sync /usr/local/share/gwm/configs, install real
+                copies of macOS-White cursor theme to /usr/share/icons and ~/.local/share/icons,
+                refresh user PipeWire/WirePlumber audio symlinks, disable legacy mako/waybar
+                user units, and ensure /etc/X11/default-display-manager points to greetd
+                (does NOT touch /etc/greetd, PAM, or /etc/fstab).
+  --rollback    Disable greetd, restore /etc/X11/default-display-manager to gdm3, and
+                re-enable gdm3 (one-command return to GNOME/GDM).
   --dry-run     Print every action without modifying the host system.
   -h, --help    Show this help message.
 
@@ -208,7 +214,152 @@ deploy_binaries_and_configs() {
     fi
   done
 
+  sync_cursor_theme "${tag}"
   sync_user_audio_configs "${tag}" "${audio_sync_src}"
+  disable_legacy_user_units "${tag}"
+}
+
+sync_cursor_theme() {
+  local tag="$1"
+  local cursor_src="${REPO_ROOT}/configs/share/icons/macOS-White"
+
+  if [[ ! -d "${cursor_src}" ]]; then
+    echo "[${tag}] warning: ${cursor_src} not found; skipping macOS-White cursor install." >&2
+    return 0
+  fi
+
+  # Install a real copy (never a symlink to /usr/local/share/gwm) to /usr/share/icons
+  # so sandboxed runtimes (SteamRT3 pressure-vessel, Flatpaks) can always resolve it.
+  echo "[${tag}] Installing real copy of macOS-White cursor theme -> /usr/share/icons/macOS-White..."
+  run_cmd install -d /usr/share/icons/macOS-White
+  if command -v rsync >/dev/null 2>&1; then
+    run_cmd rsync -a --delete "${cursor_src}/" /usr/share/icons/macOS-White/
+  else
+    run_cmd rm -rf /usr/share/icons/macOS-White
+    run_cmd cp -a "${cursor_src}" /usr/share/icons/macOS-White
+  fi
+  run_cmd chmod -R a+rX /usr/share/icons/macOS-White
+
+  local target_user=""
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      target_user="${SUDO_USER}"
+    else
+      echo "[${tag}] note: running as root without SUDO_USER; skipping per-user ~/.local/share/icons/macOS-White copy."
+      return 0
+    fi
+  else
+    target_user="$(id -un)"
+  fi
+
+  local target_home target_group
+  target_home="$(getent passwd "${target_user}" | cut -d: -f6)"
+  target_group="$(id -gn "${target_user}" 2>/dev/null || printf '%s' "${target_user}")"
+  if [[ -z "${target_home}" ]]; then
+    return 0
+  fi
+
+  local user_cursor_dst="${target_home}/.local/share/icons/macOS-White"
+  local user_default_xdg="${target_home}/.local/share/icons/default/index.theme"
+  local user_default_legacy="${target_home}/.icons/default/index.theme"
+
+  echo "[${tag}] Installing real copy of macOS-White cursor theme + default inheritance for '${target_user}'..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] sync real copy ${cursor_src}/ -> ${user_cursor_dst}/ (owner ${target_user}:${target_group})"
+    echo "[dry-run] write Inherits=macOS-White -> ${user_default_xdg} and ${user_default_legacy}"
+    return 0
+  fi
+
+  install -d -o "${target_user}" -g "${target_group}" \
+    "${target_home}/.local/share/icons" \
+    "${target_home}/.local/share/icons/default" \
+    "${target_home}/.icons/default"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "${cursor_src}/" "${user_cursor_dst}/"
+  else
+    rm -rf "${user_cursor_dst}"
+    cp -a "${cursor_src}" "${user_cursor_dst}"
+  fi
+  chown -R "${target_user}:${target_group}" "${user_cursor_dst}"
+  chmod -R a+rX "${user_cursor_dst}"
+
+  local theme_file
+  for theme_file in "${user_default_xdg}" "${user_default_legacy}"; do
+    cat <<'EOF' > "${theme_file}"
+[Icon Theme]
+Name=Default
+Comment=Default Cursor Theme
+Inherits=macOS-White
+EOF
+    chown "${target_user}:${target_group}" "${theme_file}"
+    chmod 644 "${theme_file}"
+  done
+}
+
+disable_legacy_user_units() {
+  local tag="$1"
+  local legacy_units=(mako.service waybar.service)
+
+  local target_user=""
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      target_user="${SUDO_USER}"
+    else
+      echo "[${tag}] note: running as root without SUDO_USER; run 'systemctl --user disable --now ${legacy_units[*]}' as your desktop user."
+      return 0
+    fi
+  else
+    target_user="$(id -un)"
+  fi
+
+  local target_home target_uid
+  target_home="$(getent passwd "${target_user}" | cut -d: -f6)"
+  target_uid="$(id -u "${target_user}")"
+  if [[ -z "${target_home}" || -z "${target_uid}" ]]; then
+    return 0
+  fi
+
+  local user_bus="/run/user/${target_uid}/bus"
+  echo "[${tag}] Disabling & masking legacy user units replaced by Quickshell (${legacy_units[*]}) for '${target_user}'..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] runuser -u ${target_user} -- env XDG_RUNTIME_DIR=/run/user/${target_uid} DBUS_SESSION_BUS_ADDRESS=unix:path=${user_bus} systemctl --user disable --now ${legacy_units[*]}"
+    echo "[dry-run] runuser -u ${target_user} -- env XDG_RUNTIME_DIR=/run/user/${target_uid} DBUS_SESSION_BUS_ADDRESS=unix:path=${user_bus} systemctl --user mask --now ${legacy_units[*]}"
+    echo "[dry-run] runuser -u ${target_user} -- env XDG_RUNTIME_DIR=/run/user/${target_uid} DBUS_SESSION_BUS_ADDRESS=unix:path=${user_bus} systemctl --user reset-failed ${legacy_units[*]}"
+    return 0
+  fi
+
+  if [[ ! -S "${user_bus}" ]]; then
+    echo "[${tag}] note: user D-Bus (${user_bus}) not active; skipping live mask of ${legacy_units[*]}."
+    return 0
+  fi
+
+  local runuser_bin=""
+  if command -v runuser >/dev/null 2>&1; then
+    runuser_bin="$(command -v runuser)"
+  elif [[ -x /usr/sbin/runuser ]]; then
+    runuser_bin="/usr/sbin/runuser"
+  fi
+
+  if [[ -n "${runuser_bin}" ]]; then
+    "${runuser_bin}" -u "${target_user}" -- env \
+      HOME="${target_home}" \
+      XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${user_bus}" \
+      systemctl --user disable --now "${legacy_units[@]}" >/dev/null 2>&1 || true
+    "${runuser_bin}" -u "${target_user}" -- env \
+      HOME="${target_home}" \
+      XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${user_bus}" \
+      systemctl --user mask --now "${legacy_units[@]}" >/dev/null 2>&1 || true
+    "${runuser_bin}" -u "${target_user}" -- env \
+      HOME="${target_home}" \
+      XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${user_bus}" \
+      systemctl --user reset-failed "${legacy_units[@]}" >/dev/null 2>&1 || true
+  else
+    su -s /bin/bash "${target_user}" -c \
+      "HOME='${target_home}' XDG_RUNTIME_DIR='/run/user/${target_uid}' DBUS_SESSION_BUS_ADDRESS='unix:path=${user_bus}' systemctl --user disable --now ${legacy_units[*]} >/dev/null 2>&1 || true; HOME='${target_home}' XDG_RUNTIME_DIR='/run/user/${target_uid}' DBUS_SESSION_BUS_ADDRESS='unix:path=${user_bus}' systemctl --user mask --now ${legacy_units[*]} >/dev/null 2>&1 || true; HOME='${target_home}' XDG_RUNTIME_DIR='/run/user/${target_uid}' DBUS_SESSION_BUS_ADDRESS='unix:path=${user_bus}' systemctl --user reset-failed ${legacy_units[*]} >/dev/null 2>&1 || true"
+  fi
 }
 
 sync_user_audio_configs() {
@@ -311,9 +462,36 @@ configure_second_drive_fstab() {
   fi
 }
 
+set_default_display_manager() {
+  local tag="$1"
+  local dm_path="$2"
+  local current=""
+  if [[ -f "${DEFAULT_DM_FILE}" ]]; then
+    current="$(cat "${DEFAULT_DM_FILE}" 2>/dev/null || true)"
+  fi
+  if [[ "${current}" == "${dm_path}" ]]; then
+    echo "[${tag}] ${DEFAULT_DM_FILE} already set to ${dm_path} (skipping)."
+    return 0
+  fi
+
+  echo "[${tag}] Setting ${DEFAULT_DM_FILE} -> ${dm_path} (prevents apt upgrades from hijacking display-manager.service)..."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] write '${dm_path}' -> ${DEFAULT_DM_FILE}"
+  else
+    install -d "$(dirname -- "${DEFAULT_DM_FILE}")"
+    printf '%s\n' "${dm_path}" > "${DEFAULT_DM_FILE}"
+    chmod 644 "${DEFAULT_DM_FILE}"
+  fi
+}
+
 do_sync() {
   require_root
   deploy_binaries_and_configs "sync"
+  if command -v greetd >/dev/null 2>&1; then
+    local greetd_bin
+    greetd_bin="$(command -v greetd)"
+    set_default_display_manager "sync" "${greetd_bin}"
+  fi
   echo ""
   echo "[sync] Done! Latest release binaries and self-contained configs synced to /usr/local/bin and ${DEPLOY_CONFIGS}."
 }
@@ -400,6 +578,10 @@ EOF
 
   configure_second_drive_fstab
 
+  local greetd_bin
+  greetd_bin="$(command -v greetd)"
+  set_default_display_manager "cutover" "${greetd_bin}"
+
   echo "[cutover] Switching display manager: disabling gdm3, enabling greetd..."
   run_cmd systemctl disable gdm3
   run_cmd systemctl enable --force greetd
@@ -412,6 +594,9 @@ EOF
 
 do_rollback() {
   require_root
+  local gdm_bin
+  gdm_bin="$(command -v gdm3 2>/dev/null || printf '%s' /usr/sbin/gdm3)"
+  set_default_display_manager "rollback" "${gdm_bin}"
   echo "[rollback] Disabling greetd and re-enabling gdm3..."
   run_cmd systemctl disable greetd || true
   run_cmd systemctl enable --force gdm3

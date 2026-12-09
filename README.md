@@ -147,7 +147,7 @@ gwm/
 │   ├── quickshell/                # Quickshell desktop (shell.qml, bar/, components/, drawers/, overlays/, services/, theme/)
 │   ├── scripts/                   # Session harnesses, greetd cutover, audio sync/watcher, game wrapper, shell supervisor
 │   ├── share/                     # Desktop entries, Obsidian icon/GTK/KDE theme assets, KIO service menus
-│   └── xdg-desktop-portal/        # Portal routing (wlr screencast/screenshot, gtk settings, gnome-keyring)
+│   └── xdg-desktop-portal/        # Portal routing (kde file picker, wlr screencast/screenshot, gtk settings, gnome-keyring)
 └── crates/
     ├── gwm-core/                  # Pure domain logic: topology, geometry, SSD layout, snap, switcher, memory, config, IPC
     ├── gwm/                       # Smithay 0.7 Wayland compositor binary (winit + udev backends, shaders, RT)

@@ -111,7 +111,7 @@ RUST_LOG_VALUE="${RUST_LOG:-info,gwm=debug}"
 CHILD_PATH="${BIN_DIR}:${REPO_ROOT}/configs/scripts:${PATH}"
 CHILD_XDG_CONFIG_DIRS="${REPO_ROOT}/configs/kde:${REPO_ROOT}/configs/gtk:${REPO_ROOT}/configs:${XDG_CONFIG_DIRS:-/etc/xdg}"
 CHILD_XDG_DATA_DIRS="${REPO_ROOT}/configs/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-CHILD_XCURSOR_PATH="${REPO_ROOT}/configs/share/icons:/usr/share/icons"
+CHILD_XCURSOR_PATH="${HOME}/.local/share/icons:${HOME}/.icons:${REPO_ROOT}/configs/share/icons:/usr/share/icons"
 
 {
   echo "========================================================================"

@@ -99,6 +99,8 @@ EXCLUDED_APP_IDS: frozenset[str] = frozenset(
         "com.obsproject.studio",
         "dolphin",
         "org.kde.dolphin",
+        "org.freedesktop.impl.portal.desktop.kde",
+        "xdg-desktop-portal-kde",
         "nautilus",
         "org.gnome.nautilus",
         "quickshell",
@@ -275,16 +277,38 @@ def is_pid_alive_and_not_zombie(pid: int) -> bool:
     return True
 
 
+def read_proc_stat_info(pid: int) -> tuple[str, str, str] | None:
+    """Return (state, comm, starttime) from /proc/<pid>/stat, or None if unreadable."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fp:
+            raw = fp.read()
+    except OSError:
+        return None
+    lparen = raw.find(b"(")
+    rparen = raw.rfind(b")")
+    if lparen == -1 or rparen <= lparen:
+        return None
+    comm = raw[lparen + 1 : rparen].decode("utf-8", errors="replace")
+    fields = raw[rparen + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    state = fields[0].decode("ascii", errors="ignore")
+    starttime = fields[19].decode("ascii", errors="ignore")
+    return state, comm, starttime
+
+
 def read_proc_comm(pid: int) -> str:
     try:
-        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as fp:
+            return fp.read().strip()
     except OSError:
         return ""
 
 
 def read_proc_cmdline(pid: int) -> list[str]:
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        with open(f"/proc/{pid}/cmdline", "rb") as fp:
+            raw = fp.read()
     except OSError:
         return []
     if not raw:
@@ -302,7 +326,8 @@ def read_proc_exe(pid: int) -> str:
 def read_proc_environ_keys(pid: int, wanted: set[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        with open(f"/proc/{pid}/environ", "rb") as fp:
+            raw = fp.read()
     except OSError:
         return found
     for entry in raw.split(b"\x00"):
@@ -478,128 +503,179 @@ def detect_from_gwm_windows(runtime_dir: Path) -> list[Detection]:
 # ---------------------------------------------------------------------------
 
 
-def detect_from_proc() -> list[Detection]:
+# Negative-match cache for /proc scanning: maps
+# pid -> (st_ino, st_ctime_ns, exe_link, stat_sig).
+# For normal user processes with a readable /proc/<pid>/exe symlink, a cache hit
+# requires only entry.stat() + os.readlink(exe) — avoiding /proc/<pid>/stat,
+# /proc/<pid>/cmdline, and /proc/<pid>/environ (mmap_lock / access_process_vm)
+# while invalidating immediately on PID reuse (st_ino/st_ctime_ns) or execve()
+# (exe_link). When exe_link is empty, stat_sig ("starttime:comm") is checked too.
+ProcNegCache = dict[int, tuple[int, int, str, str]]
+
+
+def detect_from_proc(neg_cache: ProcNegCache | None = None) -> list[Detection]:
     detections: list[Detection] = []
     my_uid = os.getuid()
     my_pid = os.getpid()
+    seen_pids: set[int] = set()
 
     try:
-        entries = list(os.scandir("/proc"))
+        proc_iter = os.scandir("/proc")
     except OSError:
         return detections
 
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid == my_pid:
-            continue
+    with proc_iter as entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
 
-        try:
-            st = entry.stat()
-        except OSError:
-            continue
-        if st.st_uid != my_uid:
-            continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if st.st_uid != my_uid:
+                continue
 
-        cmdline = read_proc_cmdline(pid)
-        if not cmdline:
-            continue
+            if neg_cache is not None:
+                seen_pids.add(pid)
 
-        arg0 = cmdline[0]
-        base0 = os.path.basename(arg0).lower()
+            exe_link = read_proc_exe(pid)
+            if exe_link:
+                cache_key: tuple[int, int, str, str] = (st.st_ino, st.st_ctime_ns, exe_link, "")
+                if neg_cache is not None and neg_cache.get(pid) == cache_key:
+                    continue
+            else:
+                stat_info = read_proc_stat_info(pid)
+                if stat_info is None:
+                    continue
+                state, comm, starttime = stat_info
+                if state in ("Z", "X", "x"):
+                    if neg_cache is not None:
+                        neg_cache.pop(pid, None)
+                    continue
+                cache_key = (st.st_ino, st.st_ctime_ns, "", f"{starttime}:{comm}")
+                if neg_cache is not None and neg_cache.get(pid) == cache_key:
+                    continue
 
-        # Skip zombies quickly if a match is found below
-        # 1. gamescope
-        if base0 == "gamescope":
-            if is_pid_alive_and_not_zombie(pid):
-                detections.append(Detection(source="proc-gamescope", detail=f"pid={pid} gamescope", pid=pid))
-            continue
+            if neg_cache is not None:
+                neg_cache.pop(pid, None)
 
-        # 2. Steam reaper: `reaper SteamLaunch AppId=<id> -- ...`
-        if base0 == "reaper" and "SteamLaunch" in cmdline:
-            app_id_arg = next((a for a in cmdline if a.startswith("AppId=")), None)
-            if app_id_arg and app_id_arg != "AppId=0" and has_live_child(pid):
-                detections.append(
-                    Detection(source="proc-steam-reaper", detail=f"pid={pid} {app_id_arg}", pid=pid)
-                )
-            continue
+            cmdline = read_proc_cmdline(pid)
+            if not cmdline:
+                continue
 
-        # 3. Wine / Proton game .exe
-        exe_link = read_proc_exe(pid)
-        exe_base = os.path.basename(exe_link).lower() if exe_link else ""
-        is_wine_proc = (
-            base0 in ("wine", "wine64", "wine-preloader", "wine64-preloader")
-            or exe_base in ("wine", "wine64", "wine-preloader", "wine64-preloader")
-            or bool(WINDOWS_EXE_RE.match(arg0))
-        )
-        if is_wine_proc:
-            # Check argv[0] first (Proton often sets argv[0] to C:\...\Game.exe),
-            # then scan remaining args for the launched .exe.
-            matched_exe: str | None = None
-            for arg in cmdline:
-                cand = extract_exe_basename(arg)
-                if cand is not None:
-                    matched_exe = cand
-                    break
-            if matched_exe and not is_excluded_exe(matched_exe) and is_pid_alive_and_not_zombie(pid):
-                detections.append(
-                    Detection(source="proc-wine", detail=f"pid={pid} {matched_exe}", pid=pid)
-                )
-            continue
+            arg0 = cmdline[0]
+            base0 = os.path.basename(arg0).lower()
 
-        # 4. Native / Heroic / Lutris game environment markers
-        if (
-            base0 in EXCLUDED_ENV_PROCS
-            or exe_base in EXCLUDED_ENV_PROCS
-            or base0.startswith(("pressure-vessel", "steam-runtime", "srt-", "xdg-", "gvfs"))
-        ):
-            continue
+            # Skip zombies quickly if a match is found below. Never negative-cache
+            # gamescope, Steam reaper, or Wine/Proton processes because their child
+            # processes or argv state can transition dynamically.
+            # 1. gamescope
+            if base0 == "gamescope":
+                if is_pid_alive_and_not_zombie(pid):
+                    detections.append(Detection(source="proc-gamescope", detail=f"pid={pid} gamescope", pid=pid))
+                continue
 
-        env_vars = read_proc_environ_keys(pid, {"SteamAppId", "HEROIC_APP_NAME", "LUTRIS_GAME_UUID"})
-        steam_app_id = env_vars.get("SteamAppId", "").strip()
-        if steam_app_id.isdigit() and steam_app_id != "0":
-            if is_pid_alive_and_not_zombie(pid):
+            # 2. Steam reaper: `reaper SteamLaunch AppId=<id> -- ...`
+            if base0 == "reaper" and "SteamLaunch" in cmdline:
+                app_id_arg = next((a for a in cmdline if a.startswith("AppId=")), None)
+                if app_id_arg and app_id_arg != "AppId=0" and has_live_child(pid):
+                    detections.append(
+                        Detection(source="proc-steam-reaper", detail=f"pid={pid} {app_id_arg}", pid=pid)
+                    )
+                continue
+
+            # 3. Wine / Proton game .exe
+            exe_base = os.path.basename(exe_link).lower() if exe_link else ""
+            is_wine_proc = (
+                base0 in ("wine", "wine64", "wine-preloader", "wine64-preloader")
+                or exe_base in ("wine", "wine64", "wine-preloader", "wine64-preloader")
+                or bool(WINDOWS_EXE_RE.match(arg0))
+            )
+            if is_wine_proc:
+                # Check argv[0] first (Proton often sets argv[0] to C:\...\Game.exe),
+                # then scan remaining args for the launched .exe.
+                matched_exe: str | None = None
+                for arg in cmdline:
+                    cand = extract_exe_basename(arg)
+                    if cand is not None:
+                        matched_exe = cand
+                        break
+                if matched_exe and not is_excluded_exe(matched_exe) and is_pid_alive_and_not_zombie(pid):
+                    detections.append(
+                        Detection(source="proc-wine", detail=f"pid={pid} {matched_exe}", pid=pid)
+                    )
+                continue
+
+            # 4. Native / Heroic / Lutris game environment markers
+            if (
+                base0 in EXCLUDED_ENV_PROCS
+                or exe_base in EXCLUDED_ENV_PROCS
+                or base0.startswith(("pressure-vessel", "steam-runtime", "srt-", "xdg-", "gvfs"))
+            ):
+                if neg_cache is not None and base0 != "reaper" and exe_base != "reaper":
+                    neg_cache[pid] = cache_key
+                continue
+
+            env_vars = read_proc_environ_keys(pid, {"SteamAppId", "HEROIC_APP_NAME", "LUTRIS_GAME_UUID"})
+            steam_app_id = env_vars.get("SteamAppId", "").strip()
+            if steam_app_id.isdigit() and steam_app_id != "0":
+                if is_pid_alive_and_not_zombie(pid):
+                    detections.append(
+                        Detection(
+                            source="proc-steam-env",
+                            detail=f"pid={pid} {base0} SteamAppId={steam_app_id}",
+                            pid=pid,
+                        )
+                    )
+                continue
+
+            heroic_app = env_vars.get("HEROIC_APP_NAME", "").strip()
+            if heroic_app and is_pid_alive_and_not_zombie(pid):
                 detections.append(
                     Detection(
-                        source="proc-steam-env",
-                        detail=f"pid={pid} {base0} SteamAppId={steam_app_id}",
+                        source="proc-heroic-env",
+                        detail=f"pid={pid} {base0} HEROIC_APP_NAME={heroic_app}",
                         pid=pid,
                     )
                 )
-            continue
+                continue
 
-        heroic_app = env_vars.get("HEROIC_APP_NAME", "").strip()
-        if heroic_app and is_pid_alive_and_not_zombie(pid):
-            detections.append(
-                Detection(
-                    source="proc-heroic-env",
-                    detail=f"pid={pid} {base0} HEROIC_APP_NAME={heroic_app}",
-                    pid=pid,
+            lutris_uuid = env_vars.get("LUTRIS_GAME_UUID", "").strip()
+            if lutris_uuid and is_pid_alive_and_not_zombie(pid):
+                detections.append(
+                    Detection(
+                        source="proc-lutris-env",
+                        detail=f"pid={pid} {base0} LUTRIS_GAME_UUID={lutris_uuid[:12]}",
+                        pid=pid,
+                    )
                 )
-            )
-            continue
+                continue
 
-        lutris_uuid = env_vars.get("LUTRIS_GAME_UUID", "").strip()
-        if lutris_uuid and is_pid_alive_and_not_zombie(pid):
-            detections.append(
-                Detection(
-                    source="proc-lutris-env",
-                    detail=f"pid={pid} {base0} LUTRIS_GAME_UUID={lutris_uuid[:12]}",
-                    pid=pid,
-                )
-            )
-            continue
+            if neg_cache is not None:
+                neg_cache[pid] = cache_key
+
+    if neg_cache is not None:
+        stale_pids = [p for p in neg_cache if p not in seen_pids]
+        for p in stale_pids:
+            del neg_cache[p]
 
     return detections
 
 
-def detect_active_games(runtime_dir: Path, prune: bool = True) -> list[Detection]:
+def detect_active_games(
+    runtime_dir: Path,
+    prune: bool = True,
+    proc_neg_cache: ProcNegCache | None = None,
+) -> list[Detection]:
     games_dir = runtime_dir / "gwm-games"
     detections: list[Detection] = []
     detections.extend(detect_from_registry(games_dir, prune=prune))
     detections.extend(detect_from_gwm_windows(runtime_dir))
-    detections.extend(detect_from_proc())
+    detections.extend(detect_from_proc(neg_cache=proc_neg_cache))
     return detections
 
 
@@ -795,6 +871,7 @@ class AudioWatcher:
         self.prev_sink: str | None = None
         self.idle_since: float | None = None
         self.last_detections: list[Detection] = []
+        self._proc_neg_cache: ProcNegCache = {}
         self._stop_event = threading.Event()
 
         # Recover cleanly if a prior watcher crashed while in game mode.
@@ -859,30 +936,32 @@ class AudioWatcher:
     def enter_game_mode(self, detections: list[Detection]) -> bool:
         objs = pw_dump_objects()
         game_sink_id = find_sink_id(GAME_SINK, objs)
-        if game_sink_id is None:
-            log(f"warning: target sink '{GAME_SINK}' not found in PipeWire; delaying switch")
-            return False
+        sink_note = "sink=unavailable (kept current)"
 
-        cur_sink = get_default_sink_name(objs)
-        if cur_sink and cur_sink != GAME_SINK:
-            self.prev_sink = cur_sink
-            self._write_prev_sink_file(cur_sink)
-        elif not self.prev_sink:
-            self.prev_sink = self._read_prev_sink_file() or FALLBACK_SINK
-            self._write_prev_sink_file(self.prev_sink)
+        if game_sink_id is not None:
+            cur_sink = get_default_sink_name(objs)
+            if cur_sink and cur_sink != GAME_SINK:
+                self.prev_sink = cur_sink
+                self._write_prev_sink_file(cur_sink)
+            elif not self.prev_sink:
+                self.prev_sink = self._read_prev_sink_file() or FALLBACK_SINK
+                self._write_prev_sink_file(self.prev_sink)
 
-        ok_sink = set_default_sink(game_sink_id, dry_run=self.dry_run)
+            if set_default_sink(game_sink_id, dry_run=self.dry_run):
+                sink_note = f"switched sink {self.prev_sink} -> {GAME_SINK} (id={game_sink_id})"
+            else:
+                sink_note = f"sink switch to {GAME_SINK} (id={game_sink_id}) failed"
+        else:
+            log(f"note: target sink '{GAME_SINK}' not found in PipeWire; still applying low-latency quantum + perf=game")
+
         ok_q = set_force_quantum(GAME_QUANTUM, dry_run=self.dry_run)
-        if not ok_sink:
-            return False
-
         ok_perf = notify_perf_helper("game", dry_run=self.dry_run)
         self.in_game_mode = True
         self.idle_since = None
         summary = ", ".join(f"{d.source}:{d.detail}" for d in detections[:3])
         log(
-            f"game active [{summary}]: switched sink {self.prev_sink} -> {GAME_SINK} "
-            f"(id={game_sink_id}), force-quantum={GAME_QUANTUM} (ok={ok_q}), "
+            f"game active [{summary}]: {sink_note}, "
+            f"force-quantum={GAME_QUANTUM} (ok={ok_q}), "
             f"perf=game (ok={ok_perf})"
         )
         return True
@@ -919,7 +998,11 @@ class AudioWatcher:
         if now is None:
             now = time.monotonic()
 
-        detections = detect_active_games(self.runtime_dir, prune=not self.dry_run)
+        detections = detect_active_games(
+            self.runtime_dir,
+            prune=not self.dry_run,
+            proc_neg_cache=self._proc_neg_cache,
+        )
         self.last_detections = detections
 
         if detections:

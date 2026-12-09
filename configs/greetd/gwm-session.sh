@@ -58,23 +58,38 @@ export QT_QPA_PLATFORMTHEME="qt6ct"
 export QT_QPA_PLATFORM="wayland;xcb"
 export XCURSOR_THEME="macOS-White"
 export XCURSOR_SIZE="24"
-export XCURSOR_PATH="${DATA_ROOT}/configs/share/icons:/usr/share/icons"
+export XCURSOR_PATH="${HOME}/.local/share/icons:${HOME}/.icons:${DATA_ROOT}/configs/share/icons:/usr/share/icons"
 export DCONF_PROFILE="${DATA_ROOT}/configs/dconf/profile"
 export ELECTRON_OZONE_PLATFORM_HINT="auto"
+# Raise NVIDIA OpenGL/Vulkan shader disk cache cap from 1 GiB default to 10 GiB
+# (prevents shader cache eviction & recompile stutter in heavy Steam/Proton titles).
+export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
+export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-10737418240}"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
 export PATH="/usr/local/bin:${DATA_ROOT}/configs/scripts:${REPO_ROOT}/target/release:${PATH}"
 export RUST_LOG="${RUST_LOG:-info,gwm=info}"
 
 # Pre-seed systemd/D-Bus activation env synchronously before exec'ing gwm so
-# xdg-desktop-portal(-gtk) inherits DCONF_PROFILE & XDG_CONFIG_DIRS with zero race,
-# and stop any stale portal daemons from a prior session so they re-activate cleanly.
+# xdg-desktop-portal(-gtk/-kde) inherits DCONF_PROFILE, Qt theme & XDG_CONFIG_DIRS
+# with zero race, and stop any stale portal daemons from a prior session so they
+# re-activate cleanly. Pass XDG_CURRENT_DESKTOP=gwm (without :GNOME) to systemd/D-Bus
+# so xdg-desktop-portal's multi-backend Settings lookup never matches gnome.portal's
+# UseIn=gnome, while session apps still inherit gwm:GNOME for Chromium/Electron keyring.
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
   dbus-update-activation-environment --systemd \
-    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS \
-    QT_QPA_PLATFORMTHEME XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH \
-    DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT >/dev/null 2>&1 || true
+    XDG_CURRENT_DESKTOP=gwm XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS \
+    QT_QPA_PLATFORMTHEME QT_QPA_PLATFORM XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH \
+    DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT \
+    __GL_SHADER_DISK_CACHE __GL_SHADER_DISK_CACHE_SIZE __GL_SHADER_DISK_CACHE_SKIP_CLEANUP >/dev/null 2>&1 || true
 fi
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr >/dev/null 2>&1 || true
+  systemctl --user stop xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr plasma-xdg-desktop-portal-kde >/dev/null 2>&1 || true
+fi
+
+# Rotate prior session log so session.log stays bounded across logins while
+# preserving the previous session in session.prev.log.
+if [[ -s "${LOG_FILE}" ]]; then
+  mv -f "${LOG_FILE}" "${STATE_DIR}/session.prev.log" 2>/dev/null || true
 fi
 
 cd "${HOME}"

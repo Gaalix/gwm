@@ -4,8 +4,13 @@
 # registers the game PID for gwm-audio-watcher, and routes audio to the MMX 330 PRO
 # Game profile when available.
 #
-# Steam Launch Options example:
-#   /run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-game-run.sh %command%
+# Steam Launch Options examples:
+#   gwm-game-run %command%
+#   PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 gwm-game-run %command%   (native Wayland HDR10)
+#
+# Note: Do NOT combine with `gamemoderun` — gwm-audio-watcher + gwm-perf-helper
+# automatically apply per-CCD Ryzen EPP, RTX 4070 Ti SUPER Ada undervolt, and
+# PipeWire 256-sample low-latency quantum without gamemoded clobbering CCD 1.
 
 set -euo pipefail
 
@@ -96,6 +101,21 @@ if [[ -z "${PIPEWIRE_NODE:-}" ]] && command -v pw-dump >/dev/null 2>&1; then
     export PIPEWIRE_NODE="${GAME_AUDIO_NODE}"
   fi
 fi
+
+# Enable kernel-native /dev/ntsync for Proton 10+ / GE-Proton when available
+# (lower Wine/Proton sync overhead and tighter 1% lows than fsync/esync).
+if [[ -r /dev/ntsync && -w /dev/ntsync ]]; then
+  export PROTON_ENABLE_NTSYNC="${PROTON_ENABLE_NTSYNC:-1}"
+fi
+
+# Raise NVIDIA shader disk cache cap from 1 GiB default to 10 GiB to prevent
+# shader eviction & recompile stutter in heavy DX12/Vulkan games.
+export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
+export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-10737418240}"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
+
+# Keep fullscreen SDL games open on DP-1 when interacting with secondary HDMI-A-1.
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS="${SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS:-0}"
 
 if command -v taskset >/dev/null 2>&1; then
   exec taskset -c "${CCD0_CPUS}" "$@"

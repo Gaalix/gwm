@@ -9,6 +9,8 @@
 window_memory*.json
 .vscode/
 .idea/
+__pycache__/
+*.py[cod]
 # Third-party downloaded cursor & icon themes (installed in-repo under configs/share/icons/)
 configs/share/icons/*/
 !configs/share/icons/Obsidian/

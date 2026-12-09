@@ -6,7 +6,7 @@
 # Export Wayland/XDG/Qt/cursor env to systemd & D-Bus first (fast non-blocking one-shot),
 # then start Quickshell first among daemons so StatusNotifierWatcher is registered before Electron/CEF apps.
 autostart = [
-  "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS QT_QPA_PLATFORMTHEME XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT",
+  "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP=gwm XDG_SESSION_TYPE XDG_CONFIG_DIRS XDG_DATA_DIRS QT_QPA_PLATFORMTHEME QT_QPA_PLATFORM XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH DCONF_PROFILE ELECTRON_OZONE_PLATFORM_HINT __GL_SHADER_DISK_CACHE __GL_SHADER_DISK_CACHE_SIZE __GL_SHADER_DISK_CACHE_SKIP_CLEANUP",
   "/run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-shell.sh",
   "/run/media/gal-borinc/Second/projects/gwm/configs/scripts/gwm-audio-watcher.py",
   "wl-paste --type text --watch cliphist store",
@@ -328,3 +328,10 @@ app_id = "firefox"
 output = "DP-1"
 mode = "maximized"
 remember = true
+
+# KDE / Dolphin-style portal file picker floats centered on whichever monitor is active
+[[window_rules]]
+app_id = "org.freedesktop.impl.portal.desktop.kde"
+mode = "floating"
+rect = { x_pct = 0.20, y_pct = 0.16, w_pct = 0.60, h_pct = 0.68 }
+remember = false

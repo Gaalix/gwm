@@ -114,7 +114,7 @@ export QT_QPA_PLATFORMTHEME="qt6ct"
 export QT_QPA_PLATFORM="wayland;xcb"
 export XCURSOR_THEME="macOS-White"
 export XCURSOR_SIZE="24"
-export XCURSOR_PATH="${REPO_ROOT}/configs/share/icons:/usr/share/icons"
+export XCURSOR_PATH="${HOME}/.local/share/icons:${HOME}/.icons:${REPO_ROOT}/configs/share/icons:/usr/share/icons"
 export DCONF_PROFILE="${REPO_ROOT}/configs/dconf/profile"
 export ELECTRON_OZONE_PLATFORM_HINT="auto"
 

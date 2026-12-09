@@ -31,7 +31,7 @@ gwm/
 │   ├── quickshell/                # Quickshell desktop (shell.qml, bar/, components/, drawers/, overlays/, services/, theme/)
 │   ├── scripts/                   # Session harnesses, greetd cutover, audio sync/watcher, game wrapper, shell supervisor
 │   ├── share/                     # Desktop entries, Obsidian icon/GTK/KDE themes, KIO service menus
-│   └── xdg-desktop-portal/        # Portal routing (wlr screencast/screenshot, gtk settings, gnome-keyring)
+│   └── xdg-desktop-portal/        # Portal routing (kde file picker, wlr screencast/screenshot, gtk settings, gnome-keyring)
 └── crates/
     ├── gwm-core/                  # Pure domain logic, layout/snap/switcher math, config/memory/IPC schemas
     ├── gwm/                       # Thin Smithay 0.7 compositor binary, rendering, shaders, RT, and backends
@@ -110,7 +110,7 @@ Both `configs/greetd/gwm-session.sh` and `configs/scripts/tty3-session.sh` scope
 
 - **GTK3 / GTK4:** 32px headerbars aligned to `SSD_TITLEBAR_HEIGHT`, with matching active (`#D0D0DC`) and backdrop (`#6E6E80`) titlebutton greys.
 - **Qt6 / KDE / Ghostty:** `qt6ct` (`obsidian.conf`), `kdeglobals` / `dolphinrc`, `Obsidian` icon overlay, and Ghostty `#000000` / `#0D0D10` GTK4 headerbar styling.
-- **Portals & dconf:** `configs/xdg-desktop-portal/gwm-portals.conf` routes ScreenCast and Screenshot to `wlr`, Settings to `gtk`, Secret to `gnome-keyring`, and disables GNOME-only portal interfaces; `configs/dconf/` enforces dark color-scheme, Obsidian GTK/icon themes, `macOS-White` cursor, and `:minimize,maximize,close` button layout.
+- **Portals & dconf:** `configs/xdg-desktop-portal/gwm-portals.conf` routes FileChooser to `kde` (Dolphin/KIO `KFileWidget`), ScreenCast and Screenshot to `wlr`, Settings to `gtk`, Secret to `gnome-keyring`, and disables GNOME-only portal interfaces; `configs/dconf/` enforces dark color-scheme, Obsidian GTK/icon themes, `macOS-White` cursor, and `:minimize,maximize,close` button layout.
 
 ### PipeWire / WirePlumber Audio Stack (`configs/audio/`)
 

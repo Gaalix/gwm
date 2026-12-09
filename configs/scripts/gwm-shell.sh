@@ -58,12 +58,65 @@ cleanup() {
 }
 trap cleanup TERM INT HUP
 
+# Probe a Unix domain socket with an actual connect() rather than `-S`, because a
+# crashed compositor can leave a stale socket inode behind on disk.
+socket_is_live() {
+  local sock_path="$1"
+  [[ -n "${sock_path}" && -S "${sock_path}" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${sock_path}" <<'PY' 2>/dev/null
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(0.5)
+try:
+    sock.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+PY
+    return $?
+  fi
+  return 0
+}
+
+wayland_socket_path() {
+  local display="${WAYLAND_DISPLAY:-}"
+  [[ -n "${display}" ]] || return 1
+  if [[ "${display}" == /* ]]; then
+    printf '%s\n' "${display}"
+  else
+    printf '%s/%s\n' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${display}"
+  fi
+}
+
+compositor_is_live() {
+  if [[ -n "${GWM_SOCKET:-}" ]] && ! socket_is_live "${GWM_SOCKET}"; then
+    return 1
+  fi
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    local wl_sock
+    wl_sock="$(wayland_socket_path)" || return 1
+    if ! socket_is_live "${wl_sock}"; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 BACKOFF=1
-log_msg "starting supervisor (shell=${SHELL_QML}, nofile=$(ulimit -Sn), socket=${GWM_SOCKET:-unset})"
+RAPID_EXITS=0
+MAX_RAPID_EXITS="${GWM_SHELL_MAX_RAPID_EXITS:-5}"
+RAPID_EXIT_THRESHOLD="${GWM_SHELL_RAPID_EXIT_SECS:-3}"
+QUICKSHELL_BIN="${GWM_QUICKSHELL_BIN:-quickshell}"
+
+log_msg "starting supervisor (shell=${SHELL_QML}, nofile=$(ulimit -Sn), socket=${GWM_SOCKET:-unset}, wayland=${WAYLAND_DISPLAY:-unset})"
 
 while true; do
-  if [[ -n "${GWM_SOCKET:-}" && ! -S "${GWM_SOCKET}" ]]; then
-    log_msg "GWM_SOCKET (${GWM_SOCKET}) no longer exists; stopping supervisor"
+  if [[ -n "${GWM_SOCKET:-}" ]] && ! compositor_is_live; then
+    log_msg "compositor socket is dead/unreachable (socket=${GWM_SOCKET}, wayland=${WAYLAND_DISPLAY:-unset}); stopping supervisor"
     break
   fi
 
@@ -73,7 +126,7 @@ while true; do
 
   start_ts="$(date +%s)"
   rc=0
-  quickshell -p "${SHELL_QML}" &
+  "${QUICKSHELL_BIN}" -p "${SHELL_QML}" &
   QS_PID=$!
   wait "${QS_PID}" || rc=$?
   QS_PID=""
@@ -87,17 +140,26 @@ while true; do
     exit "${rc}"
   fi
 
-  if [[ ! -S "${GWM_SOCKET}" ]]; then
-    log_msg "quickshell exited (rc=${rc}) after compositor shutdown; exiting"
+  if ! compositor_is_live; then
+    log_msg "quickshell exited (rc=${rc}) and compositor socket is no longer reachable; exiting"
     break
   fi
 
   elapsed="$(( $(date +%s) - start_ts ))"
   if [[ "${elapsed}" -ge 30 ]]; then
     BACKOFF=1
+    RAPID_EXITS=0
+  elif [[ "${elapsed}" -ge "${RAPID_EXIT_THRESHOLD}" ]]; then
+    RAPID_EXITS=0
+  else
+    RAPID_EXITS="$(( RAPID_EXITS + 1 ))"
+    if [[ "${RAPID_EXITS}" -ge "${MAX_RAPID_EXITS}" ]]; then
+      log_msg "quickshell exited rapidly ${RAPID_EXITS} consecutive times (last rc=${rc}, uptime=${elapsed}s); aborting supervisor to prevent crash loop"
+      break
+    fi
   fi
 
-  log_msg "quickshell exited unexpectedly (rc=${rc}, uptime=${elapsed}s); restarting in ${BACKOFF}s"
+  log_msg "quickshell exited unexpectedly (rc=${rc}, uptime=${elapsed}s, rapid_exits=${RAPID_EXITS}/${MAX_RAPID_EXITS}); restarting in ${BACKOFF}s"
 
   sleep "${BACKOFF}" &
   SLEEP_PID=$!

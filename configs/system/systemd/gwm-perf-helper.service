@@ -1,6 +1,6 @@
 [Unit]
 Description=gwm Wayland-native NVIDIA Ada undervolt + dynamic Ryzen per-CCD EPP helper
-After=multi-user.target nvidia-persistenced.service
+After=multi-user.target nvidia-persistenced.service power-profiles-daemon.service upower.service
 Wants=nvidia-persistenced.service
 
 [Service]

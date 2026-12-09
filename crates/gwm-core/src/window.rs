@@ -47,6 +47,9 @@ pub struct WindowRecord {
     pub is_dialog: bool,
     /// `true` when this window is currently minimized (hidden from rendering until restored).
     pub minimized: bool,
+    /// `true` when this window has requested user attention (e.g. via `xdg-activation-v1`
+    /// without focus-steal authorization or while an exclusive HUD is open).
+    pub urgent: bool,
 }
 
 impl WindowRecord {
@@ -159,6 +162,20 @@ impl WindowArena {
         self.focus_order.retain(|&w| w != id);
         self.focus_order.push(id);
         Ok(())
+    }
+
+    /// Updates `urgent` attention state for `id`.
+    ///
+    /// Returns `true` when `id` exists and its urgency flag actually changed.
+    pub fn set_urgent(&mut self, id: WindowId, urgent: bool) -> bool {
+        let Some(record) = self.windows.get_mut(id) else {
+            return false;
+        };
+        if record.urgent == urgent {
+            return false;
+        }
+        record.urgent = urgent;
+        true
     }
 
     /// Cycles focus forward through the MRU stack (`Alt+Tab`).
@@ -398,6 +415,7 @@ mod tests {
             floating_rect: r1,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(arena.focused(), Some(w1));
 
@@ -410,6 +428,7 @@ mod tests {
             floating_rect: r2,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(arena.focused(), Some(w2));
 
@@ -446,6 +465,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(arena.focus_next(), Some(w1));
         assert_eq!(arena.focus_prev(), Some(w1));
@@ -458,6 +478,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let w3 = arena.insert(WindowRecord {
             app_id: Some(String::from("c")),
@@ -467,6 +488,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         // Order: [w1, w2, w3] with w3 focused.
         assert_eq!(arena.focused(), Some(w3));
@@ -500,6 +522,7 @@ mod tests {
             floating_rect: floating,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         };
         assert_eq!(rec.effective_rect(usable, full, 1), floating);
 
@@ -544,6 +567,7 @@ mod tests {
             floating_rect: dp_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         // Maximized window on HDMI-A-1 with 10% inset floating bounds inside HDMI usable_bounds.
@@ -556,6 +580,7 @@ mod tests {
             floating_rect: hdmi_float,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         arena.swap_outputs(dp_id, hdmi_id, &topo).unwrap();
@@ -591,6 +616,7 @@ mod tests {
             floating_rect: hdmi_float,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         arena.move_to_output(fs_win, dp_id, &topo).unwrap();
         assert_eq!(
@@ -616,6 +642,7 @@ mod tests {
             floating_rect: dp_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         // Swap to HDMI-A-1 (960x540 at (1280, 90)): x = 1280 + 96 = 1376, y = 90 + 54 = 144.
@@ -649,6 +676,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         topo.set_presence(hdmi_id, OutputPresence::DpmsParked)
@@ -682,6 +710,7 @@ mod tests {
             floating_rect: oversized_hdmi,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         arena.move_to_output(win, dp_id, &topo).unwrap();
@@ -710,6 +739,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert!(!arena.has_fullscreen_on_primary(&topo));
 
@@ -724,6 +754,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert!(arena.has_fullscreen_on_output(hdmi_id));
         assert!(!arena.has_fullscreen_on_primary(&topo));
@@ -737,6 +768,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert!(arena.has_fullscreen_on_primary(&topo));
 
@@ -759,6 +791,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let w2 = arena.insert(WindowRecord {
             app_id: Some(String::from("game")),
@@ -768,6 +801,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         assert_eq!(arena.focused_visible(), Some(w2));
@@ -797,6 +831,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let game = arena.insert(WindowRecord {
             app_id: Some(String::from("steam_app_730")),
@@ -808,6 +843,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let hdmi_game = arena.insert(WindowRecord {
             app_id: Some(String::from("ferrite")),
@@ -817,6 +853,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         let games_cfg = VrrConfig::default();
@@ -869,5 +906,35 @@ mod tests {
                 vrr_eligible: false
             }
         );
+    }
+
+    #[test]
+    fn window_arena_set_urgent_tracks_and_deduplicates_attention_state() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let rect = LogicalRect::new(0, 0, 1280, 720);
+
+        let mut arena = WindowArena::new();
+        let win = arena.insert(WindowRecord {
+            app_id: Some(String::from("discord")),
+            title: Some(String::from("Discord")),
+            output: dp_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        });
+
+        assert!(!arena.get(win).unwrap().urgent);
+        assert!(arena.set_urgent(win, true));
+        assert!(arena.get(win).unwrap().urgent);
+        // Setting the same urgency value is a no-op and returns false.
+        assert!(!arena.set_urgent(win, true));
+        assert!(arena.set_urgent(win, false));
+        assert!(!arena.get(win).unwrap().urgent);
+        assert!(!arena.set_urgent(win, false));
+        // Unknown window returns false cleanly.
+        assert!(!arena.set_urgent(WindowId::from_raw(999_999), true));
     }
 }

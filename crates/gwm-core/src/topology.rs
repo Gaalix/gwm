@@ -22,6 +22,34 @@ pub struct MonitorSpec {
     pub refresh_mhz: u32,
 }
 
+/// Physical display metadata advertised via `wl_output.geometry` (millimeter dimensions,
+/// manufacturer/make, and model name).
+///
+/// Defaults to zero dimensions and `None` make/model so nested `winit` and headless tests
+/// fall back safely to `(0, 0)` / `"gwm"` / [`MonitorSpec::edid_id`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OutputPhysicalInfo {
+    /// Physical display width in millimeters (`0` when unknown).
+    pub width_mm: u32,
+    /// Physical display height in millimeters (`0` when unknown).
+    pub height_mm: u32,
+    /// Display manufacturer/make parsed from EDID (e.g. `"LG Electronics"`, `"AOC"`).
+    pub make: Option<String>,
+    /// Display model name parsed from EDID (e.g. `"27GS95QE"`, `"27B3HA2"`).
+    pub model: Option<String>,
+}
+
+impl OutputPhysicalInfo {
+    /// Returns `true` when no physical dimensions or make/model metadata are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.width_mm == 0
+            && self.height_mm == 0
+            && self.make.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.model.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
 /// Runtime output entry stored in [`Topology`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OutputRecord {
@@ -33,6 +61,9 @@ pub struct OutputRecord {
     pub usable_bounds: LogicalRect,
     /// Current power / connection presence state.
     pub presence: OutputPresence,
+    /// Physical display metadata discovered from DRM/EDID (if available).
+    #[serde(default)]
+    pub physical: OutputPhysicalInfo,
 }
 
 /// Result of mapping a proposed cursor move across [`Topology`].
@@ -117,6 +148,7 @@ impl Topology {
             spec,
             usable_bounds,
             presence: OutputPresence::Active,
+            physical: OutputPhysicalInfo::default(),
         });
     }
 
@@ -134,6 +166,7 @@ impl Topology {
             spec,
             usable_bounds,
             presence: OutputPresence::Active,
+            physical: OutputPhysicalInfo::default(),
         }))
     }
 
@@ -248,6 +281,17 @@ impl Topology {
     ) -> Result<(), CoreError> {
         let record = self.outputs.get_mut(id).ok_or(CoreError::UnknownOutput)?;
         record.presence = presence;
+        Ok(())
+    }
+
+    /// Updates an output's discovered physical display metadata (millimeter dimensions & make/model).
+    pub fn set_physical_info(
+        &mut self,
+        id: OutputId,
+        physical: OutputPhysicalInfo,
+    ) -> Result<(), CoreError> {
+        let record = self.outputs.get_mut(id).ok_or(CoreError::UnknownOutput)?;
+        record.physical = physical;
         Ok(())
     }
 

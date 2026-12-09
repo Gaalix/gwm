@@ -5,14 +5,17 @@
 //! - `zwp_primary_selection_v1` (`PrimarySelectionState` + `PrimarySelectionHandler`) — middle-click
 //!   paste, sharing `SelectionHandler` cleanly with `xwayland.rs` for X11↔Wayland bridging.
 //! - `zwp_idle_inhibit_v1` (`IdleInhibitManagerState` + `IdleInhibitHandler`) — tracks active
-//!   inhibiting surfaces so `backend/udev.rs`'s built-in idle DPMS timer pauses during video
-//!   playback or presentations.
-//! - `xdg_activation_v1` (`XdgActivationState` + `XdgActivationHandler`) — token-validated window
-//!   focus activation that respects exclusive layer HUDs and discards stale tokens.
+//!   inhibiting surfaces so `backend/udev.rs`'s built-in idle DPMS timer and `ext-idle-notify-v1`
+//!   pause during video playback or presentations.
+//! - `xdg_activation_v1` (`XdgActivationState` + `XdgActivationHandler`) — focus-steal-validated
+//!   window activation supporting pre-map `pending_toplevels`, exclusive HUD deferral, and
+//!   window urgency / attention state.
 
 use std::time::Duration;
 
 use smithay::desktop::layer_map_for_output;
+use smithay::input::Seat;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, SERIAL_COUNTER};
 use smithay::wayland::compositor;
@@ -26,10 +29,91 @@ use smithay::wayland::xdg_activation::{
 };
 use tracing::debug;
 
-use crate::state::CompositorState;
+use crate::protocols::session_lock;
+use crate::state::{CompositorState, PendingActivation};
 
 /// Maximum age of an `xdg_activation_v1` token before it is treated as expired and ignored.
 pub(crate) const ACTIVATION_TOKEN_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// Focus-steal authorization marker attached to [`XdgActivationTokenData::user_data`] at
+/// `token_created` time.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct TokenAuthorization(bool);
+
+/// Resolution outcome for an `xdg_activation_v1::activate` request.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ActivationDisposition {
+    /// Target surface is a pending `xdg_toplevel` and the request is authorized to focus on map.
+    QueuePendingFocus,
+    /// Target surface is a pending `xdg_toplevel` that should map marked urgent without stealing focus.
+    QueuePendingUrgent,
+    /// Target surface is an already-mapped window and the request is authorized to steal focus now.
+    FocusNow,
+    /// Target surface is an already-mapped window that should be marked urgent without stealing focus.
+    MarkUrgent,
+    /// Target surface is neither pending nor mapped.
+    Ignore,
+}
+
+/// Pure focus-steal authorization predicate evaluated at `xdg_activation_v1::token_created`.
+///
+/// Requires a valid recent input serial on the seat, a requesting client matching the currently
+/// focused surface's client (window or layer HUD), and — when the client supplies a requesting
+/// surface — that the surface is alive and owned by the requesting client.
+#[must_use]
+pub(crate) const fn is_activation_token_authorized(
+    has_valid_serial: bool,
+    requesting_client_matches_focus: bool,
+    surface_valid_for_client: bool,
+) -> bool {
+    has_valid_serial && requesting_client_matches_focus && surface_valid_for_client
+}
+
+/// Target surface classification for an `xdg_activation_v1::activate` request.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ActivationTarget {
+    /// Surface belongs to an unmapped pending `xdg_toplevel` awaiting initial commit.
+    PendingToplevel,
+    /// Surface belongs to an already-mapped managed window.
+    MappedWindow,
+    /// Surface is neither pending nor mapped.
+    Unknown,
+}
+
+/// Compositor focus-steal policy context evaluated during `xdg_activation_v1::activate`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActivationContext {
+    pub(crate) focus_authorized: bool,
+    pub(crate) exclusive_layer_open: bool,
+    pub(crate) session_locked: bool,
+}
+
+/// Pure policy resolver deciding whether an activation request should focus immediately, queue
+/// focus/urgency for a pending toplevel, or mark an already-mapped window urgent.
+#[must_use]
+pub(crate) const fn resolve_activation_disposition(
+    target: ActivationTarget,
+    ctx: ActivationContext,
+) -> ActivationDisposition {
+    let can_steal_focus = ctx.focus_authorized && !ctx.exclusive_layer_open && !ctx.session_locked;
+    match target {
+        ActivationTarget::PendingToplevel => {
+            if can_steal_focus {
+                ActivationDisposition::QueuePendingFocus
+            } else {
+                ActivationDisposition::QueuePendingUrgent
+            }
+        }
+        ActivationTarget::MappedWindow => {
+            if can_steal_focus {
+                ActivationDisposition::FocusNow
+            } else {
+                ActivationDisposition::MarkUrgent
+            }
+        }
+        ActivationTarget::Unknown => ActivationDisposition::Ignore,
+    }
+}
 
 /// Tracks surfaces holding one or more `zwp_idle_inhibitor_v1` objects.
 ///
@@ -75,18 +159,20 @@ impl IdleInhibitTracker {
     }
 }
 
-/// Prunes dead `zwp_idle_inhibit_v1` surfaces (call during periodic dead-surface cleanup).
+/// Prunes dead `zwp_idle_inhibit_v1` surfaces (call during periodic dead-surface cleanup) and
+/// synchronizes `ext-idle-notify-v1`'s inhibition state.
 pub(crate) fn cleanup_dead_idle_inhibitors(state: &mut CompositorState) {
     let pruned = state.protocols.idle_inhibitors.cleanup_dead();
     if pruned > 0 {
         debug!(pruned, "pruned dead idle inhibitor surfaces");
     }
+    session_lock::sync_idle_notifier_inhibition(state);
 }
 
 /// Returns `true` when at least one alive, mapped surface currently holds a `zwp_idle_inhibit_v1`
 /// inhibitor (including video subsurfaces parented to a mapped window or layer surface).
 ///
-/// Consumed by `backend/udev.rs` to pause the built-in idle DPMS timer during media playback.
+/// Consumed by `backend/udev.rs` and `ext-idle-notify-v1` to pause idle timers during playback.
 pub(crate) fn has_active_idle_inhibitor(state: &CompositorState) -> bool {
     state
         .protocols
@@ -143,6 +229,7 @@ impl PrimarySelectionHandler for CompositorState {
 impl IdleInhibitHandler for CompositorState {
     fn inhibit(&mut self, surface: WlSurface) {
         self.protocols.idle_inhibitors.add(surface);
+        session_lock::sync_idle_notifier_inhibition(self);
         debug!(
             active_count = self.protocols.idle_inhibitors.surfaces().len(),
             "registered zwp_idle_inhibit_v1 inhibitor"
@@ -151,6 +238,7 @@ impl IdleInhibitHandler for CompositorState {
 
     fn uninhibit(&mut self, surface: WlSurface) {
         let removed = self.protocols.idle_inhibitors.remove_one(&surface);
+        session_lock::sync_idle_notifier_inhibition(self);
         debug!(
             removed,
             remaining = self.protocols.idle_inhibitors.surfaces().len(),
@@ -168,7 +256,61 @@ impl XdgActivationHandler for CompositorState {
         self.protocols
             .xdg_activation
             .retain_tokens(|_, existing| is_activation_token_fresh(existing.timestamp.elapsed()));
-        debug!(app_id = ?data.app_id, "created xdg_activation_v1 token");
+
+        let has_valid_serial = data.serial.as_ref().is_some_and(|(serial, wl_seat)| {
+            Seat::<Self>::from_resource(wl_seat).is_some() && self.is_recent_input_serial(*serial)
+        });
+
+        let keyboard_client = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|target| {
+                self.display_handle
+                    .get_client(target.wl_surface_ref().id())
+                    .ok()
+            })
+            .map(|client| client.id());
+        let pointer_client = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+            .and_then(|surface| self.display_handle.get_client(surface.id()).ok())
+            .map(|client| client.id());
+        let requesting_client_matches_focus = data.client_id.as_ref().is_some_and(|cid| {
+            keyboard_client.as_ref() == Some(cid) || pointer_client.as_ref() == Some(cid)
+        });
+
+        let surface_valid_for_client = match data.surface.as_ref() {
+            None => true,
+            Some(req_surface) => {
+                req_surface.alive()
+                    && self
+                        .display_handle
+                        .get_client(req_surface.id())
+                        .ok()
+                        .map(|client| client.id())
+                        .is_some_and(|sid| data.client_id.as_ref() == Some(&sid))
+            }
+        };
+
+        let authorized = is_activation_token_authorized(
+            has_valid_serial,
+            requesting_client_matches_focus,
+            surface_valid_for_client,
+        );
+        data.user_data
+            .insert_if_missing_threadsafe(|| TokenAuthorization(authorized));
+
+        debug!(
+            app_id = ?data.app_id,
+            has_valid_serial,
+            requesting_client_matches_focus,
+            surface_valid_for_client,
+            authorized,
+            "created xdg_activation_v1 token"
+        );
+        // Keep tracking unauthorized tokens so they still raise window urgency/attention.
         true
     }
 
@@ -198,30 +340,80 @@ impl XdgActivationHandler for CompositorState {
             return;
         }
 
-        if self.has_exclusive_layer_focus() {
-            debug!(
-                app_id = ?token_data.app_id,
-                "deferring xdg_activation_v1 focus request while exclusive layer HUD is active"
-            );
-            return;
-        }
+        let focus_authorized = token_data
+            .user_data
+            .get::<TokenAuthorization>()
+            .map_or_else(|| token_data.client_id.is_none(), |auth| auth.0);
 
         let root = root_surface_of(&surface);
-        let Some(window_id) = self.window_id_for_surface(&root) else {
-            debug!(
-                app_id = ?token_data.app_id,
-                "ignoring xdg_activation_v1 request for unmapped surface"
-            );
-            return;
+        let mapped_window = self.window_id_for_surface(&root);
+        let target = if self.has_pending_toplevel(&root) {
+            ActivationTarget::PendingToplevel
+        } else if mapped_window.is_some() {
+            ActivationTarget::MappedWindow
+        } else {
+            ActivationTarget::Unknown
         };
-
-        let serial = SERIAL_COUNTER.next_serial();
-        self.raise_and_focus_window(window_id, serial);
-        debug!(
-            ?window_id,
-            app_id = ?token_data.app_id,
-            "focused window via xdg_activation_v1"
+        let disposition = resolve_activation_disposition(
+            target,
+            ActivationContext {
+                focus_authorized,
+                exclusive_layer_open: self.has_exclusive_layer_focus(),
+                session_locked: self.is_session_locked(),
+            },
         );
+
+        match disposition {
+            ActivationDisposition::QueuePendingFocus => {
+                self.queue_pending_toplevel_activation(&root, PendingActivation::Focus);
+                debug!(
+                    app_id = ?token_data.app_id,
+                    "queued authorized xdg_activation_v1 focus for pending toplevel"
+                );
+            }
+            ActivationDisposition::QueuePendingUrgent => {
+                self.queue_pending_toplevel_activation(&root, PendingActivation::Urgent);
+                debug!(
+                    app_id = ?token_data.app_id,
+                    focus_authorized,
+                    "queued xdg_activation_v1 urgency for pending toplevel"
+                );
+            }
+            ActivationDisposition::FocusNow => {
+                if let Some(window_id) = mapped_window {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    self.raise_and_focus_window(window_id, serial);
+                    debug!(
+                        ?window_id,
+                        app_id = ?token_data.app_id,
+                        "focused window via authorized xdg_activation_v1"
+                    );
+                }
+            }
+            ActivationDisposition::MarkUrgent => {
+                if let Some(window_id) = mapped_window {
+                    let needs_attention = self.core.windows.focused() != Some(window_id)
+                        || self.has_exclusive_layer_focus()
+                        || self.is_session_locked();
+                    if needs_attention {
+                        let _ = self.set_window_urgent(window_id, true);
+                    }
+                    debug!(
+                        ?window_id,
+                        app_id = ?token_data.app_id,
+                        focus_authorized,
+                        needs_attention,
+                        "marked window urgent via xdg_activation_v1"
+                    );
+                }
+            }
+            ActivationDisposition::Ignore => {
+                debug!(
+                    app_id = ?token_data.app_id,
+                    "ignoring xdg_activation_v1 request for unknown unmapped surface"
+                );
+            }
+        }
     }
 }
 
@@ -238,6 +430,87 @@ mod tests {
             ACTIVATION_TOKEN_MAX_AGE + Duration::from_nanos(1)
         ));
         assert!(!is_activation_token_fresh(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn activation_token_authorization_requires_serial_focus_and_valid_surface() {
+        assert!(is_activation_token_authorized(true, true, true));
+        assert!(!is_activation_token_authorized(false, true, true));
+        assert!(!is_activation_token_authorized(true, false, true));
+        assert!(!is_activation_token_authorized(true, true, false));
+        assert!(!is_activation_token_authorized(false, false, false));
+    }
+
+    #[test]
+    fn activation_disposition_routes_pending_hud_lock_and_unauthorized_requests_cleanly() {
+        let authorized_open = ActivationContext {
+            focus_authorized: true,
+            exclusive_layer_open: false,
+            session_locked: false,
+        };
+        let unauthorized = ActivationContext {
+            focus_authorized: false,
+            exclusive_layer_open: false,
+            session_locked: false,
+        };
+        let hud_open = ActivationContext {
+            focus_authorized: true,
+            exclusive_layer_open: true,
+            session_locked: false,
+        };
+        let locked = ActivationContext {
+            focus_authorized: true,
+            exclusive_layer_open: false,
+            session_locked: true,
+        };
+
+        // Pending toplevel + authorized + desktop unlocked/no HUD -> queue focus on map.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::PendingToplevel, authorized_open),
+            ActivationDisposition::QueuePendingFocus
+        );
+        // Pending toplevel + unauthorized -> queue urgency on map (never silently drop).
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::PendingToplevel, unauthorized),
+            ActivationDisposition::QueuePendingUrgent
+        );
+        // Pending toplevel + authorized while exclusive layer HUD is open -> queue urgency.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::PendingToplevel, hud_open),
+            ActivationDisposition::QueuePendingUrgent
+        );
+        // Pending toplevel + authorized while session locked -> queue urgency.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::PendingToplevel, locked),
+            ActivationDisposition::QueuePendingUrgent
+        );
+
+        // Mapped window + authorized + desktop active -> focus immediately.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::MappedWindow, authorized_open),
+            ActivationDisposition::FocusNow
+        );
+        // Mapped window + unauthorized -> mark urgent instead of stealing focus.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::MappedWindow, unauthorized),
+            ActivationDisposition::MarkUrgent
+        );
+        // Mapped window + authorized while HUD open -> mark urgent instead of silently dropping.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::MappedWindow, hud_open),
+            ActivationDisposition::MarkUrgent
+        );
+        // Mapped window + authorized while locked -> mark urgent without stealing lock focus.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::MappedWindow, locked),
+            ActivationDisposition::MarkUrgent
+        );
+
+        // Unknown surface -> ignore.
+        assert_eq!(
+            resolve_activation_disposition(ActivationTarget::Unknown, authorized_open),
+            ActivationDisposition::Ignore
+        );
     }
 
     #[test]

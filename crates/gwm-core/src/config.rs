@@ -9,6 +9,12 @@ use crate::ids::MonitorRole;
 use crate::ipc::OverlayKind;
 use crate::memory::PersistedMode;
 
+/// Default manual screen-lock command preferring `hyprlock` with `swaylock` fallback.
+///
+/// Strictly manual-only: `gwm` NEVER invokes this command automatically from idle or suspend.
+pub const DEFAULT_LOCK_COMMAND: &str =
+    "command -v hyprlock >/dev/null 2>&1 && exec hyprlock || exec swaylock";
+
 /// Named shell commands referenced by built-in keybindings.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +25,10 @@ pub struct CommandConfig {
     pub palette: String,
     /// Default terminal emulator command (bound to `Super+Return` by default).
     pub terminal: String,
+    /// Manual screen-lock command (`ext-session-lock-v1` client such as `hyprlock` or `swaylock`).
+    ///
+    /// Strictly manual-only: never triggered automatically by any idle timer or suspend hook.
+    pub lock: String,
 }
 
 impl Default for CommandConfig {
@@ -27,6 +37,7 @@ impl Default for CommandConfig {
             launcher: String::from("fuzzel"),
             palette: String::from("gwm-palette.sh"),
             terminal: String::from("foot"),
+            lock: String::from(DEFAULT_LOCK_COMMAND),
         }
     }
 }
@@ -42,7 +53,25 @@ pub enum AccelProfile {
     Adaptive,
 }
 
+/// Pointer/touchpad scroll method passed to `libinput`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMethod {
+    /// Disable scrolling on the device.
+    #[serde(alias = "no-scroll")]
+    NoScroll,
+    /// Two-finger touchpad scrolling.
+    #[serde(alias = "two-finger")]
+    TwoFinger,
+    /// Touchpad edge scrolling.
+    Edge,
+    /// Scroll while holding a configured mouse/trackpoint button.
+    #[serde(alias = "on-button-down")]
+    OnButtonDown,
+}
+
 /// Live-reloadable `libinput` pointer and XKB keyboard settings under `[input]`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
@@ -52,6 +81,16 @@ pub struct InputConfig {
     pub pointer_speed: f64,
     /// Invert scroll axis direction when `true` (`false` default).
     pub natural_scroll: bool,
+    /// Enable tap-to-click on touchpads (`true` default).
+    pub tap_to_click: bool,
+    /// Disable touchpad while typing (`true` default on supported touchpads).
+    pub disable_while_typing: bool,
+    /// Emulate middle mouse click on simultaneous left+right press (`None` preserves device default).
+    pub middle_emulation: Option<bool>,
+    /// Preferred `libinput` scroll method (`None` preserves device default).
+    pub scroll_method: Option<ScrollMethod>,
+    /// Swap primary and secondary pointer buttons for left-handed use (`false` default).
+    pub left_handed: bool,
     /// XKB keyboard layout(s), e.g. `"us"` or `"us,il"` (empty string uses system default).
     pub xkb_layout: String,
     /// Optional XKB layout variant, e.g. `"intl"` (empty string uses layout default).
@@ -70,6 +109,11 @@ impl Default for InputConfig {
             accel_profile: AccelProfile::Flat,
             pointer_speed: 0.0,
             natural_scroll: false,
+            tap_to_click: true,
+            disable_while_typing: true,
+            middle_emulation: None,
+            scroll_method: None,
+            left_handed: false,
             xkb_layout: String::new(),
             xkb_variant: String::new(),
             xkb_options: None,
@@ -551,6 +595,10 @@ pub enum KeyAction {
     ReloadConfig,
     /// Toggle display power (DPMS sleep/wake) without altering window layout.
     DpmsToggle,
+    /// Manually lock the session by spawning `commands.lock` (`Super+L` by default).
+    ///
+    /// Strictly manual-only: never triggered automatically after any idle timeout or suspend.
+    LockScreen,
 }
 
 /// Single keybinding rule mapping modifiers + key name to a [`KeyAction`].
@@ -866,7 +914,8 @@ impl GwmConfig {
             | KeyAction::CloseFocused
             | KeyAction::Quit
             | KeyAction::ReloadConfig
-            | KeyAction::DpmsToggle => None,
+            | KeyAction::DpmsToggle
+            | KeyAction::LockScreen => None,
         }
     }
 }
@@ -940,6 +989,7 @@ pub fn default_keybindings() -> Vec<KeybindingSpec> {
             KeyAction::Snap(SnapPreset::HalfRight),
         ),
         KeybindingSpec::new([Modifier::Super], "q", KeyAction::CloseFocused),
+        KeybindingSpec::new([Modifier::Super], "l", KeyAction::LockScreen),
         KeybindingSpec::new([Modifier::Super, Modifier::Shift], "q", KeyAction::Quit),
         KeybindingSpec::new(
             [Modifier::Super, Modifier::Shift],
@@ -1693,5 +1743,98 @@ deny_app_ids = ["steam_app_1234"]
         };
         assert!(!off_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("steam_app_730")));
         assert!(!off_cfg.is_fullscreen_vrr_eligible(MonitorRole::Primary, Some("ferrite")));
+    }
+
+    #[test]
+    fn extended_input_config_defaults_and_toml_roundtrip() {
+        let default_cfg = InputConfig::default();
+        assert!(default_cfg.tap_to_click);
+        assert!(default_cfg.disable_while_typing);
+        assert_eq!(default_cfg.middle_emulation, None);
+        assert_eq!(default_cfg.scroll_method, None);
+        assert!(!default_cfg.left_handed);
+
+        // Legacy `[input]` table missing new fields remains 100% backwards-compatible.
+        let legacy = GwmConfig::from_toml_str(
+            r#"
+[input]
+accel_profile = "adaptive"
+pointer_speed = 0.2
+natural_scroll = true
+"#,
+        )
+        .unwrap();
+        assert!(legacy.input.tap_to_click);
+        assert!(legacy.input.disable_while_typing);
+        assert_eq!(legacy.input.middle_emulation, None);
+        assert_eq!(legacy.input.scroll_method, None);
+        assert!(!legacy.input.left_handed);
+
+        // Full custom config roundtrips every extended field cleanly.
+        let custom = GwmConfig::from_toml_str(
+            r#"
+[input]
+tap_to_click = false
+disable_while_typing = false
+middle_emulation = true
+scroll_method = "two-finger"
+left_handed = true
+"#,
+        )
+        .unwrap();
+        assert!(!custom.input.tap_to_click);
+        assert!(!custom.input.disable_while_typing);
+        assert_eq!(custom.input.middle_emulation, Some(true));
+        assert_eq!(custom.input.scroll_method, Some(ScrollMethod::TwoFinger));
+        assert!(custom.input.left_handed);
+
+        let serialized = toml::to_string(&custom).unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.input, custom.input);
+
+        // All ScrollMethod variants parse cleanly.
+        for (raw, expected) in [
+            ("no_scroll", ScrollMethod::NoScroll),
+            ("no-scroll", ScrollMethod::NoScroll),
+            ("two_finger", ScrollMethod::TwoFinger),
+            ("edge", ScrollMethod::Edge),
+            ("on_button_down", ScrollMethod::OnButtonDown),
+            ("on-button-down", ScrollMethod::OnButtonDown),
+        ] {
+            let parsed =
+                GwmConfig::from_toml_str(&format!("[input]\nscroll_method = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.input.scroll_method, Some(expected));
+        }
+    }
+
+    #[test]
+    fn manual_lock_screen_config_and_keybinding_roundtrip_with_zero_auto_lock() {
+        let cfg = GwmConfig::default();
+        assert_eq!(cfg.commands.lock, DEFAULT_LOCK_COMMAND);
+        assert_eq!(
+            cfg.match_keybinding(ModifierFlags::SUPER, "l"),
+            Some(&KeyAction::LockScreen)
+        );
+        assert_eq!(cfg.resolve_spawn_command(&KeyAction::LockScreen), None);
+
+        let toml = r#"
+[commands]
+lock = "swaylock -f"
+
+[[keybindings]]
+modifiers = ["super", "shift"]
+key = "l"
+action = "lock_screen"
+"#;
+        let parsed = GwmConfig::from_toml_str(toml).unwrap();
+        assert_eq!(parsed.commands.lock, "swaylock -f");
+        assert_eq!(
+            parsed.match_keybinding(ModifierFlags::SUPER.union(ModifierFlags::SHIFT), "l"),
+            Some(&KeyAction::LockScreen)
+        );
+
+        let serialized = parsed.to_toml_string().unwrap();
+        let reparsed = GwmConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
     }
 }

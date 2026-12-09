@@ -1,5 +1,6 @@
 //! `gwm` — Single-machine Wayland compositor built on `gwm-core` and Smithay `0.7`.
 
+mod animations;
 mod backend;
 mod config;
 mod cursor;

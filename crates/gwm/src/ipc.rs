@@ -548,6 +548,7 @@ mod tests {
             floating_rect: dp_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         send_request(
@@ -643,6 +644,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let win_b = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
             app_id: Some(String::from("code")),
@@ -652,6 +654,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         (
@@ -1183,6 +1186,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let game_id = loop_data.state.core.windows.insert(gwm_core::WindowRecord {
             app_id: Some(String::from("steam_app_730")),
@@ -1192,6 +1196,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         loop_data.state.set_fullscreen(browser_id, true, None);
         loop_data.state.set_fullscreen(game_id, true, None);
@@ -1266,6 +1271,58 @@ mod tests {
             }
         }
         assert!(saw_vrr_event);
+
+        loop_data.state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urgency_transitions_and_manual_lock_ipc_work_end_to_end() {
+        let (dir, _display, mut event_loop, mut loop_data, win_a, _win_b, _, _) =
+            setup_phase_4a_ipc_fixture("session-security");
+        let sock_path = loop_data.state.ipc_socket_path.clone();
+
+        let (_sub_stream, mut sub_reader, snapshot) =
+            subscribe_client(&sock_path, &mut event_loop, &mut loop_data);
+        assert!(snapshot.windows.iter().all(|w| !w.urgent));
+
+        // Marking a window urgent broadcasts WindowChanged with urgent == true.
+        assert!(loop_data.state.set_window_urgent(win_a, true));
+        assert!(!loop_data.state.set_window_urgent(win_a, true));
+        let ev = read_next_json::<IpcEvent>(&mut sub_reader);
+        match ev {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_a.to_raw());
+                assert!(window.urgent);
+            }
+            other => panic!("expected WindowChanged with urgent=true, got {other:?}"),
+        }
+
+        // Clearing urgency broadcasts WindowChanged with urgent == false.
+        assert!(loop_data.state.set_window_urgent(win_a, false));
+        let ev_clear = read_next_json::<IpcEvent>(&mut sub_reader);
+        match ev_clear {
+            IpcEvent::WindowChanged { window } => {
+                assert_eq!(window.id, win_a.to_raw());
+                assert!(!window.urgent);
+            }
+            other => panic!("expected WindowChanged with urgent=false, got {other:?}"),
+        }
+
+        // Manual LockScreen IPC request with empty lock command returns Ok cleanly without
+        // spawning anything or panicking.
+        loop_data.state.config.commands.lock.clear();
+        let (mut req_stream, mut req_reader) = connect_client(&sock_path);
+        send_request(
+            &mut req_stream,
+            &IpcRequest::LockScreen,
+            &mut event_loop,
+            &mut loop_data,
+        );
+        assert_eq!(
+            read_next_json::<IpcResponse>(&mut req_reader),
+            IpcResponse::Ok
+        );
 
         loop_data.state.shutdown();
         let _ = fs::remove_dir_all(&dir);

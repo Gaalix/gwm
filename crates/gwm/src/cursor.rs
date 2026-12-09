@@ -16,7 +16,7 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point, Scale, Transform};
+use smithay::utils::{IsAlive, Logical, Point, Scale, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use tracing::{debug, info, trace, warn};
 use xcursor::CursorTheme;
@@ -124,6 +124,18 @@ impl CachedCursor {
     }
 }
 
+/// Raw cursor image buffer, dimensions, and hotspot for `X11Wm::set_cursor`.
+///
+/// Both `XCursor` files (`xcursor::parser::Image::pixels_rgba`) and X11 `XRender` depth-32
+/// (`PictStandardARGB32`) use premultiplied little-endian 32-bit `0xAARRGGBB` (`[B, G, R, A]`
+/// bytes in memory on little-endian hosts).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct X11CursorImage {
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) size: Size<u16, Logical>,
+    pub(crate) hotspot: Point<u16, Logical>,
+}
+
 /// Active cursor status and lazily cached `XCursor` theme assets.
 ///
 /// Designed for the 240 Hz render hot path: after the first render of a [`CursorIcon`],
@@ -136,6 +148,7 @@ pub(crate) struct CursorState {
     theme: CursorTheme,
     cache: HashMap<CursorIcon, CachedCursor>,
     fallback: CachedCursor,
+    default_x11_image: X11CursorImage,
 }
 
 impl CursorState {
@@ -157,6 +170,7 @@ impl CursorState {
         let nominal_size = nominal_size.clamp(MIN_XCURSOR_SIZE, MAX_XCURSOR_SIZE);
         let theme = CursorTheme::load(&theme_name);
         let fallback = build_procedural_fallback_cursor();
+        let default_x11_image = load_default_x11_cursor_image(&theme, nominal_size);
 
         let mut state = Self {
             status: CursorImageStatus::default_named(),
@@ -165,6 +179,7 @@ impl CursorState {
             theme,
             cache: HashMap::with_capacity(16),
             fallback,
+            default_x11_image,
         };
 
         // Pre-warm the default cursor at startup so the very first frame never touches disk.
@@ -178,6 +193,24 @@ impl CursorState {
             "initialized cursor theme"
         );
         state
+    }
+
+    /// Returns the active `XCursor` theme name (for `X11Wm::set_xsettings` and diagnostics).
+    #[must_use]
+    pub(crate) fn theme_name(&self) -> &str {
+        &self.theme_name
+    }
+
+    /// Returns the active nominal `XCursor` size in logical pixels.
+    #[must_use]
+    pub(crate) const fn nominal_size(&self) -> u32 {
+        self.nominal_size
+    }
+
+    /// Returns the preloaded default cursor pixel buffer, size, and hotspot for `X11Wm::set_cursor`.
+    #[must_use]
+    pub(crate) const fn default_x11_cursor(&self) -> &X11CursorImage {
+        &self.default_x11_image
     }
 
     /// Returns the currently active [`CursorImageStatus`].
@@ -580,8 +613,50 @@ fn load_icon_from_theme(
     CachedCursor::from_frames(frames, false)
 }
 
-/// Builds a crisp, high-contrast procedural arrow cursor used when no `XCursor` theme file exists.
-fn build_procedural_fallback_cursor() -> CachedCursor {
+/// Converts a parsed [`XCursorImage`] into an [`X11CursorImage`] suitable for `X11Wm::set_cursor`.
+///
+/// Rejects zero-area, oversized (`> u16::MAX`), or truncated pixel buffers, and clamps hotspots
+/// strictly inside `[0..width, 0..height]`.
+pub(crate) fn xcursor_image_to_x11(img: &XCursorImage) -> Option<X11CursorImage> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let w = u16::try_from(img.width).ok()?;
+    let h = u16::try_from(img.height).ok()?;
+    let expected_len = usize::from(w).checked_mul(usize::from(h))?.checked_mul(4)?;
+    if img.pixels_rgba.len() != expected_len {
+        return None;
+    }
+    let clamped = clamp_hotspot(img.xhot, img.yhot, img.width, img.height);
+    let hot_x = u16::try_from(clamped.x).unwrap_or(0);
+    let hot_y = u16::try_from(clamped.y).unwrap_or(0);
+    Some(X11CursorImage {
+        pixels: img.pixels_rgba.clone(),
+        size: Size::from((w, h)),
+        hotspot: Point::from((hot_x, hot_y)),
+    })
+}
+
+/// Loads the first matching frame of [`CursorIcon::Default`] from `theme` for `X11Wm::set_cursor`,
+/// falling back to the built-in procedural arrow when the theme cannot be resolved.
+fn load_default_x11_cursor_image(theme: &CursorTheme, target_size: u32) -> X11CursorImage {
+    let loaded = std::iter::once(CursorIcon::Default.name())
+        .chain(CursorIcon::Default.alt_names().iter().copied())
+        .chain(extra_cursor_aliases(CursorIcon::Default).iter().copied())
+        .find_map(|name| theme.load_icon(name))
+        .and_then(|icon_path| fs::read(icon_path).ok())
+        .and_then(|bytes| parse_xcursor(&bytes))
+        .and_then(|images| {
+            select_images_for_size(images, target_size)
+                .iter()
+                .find_map(xcursor_image_to_x11)
+        });
+
+    loaded.unwrap_or_else(build_procedural_fallback_x11_image)
+}
+
+/// Builds raw premultiplied little-endian ARGB8888 (`[B, G, R, A]`) pixels for the procedural arrow.
+fn build_procedural_fallback_pixels() -> Vec<u8> {
     let mut pixels =
         Vec::with_capacity((FALLBACK_ARROW_WIDTH * FALLBACK_ARROW_HEIGHT * 4) as usize);
 
@@ -596,6 +671,33 @@ fn build_procedural_fallback_cursor() -> CachedCursor {
             pixels.extend_from_slice(&bgra);
         }
     }
+
+    pixels
+}
+
+/// Builds an [`X11CursorImage`] from the procedural fallback arrow cursor.
+fn build_procedural_fallback_x11_image() -> X11CursorImage {
+    let w = u16::try_from(FALLBACK_ARROW_WIDTH).unwrap_or(16);
+    let h = u16::try_from(FALLBACK_ARROW_HEIGHT).unwrap_or(24);
+    let clamped = clamp_hotspot(
+        FALLBACK_ARROW_HOTSPOT.0,
+        FALLBACK_ARROW_HOTSPOT.1,
+        FALLBACK_ARROW_WIDTH,
+        FALLBACK_ARROW_HEIGHT,
+    );
+    X11CursorImage {
+        pixels: build_procedural_fallback_pixels(),
+        size: Size::from((w, h)),
+        hotspot: Point::from((
+            u16::try_from(clamped.x).unwrap_or(0),
+            u16::try_from(clamped.y).unwrap_or(0),
+        )),
+    }
+}
+
+/// Builds a crisp, high-contrast procedural arrow cursor used when no `XCursor` theme file exists.
+fn build_procedural_fallback_cursor() -> CachedCursor {
+    let pixels = build_procedural_fallback_pixels();
 
     let w = i32::try_from(FALLBACK_ARROW_WIDTH).unwrap_or(16);
     let h = i32::try_from(FALLBACK_ARROW_HEIGHT).unwrap_or(24);
@@ -760,5 +862,49 @@ mod tests {
         assert!(extra_cursor_aliases(CursorIcon::NeswResize).contains(&"fd_double_arrow"));
         assert!(extra_cursor_aliases(CursorIcon::EResize).contains(&"ew-resize"));
         assert!(extra_cursor_aliases(CursorIcon::SeResize).contains(&"nwse-resize"));
+    }
+
+    #[test]
+    fn default_x11_cursor_falls_back_to_procedural_arrow_and_exposes_theme_metadata() {
+        let cursor = CursorState::new("__gwm_nonexistent_theme_9999__", 32);
+        assert_eq!(cursor.theme_name(), "__gwm_nonexistent_theme_9999__");
+        assert_eq!(cursor.nominal_size(), 32);
+
+        let x11 = cursor.default_x11_cursor();
+        assert_eq!(
+            x11.size,
+            Size::from((
+                u16::try_from(FALLBACK_ARROW_WIDTH).unwrap(),
+                u16::try_from(FALLBACK_ARROW_HEIGHT).unwrap(),
+            ))
+        );
+        assert_eq!(x11.hotspot, Point::from((1, 1)));
+        assert_eq!(
+            x11.pixels.len(),
+            usize::from(x11.size.w) * usize::from(x11.size.h) * 4
+        );
+    }
+
+    #[test]
+    fn xcursor_image_to_x11_validates_bounds_and_clamps_hotspot() {
+        let mut valid = synthetic_xcursor_image(24, 0);
+        valid.xhot = 999;
+        valid.yhot = 5;
+        let converted = xcursor_image_to_x11(&valid).unwrap();
+        assert_eq!(converted.size, Size::from((24, 24)));
+        assert_eq!(converted.hotspot, Point::from((23, 5)));
+        assert_eq!(converted.pixels.len(), 24 * 24 * 4);
+
+        let mut zero_dim = synthetic_xcursor_image(16, 0);
+        zero_dim.width = 0;
+        assert!(xcursor_image_to_x11(&zero_dim).is_none());
+
+        let mut truncated = synthetic_xcursor_image(16, 0);
+        truncated.pixels_rgba.pop();
+        assert!(xcursor_image_to_x11(&truncated).is_none());
+
+        let mut oversized = synthetic_xcursor_image(16, 0);
+        oversized.width = u32::from(u16::MAX) + 1;
+        assert!(xcursor_image_to_x11(&oversized).is_none());
     }
 }

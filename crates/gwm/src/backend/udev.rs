@@ -4,38 +4,45 @@
 //! scheduling state is isolated inside [`UdevLoopData`], keeping `gwm-core` and
 //! `backend/winit.rs` completely free of kernel/GPU dependencies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gwm_core::{
     AccelProfile, CoalesceAction, CoalescedMotion, DRM_HDR_OUTPUT_METADATA_LEN,
     DesktopPointerCoalescer, DpmsAction, FollowUpCoalesce, InputConfig, IpcEvent, LogicalPoint,
-    MonitorRole, MonitorSpec, MonitorTarget, OutputId, OutputPresence, OutputSnapshot,
-    SurfaceImageDescription, Topology, WindowMode,
+    MonitorRole, MonitorSpec, MonitorTarget, OutputId, OutputPhysicalInfo, OutputPresence,
+    OutputSnapshot, ScrollMethod, SurfaceImageDescription, Topology, WindowMode,
 };
 use slotmap::SecondaryMap;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, VrrSupport};
+use smithay::backend::drm::exporter::{ExportBuffer, ExportFramebuffer};
+use smithay::backend::drm::gbm::GbmFramebuffer;
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, NodeType, VrrSupport,
+};
+use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
     AbsolutePositionEvent, ButtonState, Event, InputBackend, InputEvent, KeyState,
     KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::element::{RenderElement as _, UnderlyingStorage};
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::Buffer as WaylandBuffer;
 use smithay::backend::renderer::{Color32F, ImportDma as _};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
 use smithay::desktop::layer_map_for_output;
 use smithay::input::keyboard::{ModifiersState, keysyms};
-use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode as OutputMode, Output};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -44,15 +51,23 @@ use smithay::reexports::calloop::{
 };
 use smithay::reexports::drm::control::{
     AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags,
-    atomic::AtomicModeReq, connector, crtc, property,
+    PageFlipFlags, atomic::AtomicModeReq, connector, crtc, plane, property,
 };
+use smithay::reexports::drm::{Device as BasicDrmDevice, DriverCapability};
 use smithay::reexports::input::{
     AccelProfile as LibinputAccelProfile, Device as LibinputDevice, Libinput,
+    ScrollMethod as LibinputScrollMethod,
 };
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::rustix::io::{Errno, read as rustix_read};
+use smithay::reexports::rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
+};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Logical, Rectangle, Scale};
+use smithay::wayland::commit_timing::Timestamp;
 use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, error, info, trace, warn};
@@ -62,8 +77,8 @@ use crate::error::CompositorError;
 use crate::input;
 use crate::ipc;
 use crate::protocols::{
-    color_management, companion, dmabuf, drm_syncobj, layer_shell, pointer_constraints, screencopy,
-    xwayland,
+    color_management, companion, dmabuf, drm_syncobj, frame_pacing, image_copy_capture, input_ext,
+    layer_shell, pointer_constraints, screencopy, tearing_control, xwayland,
 };
 use crate::render::{self, GwmRenderElement, RenderCache};
 use crate::shaders::{self, DirectScanoutEligibility, OutputShaderPass};
@@ -101,25 +116,68 @@ type GbmDrmCompositor = DrmCompositor<
     DrmDeviceFd,
 >;
 
+/// Minimum safety margin before the predicted `VBlank` to start rendering (`1.4 ms`).
+const MIN_RENDER_DEADLINE_MARGIN: Duration = Duration::from_micros(1_400);
+/// Extra safety headroom added on top of measured EWMA render time for `VBlank`-phased scheduling.
+const RENDER_DEADLINE_SAFETY_HEADROOM: Duration = Duration::from_micros(700);
+/// Minimum timer delay worth arming a `calloop::Timer` for (shorter delays render immediately).
+const MIN_DEADLINE_TIMER_THRESHOLD: Duration = Duration::from_micros(250);
+/// Grace window past an expected `VBlank` before dynamic triple buffering pre-renders frame #2.
+const TRIPLE_BUFFER_MISSED_VBLANK_GRACE: Duration = Duration::from_micros(600);
+/// Initial EWMA render-time estimate before the first frame completes.
+const INITIAL_ESTIMATED_RENDER_TIME: Duration = Duration::from_micros(900);
+
+/// Follow-up scheduling decision returned by [`RenderState::on_vblank`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VBlankNextAction {
+    /// No pending damage; CRTC is now idle.
+    Idle,
+    /// Damage accumulated while the flip was in flight; schedule the next frame (via `VBlank`
+    /// deadline pacing or immediately for VRR/async).
+    ScheduleNext,
+    /// A triple-buffered `queued_frame` was just promoted to `pending_frame` by
+    /// `DrmCompositor::frame_submitted()`; stay awaiting its `VBlank`.
+    KeepWaitingForPromoted,
+}
+
 /// Per-output decoupled vblank & redraw scheduling state machine.
 ///
 /// Each CRTC advances independently (`DP-1` at 240 Hz, `HDMI-A-1` at 100 Hz) with zero
-/// cross-monitor pacing lock.
+/// cross-monitor pacing lock. Supports `VBlank`-phased render deadlines (lowest drag/input latency)
+/// and GNOME Mutter-style dynamic triple buffering (up to 2 frames in flight in `DrmCompositor`
+/// only when a heavy frame overruns a `VBlank`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum RenderState {
-    /// No frame is queued or waiting for a vblank on this CRTC.
+    /// No frame is queued, waiting for deadline, or waiting for a vblank on this CRTC.
     #[default]
     Idle,
     /// Output has pending damage and should render at the next dispatch flush.
     Scheduled,
-    /// A page flip is in flight on this CRTC awaiting `DrmEvent::VBlank(crtc)`.
+    /// Output has pending damage waiting for its `VBlank`-phased render deadline timer to fire.
+    WaitingForDeadline,
+    /// One page flip is in flight on this CRTC (`DrmCompositor.pending_frame` is `Some`).
     WaitingForVBlank {
         /// Set when new damage/input arrived while the previous flip was still pending.
+        dirty: bool,
+    },
+    /// One page flip is in flight AND a second pre-rendered frame is queued in
+    /// `DrmCompositor.queued_frame` (dynamic triple buffering).
+    WaitingForVBlankWithQueued {
+        /// Set when even newer damage arrived after the queued frame was rendered.
         dirty: bool,
     },
 }
 
 impl RenderState {
+    /// Returns `true` when at least one page flip is currently in flight on this CRTC.
+    #[must_use]
+    pub(crate) const fn is_flip_in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForVBlank { .. } | Self::WaitingForVBlankWithQueued { .. }
+        )
+    }
+
     /// Marks this output dirty. Returns `true` when transitioning from `Idle` to `Scheduled`.
     pub(crate) const fn mark_dirty(&mut self) -> bool {
         match self {
@@ -127,45 +185,140 @@ impl RenderState {
                 *self = Self::Scheduled;
                 true
             }
-            Self::Scheduled => false,
-            Self::WaitingForVBlank { dirty } => {
+            Self::Scheduled | Self::WaitingForDeadline => false,
+            Self::WaitingForVBlank { dirty } | Self::WaitingForVBlankWithQueued { dirty } => {
                 *dirty = true;
                 false
             }
         }
     }
 
-    /// Transitions to awaiting vblank after `DrmCompositor::queue_frame` succeeds.
-    pub(crate) const fn on_frame_queued(&mut self) {
-        *self = Self::WaitingForVBlank { dirty: false };
+    /// Transitions `Idle` or `Scheduled` into `WaitingForDeadline` when deferring until just
+    /// before the next predicted `VBlank`.
+    pub(crate) const fn arm_deadline(&mut self) {
+        if matches!(self, Self::Idle | Self::Scheduled) {
+            *self = Self::WaitingForDeadline;
+        }
     }
 
-    /// Transitions back to `Idle` when `render_frame` produced an empty frame (no damage).
+    /// Fires when the `VBlank`-phased render deadline timer expires.
+    ///
+    /// Returns `true` if the state transitioned from `WaitingForDeadline` to `Scheduled`.
+    pub(crate) const fn on_deadline_fired(&mut self) -> bool {
+        if matches!(self, Self::WaitingForDeadline) {
+            *self = Self::Scheduled;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions after `DrmCompositor::queue_frame` succeeds (supports both double-buffered
+    /// submission and dynamic triple-buffered pre-queuing while a flip is already in flight).
+    pub(crate) const fn on_frame_queued(&mut self) {
+        match *self {
+            Self::WaitingForVBlank { .. } => {
+                *self = Self::WaitingForVBlankWithQueued { dirty: false };
+            }
+            _ => {
+                *self = Self::WaitingForVBlank { dirty: false };
+            }
+        }
+    }
+
+    /// Transitions when `render_frame` produced an empty frame (no damage), preserving any
+    /// already in-flight flip if this was a triple-buffer attempt.
     pub(crate) const fn on_empty_frame(&mut self) {
-        *self = Self::Idle;
+        match *self {
+            Self::WaitingForVBlank { .. } => {
+                *self = Self::WaitingForVBlank { dirty: false };
+            }
+            Self::WaitingForVBlankWithQueued { .. } => {}
+            Self::Idle | Self::Scheduled | Self::WaitingForDeadline => {
+                *self = Self::Idle;
+            }
+        }
     }
 
     /// Handles `DrmEvent::VBlank(crtc)` for this output.
-    ///
-    /// Returns `true` if `dirty` was accumulated during the in-flight flip and the next frame
-    /// should be rendered immediately for this CRTC.
-    pub(crate) const fn on_vblank(&mut self) -> bool {
+    pub(crate) const fn on_vblank(&mut self) -> VBlankNextAction {
         match *self {
-            Self::WaitingForVBlank { dirty: true } | Self::Scheduled => {
+            Self::WaitingForVBlankWithQueued { dirty } => {
+                *self = Self::WaitingForVBlank { dirty };
+                VBlankNextAction::KeepWaitingForPromoted
+            }
+            Self::WaitingForVBlank { dirty: true } | Self::Scheduled | Self::WaitingForDeadline => {
                 *self = Self::Scheduled;
-                true
+                VBlankNextAction::ScheduleNext
             }
             Self::WaitingForVBlank { dirty: false } | Self::Idle => {
                 *self = Self::Idle;
-                false
+                VBlankNextAction::Idle
             }
         }
+    }
+
+    /// Recovers cleanly if `DrmCompositor::frame_submitted()` failed while promoting a queued frame.
+    pub(crate) const fn on_vblank_submit_error(&mut self) {
+        *self = Self::Scheduled;
     }
 
     /// Resets scheduling state (used when parking a CRTC or pausing the VT session).
     pub(crate) const fn reset(&mut self) {
         *self = Self::Idle;
     }
+}
+
+/// Computes how long to wait before starting a render so the compositor batches incoming commits
+/// and 8K pointer motion right up to `next_vblank - render_margin` (lowest input-to-scanout lag).
+///
+/// Returns `None` when the output should render immediately:
+/// - VRR or async tearing is active (no fixed `VBlank` target to wait for),
+/// - waking from idle (`elapsed >= 1.5 * period`), or
+/// - already inside the render deadline window (`remaining <= MIN_DEADLINE_TIMER_THRESHOLD`).
+#[must_use]
+pub(crate) fn compute_render_deadline_delay(
+    now: Instant,
+    last_vblank: Option<Instant>,
+    refresh_period: Duration,
+    estimated_render_time: Duration,
+    vrr_active: bool,
+    async_tearing: bool,
+) -> Option<Duration> {
+    if vrr_active || async_tearing || refresh_period.is_zero() {
+        return None;
+    }
+    let last = last_vblank?;
+    let elapsed = now.saturating_duration_since(last);
+    let idle_cutoff = refresh_period.saturating_add(refresh_period / 2);
+    if elapsed >= idle_cutoff {
+        return None;
+    }
+
+    let max_margin = refresh_period.saturating_mul(3) / 4;
+    let target_margin = estimated_render_time
+        .saturating_add(RENDER_DEADLINE_SAFETY_HEADROOM)
+        .max(MIN_RENDER_DEADLINE_MARGIN)
+        .min(max_margin);
+
+    let period_ns = refresh_period.as_nanos().max(1);
+    let periods_ahead = u32::try_from(elapsed.as_nanos() / period_ns)
+        .unwrap_or(1)
+        .saturating_add(1);
+    let next_vblank = last + refresh_period.saturating_mul(periods_ahead);
+    let deadline = next_vblank.checked_sub(target_margin).unwrap_or(now);
+    let wait = deadline.saturating_duration_since(now);
+    (wait >= MIN_DEADLINE_TIMER_THRESHOLD).then_some(wait)
+}
+
+/// Updates the EWMA render-time estimate (alpha = 0.25) clamped to `[200µs, 8ms]`.
+#[must_use]
+pub(crate) fn update_render_time_ewma(prev: Duration, sample: Duration) -> Duration {
+    let clamped = sample.clamp(Duration::from_micros(200), Duration::from_millis(8));
+    let prev_us = prev.as_micros();
+    let sample_us = clamped.as_micros();
+    let blended_us = (prev_us.saturating_mul(3).saturating_add(sample_us)) / 4;
+    Duration::from_micros(u64::try_from(blended_us).unwrap_or(8_000))
 }
 
 /// Distinguishes intentional user/idle DPMS sleep from transient physical link-loss (e.g. LG WOLED HPD drop).
@@ -209,9 +362,12 @@ impl ModeSpec {
     }
 }
 
-/// Parsed EDID identification fields used to verify physical displays against [`Topology`].
+/// Parsed EDID identification and physical size fields used to verify physical displays against
+/// [`Topology`] and populate `wl_output` `PhysicalProperties`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EdidInfo {
+    /// 3-letter PNP manufacturer code (e.g. `"GSM"`, `"AOC"`).
+    pub(crate) manufacturer_id: String,
     /// 3-letter PNP ID + 4-digit hex product code (e.g. `"GSM5C7C"`).
     pub(crate) pnp_id: String,
     /// Raw 16-bit little-endian EDID product code.
@@ -220,6 +376,8 @@ pub(crate) struct EdidInfo {
     pub(crate) monitor_name: Option<String>,
     /// Optional ASCII serial string from EDID descriptor `0xFF`.
     pub(crate) serial_number: Option<String>,
+    /// Optional physical display dimensions `(width_mm, height_mm)` parsed from EDID.
+    pub(crate) physical_size_mm: Option<(u32, u32)>,
 }
 
 impl EdidInfo {
@@ -261,6 +419,7 @@ struct ScannedConnector {
     handle: connector::Handle,
     name: String,
     state: connector::State,
+    size_mm: Option<(u32, u32)>,
     edid: Option<EdidInfo>,
     modes: Vec<DrmMode>,
     current_encoder: Option<smithay::reexports::drm::control::encoder::Handle>,
@@ -307,10 +466,16 @@ impl DrmScanner {
             } else {
                 None
             };
+            let size_mm = if state == connector::State::Connected {
+                info.size().filter(|&(w, h)| w > 0 && h > 0)
+            } else {
+                None
+            };
             let scanned = ScannedConnector {
                 handle,
                 name: name.clone(),
                 state,
+                size_mm,
                 edid,
                 modes: info.modes().to_vec(),
                 current_encoder: info.current_encoder(),
@@ -548,7 +713,25 @@ impl ConnectorHdrState {
     }
 }
 
+/// In-flight or currently scanning-out direct async page-flip framebuffer + retained client buffers.
+struct InFlightAsyncFlip {
+    /// Keeps the exported DRM framebuffer alive until replaced by a subsequent flip.
+    _fb: GbmFramebuffer,
+    /// Keeps sampled client Wayland buffers alive until scanout completes (`linux-drm-syncobj-v1`).
+    retained: drm_syncobj::RetainedFrameBuffers,
+}
+
+/// Per-frame `wp-presentation` metadata queued in FIFO order (depth `<= 2` with triple buffering)
+/// so each `DrmEvent::VBlank` completes the exact matching frame's presentation callbacks.
+#[derive(Debug)]
+struct InFlightPresentation {
+    feedbacks: frame_pacing::PendingPresentationFeedbacks,
+    direct_scanout: bool,
+    is_async: bool,
+}
+
 /// Live DRM scanout surface owned by an active output.
+#[allow(clippy::struct_excessive_bools)]
 struct ActiveOutputSurface {
     compositor: GbmDrmCompositor,
     crtc: crtc::Handle,
@@ -560,8 +743,31 @@ struct ActiveOutputSurface {
     hdr: ConnectorHdrState,
     /// Last `CompositorState::hdr_render_generation` applied to this output's damage tracker.
     applied_hdr_generation: u64,
-    /// Last logged `wp-tearing-control-v1` async presentation hint on this output.
+    /// Active `wp-tearing-control-v1` async presentation hint on this output.
     async_tearing_requested: bool,
+    /// Primary plane `FB_ID` property handle probed at modeset for atomic async page flips.
+    primary_fb_id_prop: Option<property::Handle>,
+    /// Latched when a non-transient async flip ioctl error occurs; reset on tearing/fullscreen change.
+    async_fallback_latched: bool,
+    /// Direct async page flip currently in flight awaiting `DrmEvent::VBlank`.
+    pending_async_flip: Option<InFlightAsyncFlip>,
+    /// Last completed async page flip still scanning out until superseded by the next flip.
+    current_async_flip: Option<InFlightAsyncFlip>,
+    /// FIFO queue of drained `wp-presentation` callbacks matching in-flight / queued frames.
+    pending_presentations: VecDeque<InFlightPresentation>,
+    /// Fallback monotonic vblank sequence counter when kernel metadata omits sequence numbers.
+    presentation_seq: u64,
+    /// Active DRM mode refresh rate in millihertz (used for `wp-presentation` & `VBlank` pacing).
+    mode_refresh_mhz: u32,
+    /// Monotonic timestamp of the most recent `DrmEvent::VBlank` on this CRTC.
+    last_vblank_at: Option<Instant>,
+    /// Exponentially weighted moving average of CPU+GLES frame preparation time.
+    estimated_render_time: Duration,
+    /// Latched when a hardware cursor-plane commit fails with a DRM error; falls back cleanly
+    /// to GLES cursor compositing for the remainder of this output's modeset.
+    cursor_plane_fallback: bool,
+    /// Whether the most recently prepared frame placed a cursor element on the hardware plane.
+    last_frame_used_cursor_plane: bool,
 }
 
 /// Per-[`OutputId`] hardware state tracked inside [`UdevLoopData`].
@@ -569,7 +775,17 @@ struct ActiveOutputSurface {
 struct OutputSlot {
     active: Option<ActiveOutputSurface>,
     render_state: RenderState,
+    /// `true` when non-cursor scene contents (windows, layers, borders, shaders, HDR) changed
+    /// since the last render; `false` allows cursor-only moves to skip rebuilding the offscreen
+    /// post-process FBO completely.
+    scene_dirty: bool,
     park_reason: Option<ParkReason>,
+    /// Persistent one-shot `VBlank`-phased render deadline `timerfd` (registered once per output
+    /// in `calloop` for zero per-frame source insert/remove churn).
+    render_deadline_timer: Option<PointerCoalesceTimer>,
+    /// Persistent one-shot dynamic triple-buffering watchdog `timerfd` (registered once per output
+    /// in `calloop` for zero per-frame source insert/remove churn).
+    triple_buffer_timer: Option<PointerCoalesceTimer>,
     /// One-shot refresh-paced timer delivering fallback `wl_surface::frame` callbacks
     /// when a client commits bare frame callbacks or `DrmCompositor::render_frame` is empty.
     frame_callback_timer: Option<RegistrationToken>,
@@ -583,6 +799,148 @@ struct OutputSlot {
     spare_retained_buffers: drm_syncobj::RetainedFrameBuffers,
 }
 
+/// Zeroed `itimerspec` that disarms a `timerfd` and clears any unread kernel expiration count.
+const DISARM_TIMER_SPEC: Itimerspec = Itimerspec {
+    it_interval: Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    },
+    it_value: Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    },
+};
+
+/// Persistent one-shot `CLOCK_MONOTONIC` `timerfd` registered once in `calloop` for 8000 Hz
+/// desktop pointer coalescing.
+///
+/// Re-arming and disarming via `timerfd_settime` eliminates per-burst `calloop::Timer`
+/// `insert_source`/`remove` churn (and the resulting `Received an event for non-existent source`
+/// warning flood when a 1 ms timer expires in the same `epoll_wait` batch as `libinput`), with
+/// zero steady-state heap allocations.
+struct PointerCoalesceTimer {
+    fd: Arc<OwnedFd>,
+    armed: bool,
+}
+
+impl PointerCoalesceTimer {
+    /// Creates a new disarmed non-blocking monotonic `timerfd`.
+    fn new() -> Result<Self, CompositorError> {
+        let fd = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+        )
+        .map_err(|err| {
+            CompositorError::EventLoop(format!("failed to create pointer coalesce timerfd: {err}"))
+        })?;
+        Ok(Self {
+            fd: Arc::new(fd),
+            armed: false,
+        })
+    }
+
+    /// Returns a persistent level-triggered `calloop` source sharing the underlying `timerfd`.
+    fn event_source(&self) -> Generic<Arc<OwnedFd>> {
+        Generic::new(Arc::clone(&self.fd), Interest::READ, Mode::Level)
+    }
+
+    /// Returns `true` while a one-shot flush timeout is currently armed.
+    #[must_use]
+    const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Arms a one-shot flush timeout after `delay_us` microseconds (clamped to `>= 1 µs`).
+    ///
+    /// No-op when already armed so high-rate 8K reports within an active coalescing window make
+    /// zero syscalls.
+    fn arm(&mut self, delay_us: u64) -> Result<(), Errno> {
+        if self.armed {
+            return Ok(());
+        }
+        let spec = oneshot_timer_spec(delay_us);
+        timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &spec)?;
+        self.armed = true;
+        Ok(())
+    }
+
+    /// Arms or re-arms a one-shot timeout after `delay`, replacing any previously armed deadline
+    /// with a single `timerfd_settime` syscall and zero `calloop` source churn.
+    fn rearm_duration(&mut self, delay: Duration) -> Result<(), Errno> {
+        let delay_us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX).max(1);
+        let spec = oneshot_timer_spec(delay_us);
+        timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &spec)?;
+        self.armed = true;
+        Ok(())
+    }
+
+    /// Disarms any pending one-shot timeout and clears unread kernel expirations.
+    ///
+    /// No-op when not armed (zero syscalls).
+    fn cancel(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Err(err) = timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &DISARM_TIMER_SPEC)
+        {
+            warn!(?err, "failed to disarm pointer coalescing timerfd");
+        }
+    }
+
+    /// Drains any unread kernel expiration count from the persistent `timerfd`.
+    ///
+    /// Returns `true` only when a genuine expiration for the currently armed timeout was consumed.
+    /// If the timer was already disarmed (or disarmed and re-armed) earlier in the same
+    /// `epoll_wait` batch, the non-blocking read yields `EAGAIN` and returns `false` without
+    /// disturbing `self.armed`.
+    fn consume_expiration(&mut self) -> bool {
+        let mut buf = [0_u8; 8];
+        loop {
+            match rustix_read(&self.fd, &mut buf) {
+                Ok(8) => {
+                    let expirations = u64::from_ne_bytes(buf);
+                    if expirations > 0 {
+                        let was_armed = self.armed;
+                        self.armed = false;
+                        return was_armed;
+                    }
+                    return false;
+                }
+                Ok(_) => {
+                    self.armed = false;
+                    return false;
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => return false,
+                Err(err) => {
+                    warn!(?err, "failed to read pointer coalescing timerfd");
+                    self.armed = false;
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Builds a one-shot relative `Itimerspec` for `delay_us` microseconds (clamped to `>= 1 µs`).
+#[must_use]
+fn oneshot_timer_spec(delay_us: u64) -> Itimerspec {
+    let clamped_us = delay_us.max(1);
+    let secs = i64::try_from(clamped_us / 1_000_000).unwrap_or(i64::MAX);
+    let nanos = i64::try_from((clamped_us % 1_000_000) * 1_000).unwrap_or(999_999_000);
+    Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: secs,
+            tv_nsec: nanos,
+        },
+    }
+}
+
 /// Top-level `calloop` state for the native DRM/KMS + `libseat` + `libinput` backend.
 struct UdevLoopData {
     state: CompositorState,
@@ -591,6 +949,10 @@ struct UdevLoopData {
     session_active: bool,
     drm_device: DrmDevice,
     drm_node: DrmNode,
+    /// Probed kernel DRM async page-flip capabilities (`AtomicASyncPageFlip` / `ASyncPageFlip`).
+    async_flip_support: tearing_control::AsyncPageFlipSupport,
+    /// Shared GBM device for hardware DRM cursor-plane buffer allocation.
+    gbm: GbmDevice<DrmDeviceFd>,
     allocator: GbmAllocator<DrmDeviceFd>,
     exporter: GbmFramebufferExporter<DrmDeviceFd>,
     renderer: GlesRenderer,
@@ -600,14 +962,16 @@ struct UdevLoopData {
     outputs: SecondaryMap<OutputId, OutputSlot>,
     loop_handle: LoopHandle<'static, Self>,
     idle_timer_token: Option<RegistrationToken>,
+    /// One-shot wakeup timer for the earliest pending `wp-commit-timing-v1` deadline.
+    commit_timer_token: Option<RegistrationToken>,
     /// Monotonic origin timestamp for zero-allocation microsecond coalescing timestamps.
     loop_started_at: Instant,
     /// Lossless <=1000 Hz desktop pointer motion coalescer for 8000 Hz HID mice (bypassed 100%
     /// when `PointerConstraint::Locked` is active for FPS games).
     pointer_coalescer: DesktopPointerCoalescer,
-    /// One-shot `calloop::Timer` flushing deferred desktop pointer deltas within <= 1 ms when
-    /// mouse motion stops mid-window.
-    pointer_coalesce_timer: Option<RegistrationToken>,
+    /// Persistent `timerfd` flushing deferred desktop pointer deltas within <= 1 ms when mouse
+    /// motion stops mid-window (registered once at loop startup; zero source churn).
+    pointer_coalesce_timer: PointerCoalesceTimer,
     /// Timestamp of the last genuine user input event (avoids `calloop::Timer` churn on mouse motion).
     last_input_at: Instant,
     applied_config_generation: u64,
@@ -626,11 +990,44 @@ xwayland::delegate_xwm_backend!(UdevLoopData, state, |data: &mut Self| {
     apply_pending_redraw(data);
 });
 
+/// Probes DRM driver async page-flip capabilities (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` and
+/// `DRM_CAP_ASYNC_PAGE_FLIP`) once at device startup.
+fn probe_async_page_flip_support(drm_device: &DrmDevice) -> tearing_control::AsyncPageFlipSupport {
+    let atomic_async = drm_device
+        .get_driver_capability(DriverCapability::AtomicASyncPageFlip)
+        .is_ok_and(|val| val != 0);
+    let legacy_async = drm_device
+        .get_driver_capability(DriverCapability::ASyncPageFlip)
+        .is_ok_and(|val| val != 0);
+    tearing_control::AsyncPageFlipSupport {
+        atomic_async,
+        legacy_async,
+    }
+}
+
+/// Probes the `FB_ID` property handle on `plane_handle` for atomic async page-flip submission.
+fn probe_plane_fb_id_prop(
+    drm_device: &DrmDevice,
+    plane_handle: plane::Handle,
+) -> Option<property::Handle> {
+    let props = drm_device.get_properties(plane_handle).ok()?;
+    for &prop_handle in props.as_props_and_values().0 {
+        if let Ok(info) = drm_device.get_property(prop_handle)
+            && info.name().to_str() == Ok("FB_ID")
+        {
+            return Some(prop_handle);
+        }
+    }
+    None
+}
+
 /// Initialized DRM + GBM + EGL/GLES stack bound to `/dev/dri/card1`.
 struct Card1Graphics {
     drm_device: DrmDevice,
     drm_notifier: smithay::backend::drm::DrmDeviceNotifier,
     drm_node: DrmNode,
+    async_flip_support: tearing_control::AsyncPageFlipSupport,
+    gbm: GbmDevice<DrmDeviceFd>,
     allocator: GbmAllocator<DrmDeviceFd>,
     exporter: GbmFramebufferExporter<DrmDeviceFd>,
     renderer: GlesRenderer,
@@ -668,18 +1065,34 @@ fn open_card1_graphics(
         .ok()
         .flatten()
         .unwrap_or(drm_node);
+    let async_flip_support = probe_async_page_flip_support(&drm_device);
     info!(
         primary_node = ?drm_node.dev_path(),
         render_node = ?render_node.dev_path(),
         atomic = drm_device.is_atomic(),
+        atomic_async_page_flip = async_flip_support.atomic_async,
+        legacy_async_page_flip = async_flip_support.legacy_async,
         "initialized card1 DRM device"
     );
 
     let gbm = GbmDevice::new(drm_fd)
         .map_err(|err| CompositorError::Gbm(format!("failed to initialize GbmDevice: {err}")))?;
     let egl_display = create_egl_display(gbm.clone())?;
-    let egl_context = EGLContext::new(&egl_display)
-        .map_err(|err| CompositorError::Egl(format!("failed to create EGLContext: {err}")))?;
+    let egl_context = match EGLContext::new_with_priority(&egl_display, ContextPriority::High) {
+        Ok(ctx) => {
+            info!("created high-priority EGL context (EGL_IMG_context_priority=High)");
+            ctx
+        }
+        Err(err) => {
+            warn!(
+                ?err,
+                "high-priority EGL context rejected; falling back to default priority"
+            );
+            EGLContext::new(&egl_display).map_err(|fallback_err| {
+                CompositorError::Egl(format!("failed to create EGLContext: {fallback_err}"))
+            })?
+        }
+    };
     let renderer = create_gles_renderer(egl_context)?;
 
     let allocator = GbmAllocator::new(
@@ -690,12 +1103,14 @@ fn open_card1_graphics(
     // import client DMA-BUFs for zero-copy primary-plane Direct Scanout on `DP-1` whenever
     // `FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT` is enabled.
     let render_node_for_scanout = dmabuf::resolve_render_node(drm_node);
-    let exporter = GbmFramebufferExporter::new(gbm, Some(render_node_for_scanout));
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node_for_scanout));
 
     Ok(Card1Graphics {
         drm_device,
         drm_notifier,
         drm_node,
+        async_flip_support,
+        gbm,
         allocator,
         exporter,
         renderer,
@@ -703,6 +1118,7 @@ fn open_card1_graphics(
 }
 
 /// Runs the native DRM/KMS + `libseat` + `libinput` compositor on `/dev/dri/card1` until exit.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
     let (mut session, session_notifier) = LibSeatSession::new().map_err(|err| {
         CompositorError::Session(format!("failed to open libseat session: {err}"))
@@ -720,6 +1136,8 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         drm_device,
         drm_notifier,
         drm_node,
+        async_flip_support,
+        gbm,
         allocator,
         exporter,
         mut renderer,
@@ -738,12 +1156,8 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         .map_err(|err| CompositorError::Wayland(err.to_string()))?;
     let socket_name = socket.socket_name().to_os_string();
 
-    let mut state = CompositorState::new(
-        display_handle,
-        Topology::hardware_default(),
-        socket_name,
-        options,
-    )?;
+    let (scanner, initial_scanned, topology) = scan_initial_topology(&drm_device)?;
+    let mut state = CompositorState::new(display_handle, topology, socket_name, options)?;
     let ipc_socket_path = state.ipc_socket_path.clone();
 
     init_card1_protocols(&mut state, drm_node, &drm_device, &renderer);
@@ -760,23 +1174,48 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
     let mut event_loop: EventLoop<'static, UdevLoopData> =
         EventLoop::try_new().map_err(|err| CompositorError::EventLoop(err.to_string()))?;
     let loop_handle = event_loop.handle();
+    let pointer_coalesce_timer = PointerCoalesceTimer::new()?;
+    let protocol_loop_fd = state.clone_protocol_loop_fd()?;
 
     register_event_sources(
         &loop_handle,
         socket,
         wayland_fd,
+        protocol_loop_fd,
         &ipc_socket_path,
         session_notifier,
         drm_notifier,
         udev_backend,
         libinput_backend,
+        pointer_coalesce_timer.event_source(),
     )?;
 
-    maybe_start_xwayland(options, &state.display_handle, &loop_handle);
+    maybe_start_xwayland(options, &mut state, &loop_handle);
 
     let mut outputs = SecondaryMap::new();
     for (output_id, _) in state.core.topology.iter() {
-        outputs.insert(output_id, OutputSlot::default());
+        let deadline_timer = PointerCoalesceTimer::new()?;
+        let triple_timer = PointerCoalesceTimer::new()?;
+        loop_handle
+            .insert_source(deadline_timer.event_source(), move |_, _, data| {
+                handle_render_deadline_timer(data, output_id);
+                Ok(PostAction::Continue)
+            })
+            .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+        loop_handle
+            .insert_source(triple_timer.event_source(), move |_, _, data| {
+                handle_triple_buffer_timer(data, output_id);
+                Ok(PostAction::Continue)
+            })
+            .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+        outputs.insert(
+            output_id,
+            OutputSlot {
+                render_deadline_timer: Some(deadline_timer),
+                triple_buffer_timer: Some(triple_timer),
+                ..OutputSlot::default()
+            },
+        );
     }
 
     let applied_config_generation = state.config_generation;
@@ -789,18 +1228,21 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         session_active,
         drm_device,
         drm_node,
+        async_flip_support,
+        gbm,
         allocator,
         exporter,
         renderer,
         libinput_context,
         input_devices: Vec::new(),
-        scanner: DrmScanner::default(),
+        scanner,
         outputs,
         loop_handle,
         idle_timer_token: None,
+        commit_timer_token: None,
         loop_started_at: Instant::now(),
         pointer_coalescer: DesktopPointerCoalescer::default(),
-        pointer_coalesce_timer: None,
+        pointer_coalesce_timer,
         last_input_at: Instant::now(),
         applied_config_generation,
         render_cache,
@@ -809,7 +1251,7 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         scheduled_outputs_buf: Vec::with_capacity(4),
     };
 
-    initial_modeset(&mut loop_data)?;
+    initial_modeset(&mut loop_data, &initial_scanned)?;
     arm_idle_timer(&mut loop_data);
 
     let run_result = run_event_loop(&mut event_loop, &mut loop_data);
@@ -824,21 +1266,26 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
 /// Starts `XWayland` when enabled by CLI options, degrading gracefully without panicking on error.
 fn maybe_start_xwayland(
     options: &RuntimeOptions,
-    display_handle: &smithay::reexports::wayland_server::DisplayHandle,
+    state: &mut CompositorState,
     loop_handle: &LoopHandle<'static, UdevLoopData>,
 ) {
     if !options.xwayland {
         return;
     }
-    if let Err(err) = xwayland::start_xwayland(
-        display_handle,
+    match xwayland::start_xwayland(
+        &state.display_handle,
         loop_handle,
         |data: &mut UdevLoopData| &mut data.state,
         |data: &mut UdevLoopData| {
             schedule_all_active_outputs(data);
         },
     ) {
-        warn!(%err, "failed to start XWayland on native udev backend; continuing without X11 support");
+        Ok(display) => {
+            state.protocols.xwayland.set_pending_display(display);
+        }
+        Err(err) => {
+            warn!(%err, "failed to start XWayland on native udev backend; continuing without X11 support");
+        }
     }
 }
 
@@ -865,21 +1312,48 @@ fn run_event_loop(
 
     let loop_result = event_loop
         .run(None, loop_data, |data| {
+            let iter_started = Instant::now();
             data.state.cleanup_dead_windows();
             layer_shell::cleanup_dead_layers(&mut data.state);
             data.render_cache.prune(&data.state);
 
+            let t_dispatch = Instant::now();
             if let Err(err) = data.display.dispatch_clients(&mut data.state) {
                 error!(?err, "failed to dispatch wayland clients");
             }
+            let dispatch_ms = t_dispatch.elapsed().as_secs_f64() * 1_000.0;
+
+            let t_drain = Instant::now();
             drain_protocol_queues(data);
             drain_pending_backend_actions(data);
             sync_live_config_if_reloaded(data);
-            apply_pending_redraw(data);
-            flush_scheduled_outputs(data);
+            let drain_ms = t_drain.elapsed().as_secs_f64() * 1_000.0;
 
+            let t_redraw = Instant::now();
+            apply_pending_redraw(data);
+            let redraw_ms = t_redraw.elapsed().as_secs_f64() * 1_000.0;
+
+            let t_flush_out = Instant::now();
+            flush_scheduled_outputs(data);
+            let flush_out_ms = t_flush_out.elapsed().as_secs_f64() * 1_000.0;
+
+            let t_flush_clients = Instant::now();
             if let Err(err) = data.display.flush_clients() {
                 error!(?err, "failed to flush wayland clients");
+            }
+            let flush_clients_ms = t_flush_clients.elapsed().as_secs_f64() * 1_000.0;
+
+            let total_elapsed = iter_started.elapsed();
+            if total_elapsed >= SLOW_STALL_WARN_THRESHOLD {
+                warn!(
+                    total_ms = total_elapsed.as_secs_f64() * 1_000.0,
+                    dispatch_ms,
+                    drain_ms,
+                    redraw_ms,
+                    flush_out_ms,
+                    flush_clients_ms,
+                    "slow udev event-loop post-dispatch stall"
+                );
             }
             if !data.state.running {
                 loop_signal.stop();
@@ -942,12 +1416,14 @@ fn create_gles_renderer(context: EGLContext) -> Result<GlesRenderer, CompositorE
 fn register_event_sources(
     loop_handle: &LoopHandle<'static, UdevLoopData>,
     socket: ListeningSocketSource,
-    wayland_fd: std::os::fd::OwnedFd,
+    wayland_fd: OwnedFd,
+    protocol_loop_fd: OwnedFd,
     ipc_socket_path: &Path,
     session_notifier: smithay::backend::session::libseat::LibSeatSessionNotifier,
     drm_notifier: smithay::backend::drm::DrmDeviceNotifier,
     udev_backend: UdevBackend,
     libinput_backend: LibinputInputBackend,
+    pointer_coalesce_source: Generic<Arc<OwnedFd>>,
 ) -> Result<(), CompositorError> {
     // 1. Accept incoming Wayland clients on WAYLAND_DISPLAY.
     loop_handle
@@ -966,6 +1442,18 @@ fn register_event_sources(
                 }
                 drain_protocol_queues(data);
                 apply_pending_redraw(data);
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    // 2b. Dispatch nested protocol `calloop` (`ext-idle-notify-v1` timers & `wp-security-context-v1`
+    //     sandbox socket listeners) whenever its epoll fd becomes readable.
+    loop_handle
+        .insert_source(
+            Generic::new(protocol_loop_fd, Interest::READ, Mode::Level),
+            |_, _, data| {
+                data.state.dispatch_protocol_loop();
                 Ok(PostAction::Continue)
             },
         )
@@ -992,8 +1480,8 @@ fn register_event_sources(
 
     // 5. Decoupled per-CRTC DRM VBlank / page-flip completion notifications.
     loop_handle
-        .insert_source(drm_notifier, |event, _metadata, data| {
-            handle_drm_event(data, event);
+        .insert_source(drm_notifier, |event, metadata, data| {
+            handle_drm_event(data, event, *metadata);
         })
         .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
 
@@ -1008,6 +1496,15 @@ fn register_event_sources(
     loop_handle
         .insert_source(libinput_backend, |event, (), data| {
             handle_libinput_event(data, event);
+        })
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    // 8. Persistent one-shot timerfd flushing deferred 8K desktop pointer coalescing deltas
+    //    without per-burst calloop source insert/remove churn.
+    loop_handle
+        .insert_source(pointer_coalesce_source, |_, _, data| {
+            handle_pointer_coalesce_timer(data);
+            Ok(PostAction::Continue)
         })
         .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
 
@@ -1046,16 +1543,47 @@ pub(crate) fn is_target_drm_node(path: &Path) -> bool {
     path.file_name().and_then(OsStr::to_str) == Some(TARGET_DRM_NODE_NAME)
 }
 
-/// Scans connectors on startup and brings up matched outputs from `Topology::hardware_default()`.
-fn initial_modeset(data: &mut UdevLoopData) -> Result<(), CompositorError> {
-    let (scanned, _) = data.scanner.scan(&data.drm_device, true)?;
+/// Performs the initial forced DRM connector scan and populates discovered physical dimensions
+/// (mm) and EDID make/model into `Topology::hardware_default()` before publishing `wl_output`s.
+fn scan_initial_topology(
+    drm_device: &DrmDevice,
+) -> Result<(DrmScanner, Vec<ScannedConnector>, Topology), CompositorError> {
+    let mut scanner = DrmScanner::default();
+    let (connectors, _) = scanner.scan(drm_device, true)?;
+    let mut topology = Topology::hardware_default();
+    apply_scanned_physical_info(&mut topology, &connectors);
+    Ok((scanner, connectors, topology))
+}
+
+/// Populates discovered DRM/EDID physical dimensions (mm) and make/model into `topology`
+/// before `CompositorState::new` publishes initial `wl_output` globals.
+fn apply_scanned_physical_info(topology: &mut Topology, scanned: &[ScannedConnector]) {
+    for conn in scanned {
+        if conn.state != connector::State::Connected {
+            continue;
+        }
+        let Some((output_id, _)) = match_connector_to_topology(topology, &conn.name) else {
+            continue;
+        };
+        let physical = resolve_output_physical_info(conn.size_mm, conn.edid.as_ref());
+        if !physical.is_empty() {
+            let _ = topology.set_physical_info(output_id, physical);
+        }
+    }
+}
+
+/// Brings up matched outputs from `Topology::hardware_default()` using the startup connector scan.
+fn initial_modeset(
+    data: &mut UdevLoopData,
+    scanned: &[ScannedConnector],
+) -> Result<(), CompositorError> {
     let resources = data
         .drm_device
         .resource_handles()
         .map_err(|err| CompositorError::Drm(format!("failed to query DRM resources: {err}")))?;
 
     let mut matched_ids = Vec::new();
-    for conn in &scanned {
+    for conn in scanned {
         let Some((output_id, spec)) =
             match_connector_to_topology(&data.state.core.topology, &conn.name)
         else {
@@ -1143,6 +1671,9 @@ fn activate_scanned_connector(
             ))
         })?;
 
+    let physical = resolve_output_physical_info(conn.size_mm, conn.edid.as_ref());
+    data.state.update_output_physical_info(output_id, physical);
+
     let output = data
         .state
         .desktop
@@ -1167,8 +1698,11 @@ fn activate_scanned_connector(
     );
     output.set_preferred(output_mode);
 
+    let hw_cursor_enabled = !hw_cursor_disabled_by_env();
     let mut compositor = create_drm_compositor_with_fallback(
         &mut data.drm_device,
+        &data.gbm,
+        hw_cursor_enabled,
         &data.allocator,
         &data.exporter,
         &data.renderer,
@@ -1201,6 +1735,7 @@ fn activate_scanned_connector(
     let chosen_modifiers = compositor.modifiers().to_vec();
     let refresh_mhz = drm_mode_refresh_mhz(&selected_mode);
     let (mode_w, mode_h) = selected_mode.size();
+    let primary_fb_id_prop = probe_plane_fb_id_prop(&data.drm_device, compositor.plane());
 
     info!(
         connector = %conn.name,
@@ -1213,6 +1748,8 @@ fn activate_scanned_connector(
         ?vrr_support,
         vrr_active,
         hdr_capable = hdr_props.is_some(),
+        async_fb_prop = primary_fb_id_prop.is_some(),
+        hw_cursor_enabled,
         "activated DRM output with independent DrmCompositor"
     );
 
@@ -1225,8 +1762,20 @@ fn activate_scanned_connector(
             hdr: hdr_state,
             applied_hdr_generation: data.state.hdr_render_generation,
             async_tearing_requested: false,
+            primary_fb_id_prop,
+            async_fallback_latched: false,
+            pending_async_flip: None,
+            current_async_flip: None,
+            pending_presentations: VecDeque::with_capacity(2),
+            presentation_seq: 0,
+            mode_refresh_mhz: refresh_mhz,
+            last_vblank_at: None,
+            estimated_render_time: INITIAL_ESTIMATED_RENDER_TIME,
+            cursor_plane_fallback: !hw_cursor_enabled,
+            last_frame_used_cursor_plane: false,
         });
         slot.park_reason = None;
+        slot.scene_dirty = true;
         slot.render_state.mark_dirty();
     }
 
@@ -1475,12 +2024,25 @@ fn partition_drm_render_formats(renderer_formats: &[Format]) -> (Vec<Format>, Ve
     (primary, fallback)
 }
 
+/// Returns `true` when the user explicitly disabled DRM hardware cursor planes via
+/// `GWM_DISABLE_HW_CURSOR=1|true|yes` (kill-switch for driver troubleshooting).
+fn hw_cursor_disabled_by_env() -> bool {
+    std::env::var("GWM_DISABLE_HW_CURSOR").is_ok_and(|val| {
+        matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 /// Allocates a [`GbmDrmCompositor`] using queried EGL render formats/modifiers, logging the
 /// chosen `(Fourcc, &[Modifier])` and automatically falling back to linear/implicit modifiers
 /// if explicit NVIDIA modifiers are rejected during surface initialization.
 #[allow(clippy::too_many_arguments)]
 fn create_drm_compositor_with_fallback(
     drm_device: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    hw_cursor_enabled: bool,
     allocator: &GbmAllocator<DrmDeviceFd>,
     exporter: &GbmFramebufferExporter<DrmDeviceFd>,
     renderer: &GlesRenderer,
@@ -1498,6 +2060,7 @@ fn create_drm_compositor_with_fallback(
         .collect();
     let (primary_formats, fallback_formats) = partition_drm_render_formats(&renderer_formats);
     let cursor_size = drm_device.cursor_size();
+    let cursor_gbm = hw_cursor_enabled.then(|| gbm.clone());
 
     // Attempt 1: Deterministic explicit vendor/tiled modifiers (no `Modifier::Invalid` mixed in).
     let surface = drm_device
@@ -1517,7 +2080,7 @@ fn create_drm_compositor_with_fallback(
         PREFERRED_COLOR_FORMATS,
         primary_formats,
         cursor_size,
-        None,
+        cursor_gbm.clone(),
     ) {
         Ok(compositor) => Ok(compositor),
         Err(explicit_err) => {
@@ -1544,7 +2107,7 @@ fn create_drm_compositor_with_fallback(
                 PREFERRED_COLOR_FORMATS,
                 fallback_formats,
                 cursor_size,
-                None,
+                cursor_gbm,
             )
             .map_err(|err| {
                 CompositorError::Drm(format!(
@@ -1556,7 +2119,8 @@ fn create_drm_compositor_with_fallback(
 }
 
 /// Handles decoupled per-CRTC `DrmEvent::VBlank(crtc)` and DRM error notifications.
-fn handle_drm_event(data: &mut UdevLoopData, event: DrmEvent) {
+#[allow(clippy::too_many_lines)]
+fn handle_drm_event(data: &mut UdevLoopData, event: DrmEvent, metadata: Option<DrmEventMetadata>) {
     match event {
         DrmEvent::VBlank(crtc_handle) => {
             if !data.session_active {
@@ -1567,40 +2131,128 @@ fn handle_drm_event(data: &mut UdevLoopData, event: DrmEvent) {
                 return;
             };
 
+            let vblank_instant = Instant::now();
+            let fallback_now = Duration::from(data.state.clock.now());
+            let (pres_time, has_hw_clock) =
+                frame_pacing::drm_event_monotonic_time(metadata.as_ref(), fallback_now);
+            let mut completed_presentation: Option<(
+                frame_pacing::PendingPresentationFeedbacks,
+                smithay::wayland::presentation::Refresh,
+                u64,
+                smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+            )> = None;
+            let mut frame_submitted_failed = false;
+
+            cancel_render_deadline_timer(data, output_id);
+            cancel_triple_buffer_timer(data, output_id);
+
             if let Some(slot) = data.outputs.get_mut(output_id)
                 && let Some(active) = slot.active.as_mut()
             {
-                match active.compositor.frame_submitted() {
-                    Ok(Some(mut released)) => {
-                        // Drop sampled client Wayland buffers post-vblank so explicit-sync
-                        // release timelines signal accurately, while recycling Vec capacity.
-                        released.clear();
-                        slot.spare_retained_buffers = released;
+                active.last_vblank_at = Some(vblank_instant);
+                if let Some(completed_async) = active.pending_async_flip.take() {
+                    if let Some(mut prev_async) = active.current_async_flip.replace(completed_async)
+                    {
+                        prev_async.retained.clear();
+                        slot.spare_retained_buffers = prev_async.retained;
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(?crtc_handle, ?err, "frame_submitted failed on vblank");
+                } else {
+                    match active.compositor.frame_submitted() {
+                        Ok(Some(mut released)) => {
+                            // Drop sampled client Wayland buffers post-vblank so explicit-sync
+                            // release timelines signal accurately, while recycling Vec capacity.
+                            released.clear();
+                            slot.spare_retained_buffers = released;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(?crtc_handle, ?err, "frame_submitted failed on vblank");
+                            frame_submitted_failed = true;
+                        }
+                    }
+                    // A vsync flip has now replaced any older async scanout framebuffer.
+                    if let Some(mut prev_async) = active.current_async_flip.take() {
+                        prev_async.retained.clear();
+                        slot.spare_retained_buffers = prev_async.retained;
+                    }
+                }
+
+                let seq = if let Some(meta) = metadata {
+                    let s = u64::from(meta.sequence);
+                    active.presentation_seq = s;
+                    s
+                } else {
+                    active.presentation_seq = active.presentation_seq.saturating_add(1);
+                    active.presentation_seq
+                };
+                let refresh =
+                    frame_pacing::presentation_refresh(active.mode_refresh_mhz, active.vrr.active);
+                if let Some(entry) = active.pending_presentations.pop_front() {
+                    let flags =
+                        frame_pacing::presentation_flags(frame_pacing::PresentationOutcome {
+                            vsync: !entry.is_async,
+                            hw_clock: has_hw_clock,
+                            hw_completion: true,
+                            zero_copy: entry.direct_scanout,
+                        });
+                    completed_presentation = Some((entry.feedbacks, refresh, seq, flags));
+                }
+                if frame_submitted_failed {
+                    while let Some(mut orphaned) = active.pending_presentations.pop_front() {
+                        orphaned.feedbacks.discard_all();
                     }
                 }
             }
 
+            if let Some((mut pending, refresh, seq, flags)) = completed_presentation
+                && let Some(output) = data.state.desktop.outputs.get(output_id)
+            {
+                pending.presented(output, pres_time, refresh, seq, flags);
+            }
+
             cancel_fallback_frame_callback_timer(data, output_id);
+
+            // Signal `wp-fifo-v1` barriers and due `wp-commit-timing-v1` timestamps for this CRTC.
+            let now = data.state.clock.now();
+            let barriers_cleared = frame_pacing::signal_output_frame_barriers(
+                &mut data.state,
+                output_id,
+                Timestamp::from(now),
+            );
+
+            // Flush any VBlank-throttled interactive resize configure for this output right before
+            // waking clients with `wl_surface::frame` so the client receives both in one flush.
+            data.state.flush_pending_resize_configure(Some(output_id));
 
             // Deliver `wl_surface::frame` callbacks ONLY for this CRTC's output so DP-1 (240 Hz)
             // and HDMI-A-1 (100 Hz) remain completely decoupled.
-            render::send_output_frame_callbacks(
-                &data.state,
-                output_id,
-                data.state.clock.now(),
-                Some(Duration::ZERO),
-            );
+            render::send_output_frame_callbacks(&data.state, output_id, now, Some(Duration::ZERO));
 
-            let should_render_next = data
-                .outputs
-                .get_mut(output_id)
-                .is_some_and(|slot| slot.render_state.on_vblank());
-            if should_render_next {
+            if frame_submitted_failed {
+                if let Some(slot) = data.outputs.get_mut(output_id) {
+                    slot.scene_dirty = true;
+                    slot.render_state.on_vblank_submit_error();
+                }
                 render_output(data, output_id);
+            } else {
+                let next_action = data
+                    .outputs
+                    .get_mut(output_id)
+                    .map_or(VBlankNextAction::Idle, |slot| slot.render_state.on_vblank());
+                match next_action {
+                    VBlankNextAction::KeepWaitingForPromoted => {
+                        // `frame_submitted()` just promoted the triple-buffered `queued_frame`
+                        // to `pending_frame`; re-arm the missed-vblank watchdog for it.
+                        arm_triple_buffer_timer(data, output_id);
+                    }
+                    VBlankNextAction::ScheduleNext => {
+                        schedule_or_render_output(data, output_id);
+                    }
+                    VBlankNextAction::Idle => {}
+                }
+            }
+            if barriers_cleared {
+                apply_pending_redraw(data);
             }
 
             // If DP-1 deferred an HDR transition waiting for this output's in-flight flip on the
@@ -1620,6 +2272,16 @@ fn handle_drm_event(data: &mut UdevLoopData, event: DrmEvent) {
                 if should_render_hdr {
                     render_output(data, hdr_out_id);
                 }
+            }
+            let vblank_elapsed = vblank_instant.elapsed();
+            if vblank_elapsed >= SLOW_STALL_WARN_THRESHOLD {
+                warn!(
+                    ?output_id,
+                    total_ms = vblank_elapsed.as_secs_f64() * 1_000.0,
+                    barriers_cleared,
+                    frame_submitted_failed,
+                    "slow DRM VBlank handler stall"
+                );
             }
         }
         DrmEvent::Error(err) => {
@@ -1736,14 +2398,26 @@ fn handle_session_event(data: &mut UdevLoopData, event: SessionEvent) {
             reset_all_outputs_hdr_to_sdr(data);
             data.session_active = false;
             data.state.protocols.screencopy.fail_all_pending();
+            data.state.protocols.image_copy_capture.fail_all_pending();
             pointer_constraints::deactivate_active_constraint(&mut data.state);
             cancel_pointer_coalesce_timer(data);
             data.pointer_coalescer.reset();
             cancel_idle_timer(data);
+            cancel_commit_timer(data);
             cancel_all_fallback_frame_callback_timers(data);
+            frame_pacing::signal_all_fifo_barriers(&mut data.state);
             data.libinput_context.suspend();
             data.drm_device.pause();
             for (_, slot) in &mut data.outputs {
+                if let Some(active) = slot.active.as_mut() {
+                    while let Some(mut entry) = active.pending_presentations.pop_front() {
+                        entry.feedbacks.discard_all();
+                    }
+                    active.pending_async_flip = None;
+                    active.current_async_flip = None;
+                    active.last_vblank_at = None;
+                }
+                slot.scene_dirty = true;
                 slot.render_state.reset();
             }
         }
@@ -1817,7 +2491,18 @@ fn is_user_activity_event<B: InputBackend>(event: &InputEvent<B>) -> bool {
         InputEvent::PointerButton { event } => is_button_activity(event.state()),
         InputEvent::PointerMotion { .. }
         | InputEvent::PointerMotionAbsolute { .. }
-        | InputEvent::PointerAxis { .. } => true,
+        | InputEvent::PointerAxis { .. }
+        | InputEvent::GestureSwipeBegin { .. }
+        | InputEvent::GestureSwipeUpdate { .. }
+        | InputEvent::GesturePinchBegin { .. }
+        | InputEvent::GesturePinchUpdate { .. }
+        | InputEvent::GestureHoldBegin { .. }
+        | InputEvent::TouchDown { .. }
+        | InputEvent::TouchMotion { .. }
+        | InputEvent::TabletToolAxis { .. }
+        | InputEvent::TabletToolProximity { .. }
+        | InputEvent::TabletToolTip { .. }
+        | InputEvent::TabletToolButton { .. } => true,
         _ => false,
     }
 }
@@ -1839,51 +2524,47 @@ fn monotonic_now_us(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Cancels any pending one-shot desktop pointer coalescing flush timer.
+/// Disarms any pending one-shot desktop pointer coalescing flush timeout without removing the
+/// persistent `timerfd` source from `calloop`.
 fn cancel_pointer_coalesce_timer(data: &mut UdevLoopData) {
-    if let Some(token) = data.pointer_coalesce_timer.take() {
-        data.loop_handle.remove(token);
+    data.pointer_coalesce_timer.cancel();
+}
+
+/// Arms the persistent one-shot `timerfd` for deferred desktop pointer motion (zero syscalls while
+/// already armed, zero `calloop` source churn).
+fn arm_pointer_coalesce_timer(data: &mut UdevLoopData, delay_us: u64) {
+    if data.pointer_coalesce_timer.is_armed() || !data.session_active {
+        return;
+    }
+    if let Err(err) = data.pointer_coalesce_timer.arm(delay_us) {
+        warn!(?err, "failed to arm desktop pointer coalescing flush timer");
+        let now_us = monotonic_now_us(data.loop_started_at);
+        if let Some(motion) = data.pointer_coalescer.flush(now_us) {
+            dispatch_coalesced_desktop_motion(data, motion);
+        }
     }
 }
 
-/// Arms a one-shot flush timer for deferred desktop pointer motion (zero churn while already armed).
-fn arm_pointer_coalesce_timer(data: &mut UdevLoopData, delay_us: u64) {
-    if data.pointer_coalesce_timer.is_some() || !data.session_active {
+/// Handles readability on the persistent pointer-coalescing `timerfd`.
+fn handle_pointer_coalesce_timer(data: &mut UdevLoopData) {
+    if !data.pointer_coalesce_timer.consume_expiration() {
         return;
     }
-    let delay = Duration::from_micros(delay_us.max(1));
-    match data
-        .loop_handle
-        .insert_source(Timer::from_duration(delay), move |_, (), loop_data| {
-            loop_data.pointer_coalesce_timer = None;
-            if !loop_data.session_active {
-                loop_data.pointer_coalescer.reset();
-                return TimeoutAction::Drop;
-            }
-            let now_us = monotonic_now_us(loop_data.loop_started_at);
-            if let Some(motion) = loop_data.pointer_coalescer.flush(now_us) {
-                dispatch_coalesced_desktop_motion(loop_data, motion);
-                apply_pending_redraw(loop_data);
-            }
-            TimeoutAction::Drop
-        }) {
-        Ok(token) => {
-            data.pointer_coalesce_timer = Some(token);
-        }
-        Err(err) => {
-            warn!(?err, "failed to arm desktop pointer coalescing flush timer");
-            let now_us = monotonic_now_us(data.loop_started_at);
-            if let Some(motion) = data.pointer_coalescer.flush(now_us) {
-                dispatch_coalesced_desktop_motion(data, motion);
-            }
-        }
+    if !data.session_active {
+        data.pointer_coalescer.reset();
+        return;
+    }
+    let now_us = monotonic_now_us(data.loop_started_at);
+    if let Some(motion) = data.pointer_coalescer.flush(now_us) {
+        dispatch_coalesced_desktop_motion(data, motion);
+        apply_pending_redraw(data);
     }
 }
 
 /// Dispatches a single coalesced desktop motion payload and marks only affected outputs dirty.
 fn dispatch_coalesced_desktop_motion(data: &mut UdevLoopData, motion: CoalescedMotion) {
     let old_pointer = data.state.pointer_location;
-    let was_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+    let was_cursor_visible = data.state.has_visible_pointer_overlay();
 
     match motion {
         CoalescedMotion::Relative(rel) => {
@@ -1940,39 +2621,55 @@ fn mark_pointer_move_dirty_outputs(
     old_pointer: LogicalPoint,
     was_cursor_visible: bool,
 ) {
-    let is_cursor_visible = !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+    let is_cursor_visible = data.state.has_visible_pointer_overlay();
     let pointer_dirty = pointer_motion_dirty_outputs(
         &data.state.core.topology,
         old_pointer,
         data.state.pointer_location,
         was_cursor_visible || is_cursor_visible,
     );
-    if !pointer_dirty.is_empty() {
-        for (output_id, _) in data.state.core.topology.iter() {
-            if pointer_dirty.contains(output_id) {
-                data.state.pending_redraw.dirty.mark(output_id);
+    if !pointer_dirty.is_empty() && data.session_active {
+        for (output_id, record) in data.state.core.topology.iter() {
+            if record.presence == OutputPresence::Active
+                && pointer_dirty.contains(output_id)
+                && let Some(slot) = data.outputs.get_mut(output_id)
+                && slot.active.is_some()
+            {
+                // Intentionally do NOT set `slot.scene_dirty = true` here: if only the cursor
+                // moved (no window drag, hover, or client commit), the post-process shader pass
+                // reuses its cached offscreen FBO with zero GLES work while `DrmCompositor`
+                // repositions the hardware cursor plane directly.
+                slot.render_state.mark_dirty();
             }
         }
     }
 }
 
 /// Handles `libinput` device add/remove and keyboard/pointer events.
+#[allow(clippy::too_many_lines)]
 fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInputBackend>) {
     match event {
         InputEvent::DeviceAdded { mut device } => {
             apply_input_config_to_device(&mut device, &data.state.config.input);
+            input_ext::on_tablet_device_added(&data.state, &device);
             info!(
                 device = device.name(),
                 sysname = device.sysname(),
                 accel_profile = ?data.state.config.input.accel_profile,
                 pointer_speed = data.state.config.input.clamped_pointer_speed(),
                 natural_scroll = data.state.config.input.natural_scroll,
+                tap_to_click = data.state.config.input.tap_to_click,
+                disable_while_typing = data.state.config.input.disable_while_typing,
+                middle_emulation = ?data.state.config.input.middle_emulation,
+                scroll_method = ?data.state.config.input.scroll_method,
+                left_handed = data.state.config.input.left_handed,
                 "configured new libinput device"
             );
             data.input_devices.push(device);
             return;
         }
         InputEvent::DeviceRemoved { device } => {
+            input_ext::on_tablet_device_removed(&data.state, &device);
             info!(
                 device = device.name(),
                 sysname = device.sysname(),
@@ -1991,6 +2688,7 @@ fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInpu
     let is_user_activity = is_user_activity_event(&event);
     let was_user_parked = is_user_activity && has_user_parked_outputs(data);
 
+    let mut deferred_motion = false;
     match event {
         InputEvent::PointerMotion { event } => {
             // CRITICAL: Keep locked FPS relative pointer motion 100% unthrottled (raw 8000 Hz)
@@ -2018,6 +2716,7 @@ fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInpu
                     utime_us,
                     time_msec,
                 );
+                deferred_motion = matches!(action, CoalesceAction::Deferred { .. });
                 handle_coalesced_motion_action(data, action);
             }
         }
@@ -2039,6 +2738,7 @@ fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInpu
                 let action = data
                     .pointer_coalescer
                     .push_absolute(now_us, raw.x, raw.y, utime_us, time_msec);
+                deferred_motion = matches!(action, CoalesceAction::Deferred { .. });
                 handle_coalesced_motion_action(data, action);
             }
         }
@@ -2047,11 +2747,20 @@ fn handle_libinput_event(data: &mut UdevLoopData, event: InputEvent<LibinputInpu
             // so clicks and shortcuts always land at the exact latest cursor position.
             flush_pending_desktop_motion(data);
             let old_pointer = data.state.pointer_location;
-            let was_cursor_visible =
-                !matches!(data.state.cursor.status(), CursorImageStatus::Hidden);
+            let was_cursor_visible = data.state.has_visible_pointer_overlay();
             input::process_input_event_with_scale(&mut data.state, other, None);
             mark_pointer_move_dirty_outputs(data, old_pointer, was_cursor_visible);
         }
+    }
+
+    // Fast path for deferred 8000 Hz desktop motion: no state mutated and no outputs woke, so
+    // skip backend action draining, config reload checks, and redraw/occlusion passes.
+    if deferred_motion && !was_user_parked {
+        if is_user_activity {
+            data.last_input_at = Instant::now();
+            ensure_idle_timer_armed(data);
+        }
+        return;
     }
 
     // If a keybinding explicitly queued a DPMS action (e.g. `DpmsToggle`), let that action
@@ -2128,10 +2837,16 @@ fn apply_dpms_action(data: &mut UdevLoopData, action: DpmsAction, target: Option
 /// preserving every window's logical bounds in `WindowArena` and `Space`.
 fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason) {
     cancel_fallback_frame_callback_timer(data, output_id);
+    cancel_render_deadline_timer(data, output_id);
+    cancel_triple_buffer_timer(data, output_id);
     data.state
         .protocols
         .screencopy
         .fail_pending_for_output(output_id);
+    data.state
+        .protocols
+        .image_copy_capture
+        .stop_sessions_for_output(output_id);
     data.state.update_output_telemetry(output_id, false, false);
     if data
         .state
@@ -2145,17 +2860,22 @@ fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason)
     cancel_hdr_retry_timer(data, output_id);
     if let Some(slot) = data.outputs.get_mut(output_id) {
         slot.hdr_waiting_other_vblank = false;
-        if let Some(mut active) = slot.active.take()
-            && data.session_active
-        {
-            if let Err(err) = active.compositor.clear() {
-                debug!(
-                    ?output_id,
-                    ?err,
-                    "DrmCompositor::clear returned error while parking"
-                );
+        if let Some(mut active) = slot.active.take() {
+            while let Some(mut entry) = active.pending_presentations.pop_front() {
+                entry.feedbacks.discard_all();
             }
-            let _ = active.hdr.reset_to_sdr(data.drm_device.device_fd(), false);
+            active.pending_async_flip = None;
+            active.current_async_flip = None;
+            if data.session_active {
+                if let Err(err) = active.compositor.clear() {
+                    debug!(
+                        ?output_id,
+                        ?err,
+                        "DrmCompositor::clear returned error while parking"
+                    );
+                }
+                let _ = active.hdr.reset_to_sdr(data.drm_device.device_fd(), false);
+            }
         }
         slot.park_reason = Some(reason);
         slot.render_state.reset();
@@ -2166,10 +2886,16 @@ fn park_output(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason)
 /// Parks an output's logical presence when no active CRTC was created yet (e.g. disconnected on boot).
 fn park_output_logical_only(data: &mut UdevLoopData, output_id: OutputId, reason: ParkReason) {
     cancel_fallback_frame_callback_timer(data, output_id);
+    cancel_render_deadline_timer(data, output_id);
+    cancel_triple_buffer_timer(data, output_id);
     data.state
         .protocols
         .screencopy
         .fail_pending_for_output(output_id);
+    data.state
+        .protocols
+        .image_copy_capture
+        .stop_sessions_for_output(output_id);
     data.state.update_output_telemetry(output_id, false, false);
     if let Some(slot) = data.outputs.get_mut(output_id) {
         slot.active = None;
@@ -2193,6 +2919,7 @@ fn wake_output(data: &mut UdevLoopData, output_id: OutputId) -> Result<(), Compo
         set_topology_presence_and_emit(&mut data.state, output_id, OutputPresence::Active);
         if let Some(slot) = data.outputs.get_mut(output_id) {
             slot.park_reason = None;
+            slot.scene_dirty = true;
             slot.render_state.mark_dirty();
         }
         data.last_input_at = Instant::now();
@@ -2284,6 +3011,7 @@ fn set_topology_presence_and_emit(
         warn!(?output_id, ?presence, %err, "failed to update output presence");
         return;
     }
+    state.sync_output_windows_suspended_state(output_id);
     if let Some(record) = state.core.topology.get(output_id) {
         let snapshot = OutputSnapshot::from_record(output_id, record);
         state.emit_ipc_event(&IpcEvent::OutputPresenceChanged { output: snapshot });
@@ -2398,8 +3126,9 @@ pub(crate) fn should_inhibit_idle(state: &CompositorState) -> bool {
     has_fullscreen || companion::has_active_idle_inhibitor(state)
 }
 
-/// Applies `[input]` pointer settings (`accel_profile`, `pointer_speed`, `natural_scroll`)
-/// to a single connected `libinput` device.
+/// Applies `[input]` pointer/touchpad settings (`accel_profile`, `pointer_speed`,
+/// `natural_scroll`, `tap_to_click`, `disable_while_typing`, `middle_emulation`, `scroll_method`,
+/// `left_handed`) to a single connected `libinput` device.
 fn apply_input_config_to_device(device: &mut LibinputDevice, cfg: &InputConfig) {
     if device.config_accel_is_available() {
         let profile = libinput_accel_profile(cfg.accel_profile);
@@ -2430,6 +3159,65 @@ fn apply_input_config_to_device(device: &mut LibinputDevice, cfg: &InputConfig) 
             natural_scroll = cfg.natural_scroll,
             ?err,
             "libinput device rejected natural scroll setting"
+        );
+    }
+
+    if device.config_tap_finger_count() > 0
+        && let Err(err) = device.config_tap_set_enabled(cfg.tap_to_click)
+    {
+        debug!(
+            device = device.name(),
+            tap_to_click = cfg.tap_to_click,
+            ?err,
+            "libinput device rejected tap-to-click setting"
+        );
+    }
+
+    if device.config_dwt_is_available()
+        && let Err(err) = device.config_dwt_set_enabled(cfg.disable_while_typing)
+    {
+        debug!(
+            device = device.name(),
+            disable_while_typing = cfg.disable_while_typing,
+            ?err,
+            "libinput device rejected disable-while-typing setting"
+        );
+    }
+
+    if let Some(middle_emulation) = cfg.middle_emulation
+        && device.config_middle_emulation_is_available()
+        && let Err(err) = device.config_middle_emulation_set_enabled(middle_emulation)
+    {
+        debug!(
+            device = device.name(),
+            middle_emulation,
+            ?err,
+            "libinput device rejected middle-emulation setting"
+        );
+    }
+
+    if let Some(method) = cfg.scroll_method {
+        let libinput_method = libinput_scroll_method(method);
+        if device.config_scroll_methods().contains(&libinput_method)
+            && let Err(err) = device.config_scroll_set_method(libinput_method)
+        {
+            debug!(
+                device = device.name(),
+                ?method,
+                ?err,
+                "libinput device rejected scroll method setting"
+            );
+        }
+    }
+
+    if device.config_left_handed_is_available()
+        && let Err(err) = device.config_left_handed_set(cfg.left_handed)
+    {
+        debug!(
+            device = device.name(),
+            left_handed = cfg.left_handed,
+            ?err,
+            "libinput device rejected left-handed setting"
         );
     }
 }
@@ -2468,6 +3256,17 @@ const fn libinput_accel_profile(profile: AccelProfile) -> LibinputAccelProfile {
     match profile {
         AccelProfile::Flat => LibinputAccelProfile::Flat,
         AccelProfile::Adaptive => LibinputAccelProfile::Adaptive,
+    }
+}
+
+/// Maps `gwm_core::ScrollMethod` to `libinput`'s `ScrollMethod`.
+#[must_use]
+const fn libinput_scroll_method(method: ScrollMethod) -> LibinputScrollMethod {
+    match method {
+        ScrollMethod::NoScroll => LibinputScrollMethod::NoScroll,
+        ScrollMethod::TwoFinger => LibinputScrollMethod::TwoFinger,
+        ScrollMethod::Edge => LibinputScrollMethod::Edge,
+        ScrollMethod::OnButtonDown => LibinputScrollMethod::OnButtonDown,
     }
 }
 
@@ -2521,7 +3320,7 @@ fn arm_fallback_frame_callback_timer(data: &mut UdevLoopData, output_id: OutputI
     };
     if slot.active.is_none()
         || slot.frame_callback_timer.is_some()
-        || matches!(slot.render_state, RenderState::WaitingForVBlank { .. })
+        || slot.render_state.is_flip_in_flight()
     {
         return;
     }
@@ -2541,7 +3340,7 @@ fn arm_fallback_frame_callback_timer(data: &mut UdevLoopData, output_id: OutputI
                 slot.frame_callback_timer = None;
                 if !loop_data.session_active
                     || slot.active.is_none()
-                    || matches!(slot.render_state, RenderState::WaitingForVBlank { .. })
+                    || slot.render_state.is_flip_in_flight()
                 {
                     return TimeoutAction::Drop;
                 }
@@ -2578,17 +3377,181 @@ fn cancel_fallback_frame_callback_timer(data: &mut UdevLoopData, output_id: Outp
     }
 }
 
-/// Cancels all per-output fallback frame-callback and HDR retry timers (used on VT pause and shutdown).
+/// Disarms any armed `VBlank`-phased render deadline `timerfd` for `output_id` (zero source churn).
+fn cancel_render_deadline_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    if let Some(slot) = data.outputs.get_mut(output_id)
+        && let Some(timer) = slot.render_deadline_timer.as_mut()
+    {
+        timer.cancel();
+    }
+}
+
+/// Handles readability on `output_id`'s persistent `VBlank`-phased render deadline `timerfd`.
+fn handle_render_deadline_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    let expired = data
+        .outputs
+        .get_mut(output_id)
+        .and_then(|slot| slot.render_deadline_timer.as_mut())
+        .is_some_and(PointerCoalesceTimer::consume_expiration);
+    if !expired {
+        return;
+    }
+    let should_render = data.outputs.get_mut(output_id).is_some_and(|slot| {
+        data.session_active && slot.active.is_some() && slot.render_state.on_deadline_fired()
+    });
+    if should_render {
+        render_output(data, output_id);
+    }
+}
+
+/// Arms `output_id`'s persistent `VBlank`-phased render deadline `timerfd` for `delay`.
+fn arm_render_deadline_timer(data: &mut UdevLoopData, output_id: OutputId, delay: Duration) {
+    if !data.session_active {
+        return;
+    }
+    let armed = data
+        .outputs
+        .get_mut(output_id)
+        .and_then(|slot| {
+            let timer = slot.render_deadline_timer.as_mut()?;
+            match timer.rearm_duration(delay) {
+                Ok(()) => {
+                    slot.render_state.arm_deadline();
+                    Some(())
+                }
+                Err(err) => {
+                    warn!(?output_id, ?err, "failed to arm render deadline timerfd");
+                    None
+                }
+            }
+        })
+        .is_some();
+    if !armed {
+        render_output(data, output_id);
+    }
+}
+
+/// Disarms any armed dynamic triple-buffering missed-`VBlank` watchdog `timerfd` for `output_id`.
+fn cancel_triple_buffer_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    if let Some(slot) = data.outputs.get_mut(output_id)
+        && let Some(timer) = slot.triple_buffer_timer.as_mut()
+    {
+        timer.cancel();
+    }
+}
+
+/// Handles readability on `output_id`'s persistent dynamic triple-buffering watchdog `timerfd`.
+fn handle_triple_buffer_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    let expired = data
+        .outputs
+        .get_mut(output_id)
+        .and_then(|slot| slot.triple_buffer_timer.as_mut())
+        .is_some_and(PointerCoalesceTimer::consume_expiration);
+    if !expired {
+        return;
+    }
+    let should_queue_second = data.outputs.get_mut(output_id).is_some_and(|slot| {
+        let can_triple = slot.active.as_ref().is_some_and(|active| {
+            !active.vrr.active
+                && !active.async_tearing_requested
+                && active.pending_async_flip.is_none()
+        });
+        data.session_active
+            && can_triple
+            && !slot.hdr_waiting_other_vblank
+            && matches!(
+                slot.render_state,
+                RenderState::WaitingForVBlank { dirty: true }
+            )
+    });
+    if should_queue_second {
+        trace!(
+            ?output_id,
+            "heavy frame missed VBlank; pre-rendering dynamic triple-buffered frame"
+        );
+        render_output(data, output_id);
+    }
+}
+
+/// Arms the GNOME Mutter-style dynamic triple-buffering watchdog slightly past the expected
+/// `VBlank` for the currently in-flight frame. If `VBlank` arrives on time, the `timerfd` is
+/// disarmed with zero added latency and zero `calloop` source churn; if the GPU overruns `VBlank`
+/// while new damage is pending, the watchdog pre-renders frame #2 into `DrmCompositor.queued_frame`
+/// so GPU clocks stay boosted and the next `VBlank` flips immediately with zero pipeline bubble.
+fn arm_triple_buffer_timer(data: &mut UdevLoopData, output_id: OutputId) {
+    if !data.session_active {
+        return;
+    }
+    let delay = {
+        let Some(slot) = data.outputs.get(output_id) else {
+            return;
+        };
+        let Some(active) = slot.active.as_ref() else {
+            return;
+        };
+        if active.vrr.active
+            || active.async_tearing_requested
+            || active.pending_async_flip.is_some()
+            || slot.hdr_waiting_other_vblank
+            || !matches!(slot.render_state, RenderState::WaitingForVBlank { .. })
+        {
+            return;
+        }
+        let period = frame_pacing::refresh_period_from_mhz(active.mode_refresh_mhz);
+        if period.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let target = if let Some(last) = active.last_vblank_at {
+            let elapsed = now.saturating_duration_since(last);
+            let period_ns = period.as_nanos().max(1);
+            let periods_ahead = u32::try_from(elapsed.as_nanos() / period_ns)
+                .unwrap_or(1)
+                .saturating_add(1);
+            last + period.saturating_mul(periods_ahead) + TRIPLE_BUFFER_MISSED_VBLANK_GRACE
+        } else {
+            now + period + TRIPLE_BUFFER_MISSED_VBLANK_GRACE
+        };
+        target
+            .saturating_duration_since(now)
+            .max(Duration::from_micros(500))
+    };
+
+    if let Some(slot) = data.outputs.get_mut(output_id)
+        && let Some(timer) = slot.triple_buffer_timer.as_mut()
+        && let Err(err) = timer.rearm_duration(delay)
+    {
+        warn!(
+            ?output_id,
+            ?err,
+            "failed to arm dynamic triple-buffering watchdog timerfd"
+        );
+    }
+}
+
+/// Cancels all per-output pacing, fallback frame-callback, and HDR retry timers (VT pause/shutdown).
 fn cancel_all_fallback_frame_callback_timers(data: &mut UdevLoopData) {
     data.scheduled_outputs_buf.clear();
     for (id, slot) in &data.outputs {
-        if slot.frame_callback_timer.is_some() || slot.hdr_retry_timer.is_some() {
+        if slot.frame_callback_timer.is_some()
+            || slot.hdr_retry_timer.is_some()
+            || slot
+                .render_deadline_timer
+                .as_ref()
+                .is_some_and(PointerCoalesceTimer::is_armed)
+            || slot
+                .triple_buffer_timer
+                .as_ref()
+                .is_some_and(PointerCoalesceTimer::is_armed)
+        {
             data.scheduled_outputs_buf.push(id);
         }
     }
     for idx in 0..data.scheduled_outputs_buf.len() {
         let output_id = data.scheduled_outputs_buf[idx];
         cancel_fallback_frame_callback_timer(data, output_id);
+        cancel_render_deadline_timer(data, output_id);
+        cancel_triple_buffer_timer(data, output_id);
         cancel_hdr_retry_timer(data, output_id);
         if let Some(slot) = data.outputs.get_mut(output_id) {
             slot.hdr_waiting_other_vblank = false;
@@ -2602,9 +3565,7 @@ fn other_output_waiting_for_vblank(
     exclude: OutputId,
 ) -> bool {
     outputs.iter().any(|(id, slot)| {
-        id != exclude
-            && slot.active.is_some()
-            && matches!(slot.render_state, RenderState::WaitingForVBlank { .. })
+        id != exclude && slot.active.is_some() && slot.render_state.is_flip_in_flight()
     })
 }
 
@@ -2626,6 +3587,7 @@ fn arm_hdr_retry_timer(data: &mut UdevLoopData, output_id: OutputId, delay: Dura
         .insert_source(Timer::from_duration(delay), move |_, (), loop_data| {
             let should_render = loop_data.outputs.get_mut(output_id).is_some_and(|slot| {
                 slot.hdr_retry_timer = None;
+                slot.scene_dirty = true;
                 loop_data.session_active && slot.active.is_some() && slot.render_state.mark_dirty()
             });
             if should_render {
@@ -2662,12 +3624,27 @@ fn cancel_hdr_retry_timer(data: &mut UdevLoopData, output_id: OutputId) {
 fn apply_pending_redraw(data: &mut UdevLoopData) {
     let pending = data.state.take_pending_redraw();
     let has_screencopy = data.state.protocols.screencopy.has_actionable_pending();
-    if pending.dirty.is_empty() && pending.frame_callbacks.is_empty() && !has_screencopy {
+    let has_image_copy = data
+        .state
+        .protocols
+        .image_copy_capture
+        .has_actionable_pending();
+    let has_capture = has_screencopy || has_image_copy;
+    if pending.dirty.is_empty() && pending.frame_callbacks.is_empty() && !has_capture {
         return;
     }
+    let unoccluded = if !pending.dirty.is_empty() || has_image_copy {
+        data.state.recompute_window_occlusion();
+        data.state.take_pending_redraw()
+    } else {
+        crate::state::PendingRedraw::default()
+    };
     if !data.session_active {
         if has_screencopy {
             data.state.protocols.screencopy.fail_all_pending();
+        }
+        if has_image_copy {
+            data.state.protocols.image_copy_capture.fail_all_pending();
         }
         return;
     }
@@ -2682,25 +3659,35 @@ fn apply_pending_redraw(data: &mut UdevLoopData) {
             .get(output_id)
             .is_some_and(|slot| slot.active.is_some());
         if record.presence != OutputPresence::Active || !slot_active {
-            if has_screencopy && inactive_len < inactive_outputs.len() {
+            if has_capture && inactive_len < inactive_outputs.len() {
                 inactive_outputs[inactive_len] = Some(output_id);
                 inactive_len += 1;
             }
             continue;
         }
-        let needs_capture = has_screencopy
+        let needs_capture = (has_screencopy
             && data
                 .state
                 .protocols
                 .screencopy
-                .has_actionable_pending_for(output_id);
-        if pending.dirty.contains(output_id) || needs_capture {
+                .has_actionable_pending_for(output_id))
+            || (has_image_copy
+                && data
+                    .state
+                    .protocols
+                    .image_copy_capture
+                    .has_actionable_pending_for(&data.state.core.windows, output_id));
+        let is_dirty = pending.dirty.contains(output_id) || unoccluded.dirty.contains(output_id);
+        let has_frame_cbs = pending.frame_callbacks.contains(output_id)
+            || unoccluded.frame_callbacks.contains(output_id);
+        if is_dirty || needs_capture {
             if let Some(slot) = data.outputs.get_mut(output_id)
                 && slot.active.is_some()
             {
+                slot.scene_dirty = true;
                 slot.render_state.mark_dirty();
             }
-        } else if pending.frame_callbacks.contains(output_id) {
+        } else if has_frame_cbs {
             data.scheduled_outputs_buf.push(output_id);
         }
     }
@@ -2710,6 +3697,10 @@ fn apply_pending_redraw(data: &mut UdevLoopData) {
             .protocols
             .screencopy
             .fail_pending_for_output(output_id);
+        data.state
+            .protocols
+            .image_copy_capture
+            .stop_sessions_for_output(output_id);
     }
 
     for idx in 0..data.scheduled_outputs_buf.len() {
@@ -2730,13 +3721,43 @@ fn schedule_all_active_outputs(data: &mut UdevLoopData) {
         if let Some(slot) = data.outputs.get_mut(output_id)
             && slot.active.is_some()
         {
+            slot.scene_dirty = true;
             slot.render_state.mark_dirty();
         }
     }
 }
 
-/// Renders every active output whose [`RenderState`] is currently [`RenderState::Scheduled`],
-/// reusing `scheduled_outputs_buf` for zero per-frame heap allocation.
+/// Schedules `output_id` via `VBlank`-phased render deadline pacing when inside an active refresh
+/// stream, or renders immediately when waking from idle, running VRR/async tearing, or already
+/// within the render deadline window.
+fn schedule_or_render_output(data: &mut UdevLoopData, output_id: OutputId) {
+    if !data.session_active {
+        return;
+    }
+    let delay = data.outputs.get(output_id).and_then(|slot| {
+        let active = slot.active.as_ref()?;
+        if slot.hdr_waiting_other_vblank {
+            return None;
+        }
+        let period = frame_pacing::refresh_period_from_mhz(active.mode_refresh_mhz);
+        compute_render_deadline_delay(
+            Instant::now(),
+            active.last_vblank_at,
+            period,
+            active.estimated_render_time,
+            active.vrr.active,
+            active.async_tearing_requested,
+        )
+    });
+    if let Some(wait) = delay {
+        arm_render_deadline_timer(data, output_id, wait);
+    } else {
+        render_output(data, output_id);
+    }
+}
+
+/// Renders or deadline-schedules every active output whose [`RenderState`] is currently
+/// [`RenderState::Scheduled`], reusing `scheduled_outputs_buf` for zero per-frame heap allocation.
 fn flush_scheduled_outputs(data: &mut UdevLoopData) {
     if !data.session_active {
         return;
@@ -2750,11 +3771,12 @@ fn flush_scheduled_outputs(data: &mut UdevLoopData) {
 
     for idx in 0..data.scheduled_outputs_buf.len() {
         let output_id = data.scheduled_outputs_buf[idx];
-        render_output(data, output_id);
+        schedule_or_render_output(data, output_id);
     }
 }
 
 /// Snapshot of per-output window and layer state used for Direct Scanout, VRR, HDR10, and async tearing.
+#[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct OutputScanoutInspection {
     has_single_eligible_window: bool,
@@ -2764,6 +3786,8 @@ struct OutputScanoutInspection {
     /// `true` only when the fullscreen root surface itself is native `BT.2020 + ST2084 PQ`
     /// (eligible for zero-copy HDR10 Direct Scanout without GLES color conversion).
     fullscreen_hdr_passthrough: bool,
+    /// `true` when every surface in the fullscreen tree has opaque `wp-alpha-modifier-v1` (`1.0`).
+    fullscreen_opaque_alpha: bool,
     has_blocking_layers: bool,
 }
 
@@ -2778,7 +3802,7 @@ fn inspect_output_scanout_state(
     let mut fullscreen_surface = None;
 
     for (window_id, record) in state.core.windows.windows_on_output(output_id) {
-        if record.minimized {
+        if record.minimized || state.is_window_occluded(window_id) {
             continue;
         }
         visible_count += 1;
@@ -2811,21 +3835,30 @@ fn inspect_output_scanout_state(
         .as_ref()
         .and_then(color_management::surface_image_description)
         .is_some_and(|desc| desc.is_direct_hdr10_passthrough());
+    let fullscreen_opaque_alpha = fullscreen_surface
+        .as_ref()
+        .is_none_or(frame_pacing::surface_tree_is_opaque_alpha);
 
     let has_blocking_layers = state.desktop.outputs.get(output_id).is_some_and(|output| {
         let map = layer_map_for_output(output);
         map.layers_on(Layer::Overlay).next().is_some() || map.layers_on(Layer::Top).next().is_some()
     });
 
+    let animating_on_output = state.animations.has_active_on_output(output_id);
     OutputScanoutInspection {
-        has_single_eligible_window: visible_count == 1 && eligible_window,
+        has_single_eligible_window: !animating_on_output && visible_count == 1 && eligible_window,
         has_vrr_eligible_fullscreen: vrr_fullscreen,
         fullscreen_surface,
         fullscreen_hdr_description,
         fullscreen_hdr_passthrough,
+        fullscreen_opaque_alpha,
         has_blocking_layers,
     }
 }
+
+/// Threshold above which `render_output`, `VBlank`, and main-loop stalls emit a structured
+/// diagnostic warning with millisecond phase timings (silent at normal 240 Hz frame times).
+const SLOW_STALL_WARN_THRESHOLD: Duration = Duration::from_millis(12);
 
 /// Retry pacing delay for transient `-EBUSY` on `DrmCompositor::queue_frame`.
 const HDR_NONBLOCK_RETRY_DELAY: Duration = Duration::from_millis(6);
@@ -2851,7 +3884,9 @@ fn sync_output_hdr(
 
     let hdr_cfg = data.state.config.hdr;
     let desired_hdr = if hdr_cfg.allows_fullscreen_hdr(role) {
-        scanout.fullscreen_hdr_description
+        scanout
+            .fullscreen_hdr_description
+            .filter(SurfaceImageDescription::has_hdr_headroom)
     } else {
         None
     };
@@ -2990,6 +4025,7 @@ fn sync_output_hdr(
 fn sync_output_vrr_and_tearing(
     active: &mut ActiveOutputSurface,
     state: &CompositorState,
+    async_flip_support: tearing_control::AsyncPageFlipSupport,
     output_id: OutputId,
     role: MonitorRole,
     scanout: &OutputScanoutInspection,
@@ -3037,35 +4073,106 @@ fn sync_output_vrr_and_tearing(
     );
     if want_async != active.async_tearing_requested {
         active.async_tearing_requested = want_async;
+        active.async_fallback_latched = false;
+        let supported = async_flip_support.supports_path(active.compositor.surface().is_legacy());
         debug!(
             ?output_id,
             async_tearing = want_async,
-            "updated fullscreen wp-tearing-control-v1 presentation hint (vsync fallback on Smithay 0.7 atomic DRM)"
+            drm_async_supported = supported,
+            "updated fullscreen wp-tearing-control-v1 presentation hint"
         );
     }
 
     active.vrr.active
 }
 
+/// Whether the underlying DRM surface commits via atomic KMS or legacy page-flip ioctls.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DrmCommitMode {
+    Atomic,
+    Legacy,
+}
+
+/// Primary-plane Direct Scanout policy for a single output frame.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PrimaryScanoutPolicy {
+    /// Never bypass GLES compositing (e.g. multiple windows, overlays, or post-process active).
+    Disabled,
+    /// Allow Direct Scanout only when the client buffer matches the `AB30` swapchain format
+    /// (safe for solo maximized desktop windows without triggering NVIDIA `AB30 <-> XR24` flips).
+    MatchSwapchainFormat,
+    /// Allow cross-format Direct Scanout (`ALLOW_PRIMARY_PLANE_SCANOUT_ANY`) on atomic DRM for
+    /// true `WindowMode::Fullscreen` windows (8-bit SDR games & `XB30` HDR games on `AB30`).
+    AllowAnyFormat,
+}
+
 /// Computes `DrmCompositor::render_frame` flags for an output frame.
 ///
-/// Hardware cursor-plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`) is ALWAYS enabled — including on
-/// desktop when `srgb_clamp` / `ips_sharpen` post-processing is active — because cursor elements
-/// are kept on top of `PostProcessElement` rather than baked into the offscreen FBO.
-/// Primary-plane direct scanout (`ALLOW_PRIMARY_PLANE_SCANOUT`) remains strictly gated on
-/// `ds_eligible && !has_post_process`.
+/// - Hardware cursor-plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`) is enabled whenever
+///   `allow_hw_cursor` is true (active SDR output without a latched cursor-plane driver fallback) —
+///   including on desktop when `srgb_clamp` / `ips_sharpen` post-processing is active, because
+///   cursor elements are kept on top of `PostProcessElement` rather than baked into the offscreen FBO.
+/// - Primary-plane direct scanout (`ALLOW_PRIMARY_PLANE_SCANOUT`) remains strictly gated on
+///   `!has_post_process` and `primary_scanout != PrimaryScanoutPolicy::Disabled`.
+/// - Cross-format atomic direct scanout (`ALLOW_PRIMARY_PLANE_SCANOUT_ANY`) is strictly limited to
+///   `PrimaryScanoutPolicy::AllowAnyFormat` (true `WindowMode::Fullscreen` windows) so maximized
+///   8-bit desktop apps (Chrome, Electron, IDEs) never trigger NVIDIA `ATOMIC_TEST_ONLY` or
+///   `AB30 <-> XR24` primary-plane format switching during 240 Hz cursor motion.
 #[must_use]
-pub(crate) fn compute_frame_flags(ds_eligible: bool, has_post_process: bool) -> FrameFlags {
-    if ds_eligible && !has_post_process {
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-    } else {
-        FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+pub(crate) fn compute_frame_flags(
+    primary_scanout: PrimaryScanoutPolicy,
+    has_post_process: bool,
+    allow_hw_cursor: bool,
+    commit_mode: DrmCommitMode,
+) -> FrameFlags {
+    let mut flags = FrameFlags::empty();
+    if allow_hw_cursor {
+        flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
     }
+    if !has_post_process && primary_scanout != PrimaryScanoutPolicy::Disabled {
+        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT;
+        if commit_mode == DrmCommitMode::Atomic
+            && primary_scanout == PrimaryScanoutPolicy::AllowAnyFormat
+        {
+            flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+        }
+    }
+    flags
+}
+
+fn prepare_locked_output_frame_elements(
+    data: &mut UdevLoopData,
+    output_id: OutputId,
+    scale: Scale<f64>,
+    allow_hw_cursor: bool,
+    commit_mode: DrmCommitMode,
+) -> (bool, FrameFlags) {
+    data.elements_buf.clear();
+    data.post_elements_buf.clear();
+    data.render_cache.shaders.invalidate_output(output_id);
+    render::build_raw_output_elements(
+        &mut data.renderer,
+        &mut data.state,
+        &mut data.render_cache,
+        output_id,
+        scale,
+        &mut data.elements_buf,
+    );
+    (
+        false,
+        compute_frame_flags(
+            PrimaryScanoutPolicy::Disabled,
+            false,
+            allow_hw_cursor,
+            commit_mode,
+        ),
+    )
 }
 
 /// Builds raw elements for `output_id`, executes any active per-output GLES post-process shader
 /// pass on the scene (excluding the cursor so desktop cursor motion stays on the hardware cursor
 /// plane), and returns `(use_post_elements_buf, frame_flags)`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn prepare_output_frame_elements(
     data: &mut UdevLoopData,
     output_id: OutputId,
@@ -3074,8 +4181,20 @@ fn prepare_output_frame_elements(
     clear_color: Color32F,
     scanout: &OutputScanoutInspection,
     hdr_active: bool,
+    scene_dirty: bool,
+    allow_hw_cursor: bool,
+    commit_mode: DrmCommitMode,
 ) -> (bool, FrameFlags) {
     let scale = Scale::from(1.0);
+    if data.state.is_session_locked() {
+        return prepare_locked_output_frame_elements(
+            data,
+            output_id,
+            scale,
+            allow_hw_cursor,
+            commit_mode,
+        );
+    }
     let now = Instant::now();
     let shader_cfg = *data.state.shader_state();
     let dim_mult = data.state.oled_dim_multiplier(now);
@@ -3087,16 +4206,28 @@ fn prepare_output_frame_elements(
     } else {
         scanout.fullscreen_hdr_description.is_some()
     };
+    let has_dnd_icon_on_output = data.state.active_dnd_icon().is_some()
+        && render::cursor_belongs_to_output(
+            &data.state.core.topology,
+            data.state.pointer_location,
+            output_id,
+        );
     let ds_eligible = !hdr_requires_gles_transform
+        && scanout.fullscreen_opaque_alpha
         && shaders::is_direct_scanout_eligible(DirectScanoutEligibility {
             role,
             has_single_eligible_window: scanout.has_single_eligible_window,
-            has_blocking_layers: scanout.has_blocking_layers,
+            has_blocking_layers: scanout.has_blocking_layers || has_dnd_icon_on_output,
             has_pending_screencopy: data
                 .state
                 .protocols
                 .screencopy
-                .has_actionable_pending_for(output_id),
+                .has_actionable_pending_for(output_id)
+                || data
+                    .state
+                    .protocols
+                    .image_copy_capture
+                    .has_actionable_pending_for(&data.state.core.windows, output_id),
             oled_dim_active: !hdr_active && shader_cfg.oled_idle_dim && dim_mult < 0.999,
         });
     // Never run the sRGB gamut-clamp / SDR idle-dim post-process pass on an active HDR10 PQ frame.
@@ -3106,10 +4237,10 @@ fn prepare_output_frame_elements(
         render::output_shader_pass(&data.state, output_id, now, ds_eligible)
     };
 
-    data.elements_buf.clear();
     data.post_elements_buf.clear();
 
     let use_post_buf = if matches!(pass, OutputShaderPass::None) {
+        data.elements_buf.clear();
         data.render_cache.shaders.invalidate_output(output_id);
         render::build_raw_output_elements(
             &mut data.renderer,
@@ -3121,26 +4252,48 @@ fn prepare_output_frame_elements(
         );
         false
     } else {
-        // Render ONLY non-cursor scene layers into the cached offscreen post-process FBO so
-        // moving the mouse never invalidates the offscreen FBO or triggers a full GLES pass.
-        render::build_raw_output_scene_elements(
-            &mut data.renderer,
-            &mut data.state,
-            &mut data.render_cache,
-            output_id,
-            scale,
-            &mut data.elements_buf,
-        );
         let dest_local = Rectangle::<i32, Logical>::new((0, 0).into(), (bounds.w, bounds.h).into());
-        if let Some(post_elem) = data.render_cache.shaders.render_output_pass(
-            &mut data.renderer,
-            output_id,
-            dest_local,
-            scale,
-            clear_color,
-            &data.elements_buf,
-            pass,
-        ) {
+        // Cursor-only fast path: when only the pointer moved (`!scene_dirty`), reuse the already-
+        // rendered offscreen post-process texture without rebuilding scene elements, binding the
+        // offscreen FBO, or touching GLES. `DrmCompositor` then updates ONLY the hardware cursor
+        // plane (`primary_plane.skip = true`).
+        let maybe_post = if !scene_dirty && !has_dnd_icon_on_output {
+            data.render_cache
+                .shaders
+                .cached_output_pass(output_id, dest_local, scale, pass)
+        } else {
+            None
+        };
+        let (post_elem, reused_cached) = if let Some(cached) = maybe_post {
+            data.elements_buf.clear();
+            (Some(cached), true)
+        } else {
+            data.elements_buf.clear();
+            // Render ONLY non-cursor scene layers into the cached offscreen post-process FBO so
+            // moving the mouse never invalidates the offscreen FBO or triggers a full GLES pass.
+            render::build_raw_output_scene_elements(
+                &mut data.renderer,
+                &mut data.state,
+                &mut data.render_cache,
+                output_id,
+                scale,
+                &mut data.elements_buf,
+            );
+            (
+                data.render_cache.shaders.render_output_pass(
+                    &mut data.renderer,
+                    output_id,
+                    dest_local,
+                    scale,
+                    clear_color,
+                    &data.elements_buf,
+                    pass,
+                ),
+                false,
+            )
+        };
+        let _ = reused_cached;
+        if let Some(post_elem) = post_elem {
             // Keep cursor elements in front of `PostProcessElement` (`Kind::Cursor` at z-index 0)
             // so `DrmCompositor` assigns them to the hardware DRM cursor plane on desktop.
             render::push_output_cursor_elements(
@@ -3150,11 +4303,20 @@ fn prepare_output_frame_elements(
                 scale,
                 &mut data.post_elements_buf,
             );
+            render::push_output_dnd_icon_elements(
+                &mut data.renderer,
+                &data.state,
+                &mut data.render_cache,
+                output_id,
+                scale,
+                &mut data.post_elements_buf,
+            );
             data.post_elements_buf
                 .push(GwmRenderElement::PostProcess(post_elem));
             true
         } else {
             // Post-process shader failed: rebuild full raw elements including cursor cleanly.
+            data.elements_buf.clear();
             render::build_raw_output_elements(
                 &mut data.renderer,
                 &mut data.state,
@@ -3167,7 +4329,14 @@ fn prepare_output_frame_elements(
         }
     };
 
-    let frame_flags = compute_frame_flags(ds_eligible, use_post_buf);
+    let primary_scanout = if !ds_eligible {
+        PrimaryScanoutPolicy::Disabled
+    } else if scanout.fullscreen_surface.is_some() {
+        PrimaryScanoutPolicy::AllowAnyFormat
+    } else {
+        PrimaryScanoutPolicy::MatchSwapchainFormat
+    };
+    let frame_flags = compute_frame_flags(primary_scanout, use_post_buf, allow_hw_cursor, commit_mode);
     (use_post_buf, frame_flags)
 }
 
@@ -3179,6 +4348,12 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     if !data.session_active {
         return;
     }
+    let render_started_at = Instant::now();
+    if data.state.animations.tick(render_started_at) {
+        data.state.recompute_window_occlusion();
+    }
+    let has_active_animations = data.state.animations.has_active_on_output(output_id);
+    cancel_render_deadline_timer(data, output_id);
     let Some((role, bounds)) = data
         .state
         .core
@@ -3188,11 +4363,39 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
     else {
         return;
     };
-    let clear_color = Color32F::from(render::background_color_for_role(role));
-    let scanout = inspect_output_scanout_state(&data.state, output_id);
+    let clear_color = if data.state.is_session_locked() {
+        Color32F::from(render::OLED_PRIMARY_BG)
+    } else {
+        Color32F::from(render::background_color_for_role(role))
+    };
+    let scanout = if data.state.is_session_locked() {
+        OutputScanoutInspection::default()
+    } else {
+        inspect_output_scanout_state(&data.state, output_id)
+    };
     // Sync DP-1 hardware HDR10 BEFORE building frame elements so color-transform shaders and
     // Direct Scanout eligibility match the target transfer function on this exact frame.
     let (hdr_active, hdr_transitioned) = sync_output_hdr(data, output_id, role, &scanout);
+    let (scene_dirty, allow_hw_cursor, commit_mode) = data.outputs.get_mut(output_id).map_or(
+        (true, false, DrmCommitMode::Legacy),
+        |slot| {
+            let dirty = slot.scene_dirty || hdr_transitioned || has_active_animations;
+            slot.scene_dirty = false;
+            let (hw_cursor, mode) =
+                slot.active
+                    .as_ref()
+                    .map_or((false, DrmCommitMode::Legacy), |active| {
+                        let mode = if active.compositor.surface().is_legacy() {
+                            DrmCommitMode::Legacy
+                        } else {
+                            DrmCommitMode::Atomic
+                        };
+                        (!hdr_active && !active.cursor_plane_fallback, mode)
+                    });
+            (dirty, hw_cursor, mode)
+        },
+    );
+    let t_prepare = Instant::now();
     let (use_post_buf, frame_flags) = prepare_output_frame_elements(
         data,
         output_id,
@@ -3201,7 +4404,11 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         clear_color,
         &scanout,
         hdr_active,
+        scene_dirty,
+        allow_hw_cursor,
+        commit_mode,
     );
+    let prepare_ms = t_prepare.elapsed().as_secs_f64() * 1_000.0;
 
     let Some(slot) = data.outputs.get_mut(output_id) else {
         return;
@@ -3211,13 +4418,21 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         return;
     };
 
-    let vrr_active = sync_output_vrr_and_tearing(active, &data.state, output_id, role, &scanout);
+    let vrr_active = sync_output_vrr_and_tearing(
+        active,
+        &data.state,
+        data.async_flip_support,
+        output_id,
+        role,
+        &scanout,
+    );
     let render_elements = if use_post_buf {
         &data.post_elements_buf
     } else {
         &data.elements_buf
     };
 
+    let t_render_frame = Instant::now();
     let render_result = match active.compositor.render_frame(
         &mut data.renderer,
         render_elements,
@@ -3236,11 +4451,14 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
             return;
         }
     };
+    let render_frame_ms = t_render_frame.elapsed().as_secs_f64() * 1_000.0;
 
     let direct_scanout_active = matches!(
         render_result.primary_element,
         PrimaryPlaneElement::Element(_)
     );
+    let used_cursor_plane = render_result.cursor_element.is_some();
+    active.last_frame_used_cursor_plane = used_cursor_plane;
 
     if render_result.is_empty {
         drop(render_result);
@@ -3251,14 +4469,37 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
         }
         data.state
             .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
+        if data.state.is_session_locked() {
+            let _ = data
+                .state
+                .protocols
+                .session_lock_runtime
+                .note_output_cleared(output_id, &data.state.core.topology);
+        }
         maybe_fulfill_screencopy(data, output_id);
+        if has_active_animations {
+            let period = data
+                .outputs
+                .get(output_id)
+                .and_then(|s| s.active.as_ref())
+                .map_or(Duration::from_millis(8), |a| {
+                    frame_pacing::refresh_period_from_mhz(a.mode_refresh_mhz)
+                        .max(Duration::from_millis(4))
+                });
+            if let Some(slot) = data.outputs.get_mut(output_id) {
+                slot.scene_dirty = true;
+            }
+            arm_render_deadline_timer(data, output_id, period);
+        }
         if render::has_pending_frame_callbacks(&data.state, output_id) {
             arm_fallback_frame_callback_timer(data, output_id);
         }
         return;
     }
 
-    if render_result.needs_sync()
+    let needs_sync = render_result.needs_sync();
+    let t_sync_wait = Instant::now();
+    if needs_sync
         && let PrimaryPlaneElement::Swapchain(ref swap_elem) = render_result.primary_element
         && let Err(err) = swap_elem.sync.wait()
     {
@@ -3268,50 +4509,267 @@ fn render_output(data: &mut UdevLoopData, output_id: OutputId) {
             "failed waiting on swapchain render sync point"
         );
     }
+    let sync_wait_ms = t_sync_wait.elapsed().as_secs_f64() * 1_000.0;
+
+    // Check whether this direct-scanout frame is eligible for a real DRM async (tearing) flip.
+    let async_candidate_buf: Option<WaylandBuffer> = if !slot.render_state.is_flip_in_flight()
+        && tearing_control::can_submit_async_flip(tearing_control::AsyncFlipEligibility {
+            async_tearing_requested: active.async_tearing_requested,
+            direct_scanout_active,
+            has_overlays_or_cursor: !render_result.overlay_elements.is_empty()
+                || render_result.cursor_element.is_some(),
+            hdr_transitioned,
+            commit_pending: active.compositor.surface().commit_pending(),
+            fallback_latched: active.async_fallback_latched,
+            is_legacy: active.compositor.surface().is_legacy(),
+            has_primary_fb_id_prop: active.primary_fb_id_prop.is_some(),
+            support: data.async_flip_support,
+        })
+        && let PrimaryPlaneElement::Element(primary_elem) = render_result.primary_element
+    {
+        match primary_elem.underlying_storage(&mut data.renderer) {
+            Some(UnderlyingStorage::Wayland(buf)) => Some(buf.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     // Drop `RenderFrameResult` before queuing to ensure primary swapchain slots are released promptly.
     drop(render_result);
 
-    // Always retain client buffers from the raw `elements_buf` (and any client cursor surface in
-    // `post_elements_buf`) so `linux-drm-syncobj-v1` release timelines signal accurately post-vblank.
+    // Always retain client buffers from the raw `elements_buf` (including shader-wrapped HDR
+    // `ColorTransformSurfaceElement` and `AnimatedWindowElement` surfaces) plus any client cursor
+    // surface in `post_elements_buf` so `linux-drm-syncobj-v1` release timelines signal strictly
+    // after scanout completes.
     let mut retained = std::mem::take(&mut slot.spare_retained_buffers);
-    retained.refill_from_elements(&mut data.renderer, &data.elements_buf);
+    retained.refill_from_gwm_elements(&mut data.renderer, &data.elements_buf);
     if use_post_buf {
-        retained.extend_from_elements(&mut data.renderer, &data.post_elements_buf);
+        retained.extend_from_gwm_elements(&mut data.renderer, &data.post_elements_buf);
     }
 
-    let (vrr_active, retry_busy, hdr_failed) = {
-        let _normal_prio = hdr_transitioned.then(crate::rt::temporarily_drop_rt_priority);
-        submit_queued_output_frame(slot, output_id, retained, vrr_active, hdr_transitioned)
-    };
-    if hdr_failed {
-        let fd = data.drm_device.device_fd();
-        if let Some(active) = data
-            .outputs
-            .get_mut(output_id)
-            .and_then(|s| s.active.as_mut())
-        {
-            let _ = active.hdr.reset_to_sdr(fd, true);
-            active.hdr.fallback_latched = true;
-            active.compositor.reset_buffers();
+    // Drain committed `wp-presentation` callbacks right before submitting this frame.
+    let mut presentation_feedbacks = Some(frame_pacing::take_output_presentation_feedbacks(
+        &data.state,
+        output_id,
+    ));
+
+    let mut async_submitted = false;
+    let retained = if let Some(ref wayland_buf) = async_candidate_buf {
+        match try_submit_async_flip(slot, output_id, &data.exporter, wayland_buf, retained) {
+            Ok(()) => {
+                if let Some(active) = slot.active.as_mut() {
+                    active.estimated_render_time = update_render_time_ewma(
+                        active.estimated_render_time,
+                        render_started_at.elapsed(),
+                    );
+                    if let Some(feedbacks) = presentation_feedbacks.take() {
+                        active
+                            .pending_presentations
+                            .push_back(InFlightPresentation {
+                                feedbacks,
+                                direct_scanout: true,
+                                is_async: true,
+                            });
+                    }
+                }
+                async_submitted = true;
+                None
+            }
+            Err(returned_retained) => Some(returned_retained),
         }
-        data.render_cache.shaders.invalidate_output(output_id);
-        data.state.set_dp1_hdr_active(false, None, None);
-        arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
-        return;
+    } else {
+        Some(retained)
+    };
+
+    let t_queue_frame = Instant::now();
+    let mut should_arm_triple_buffer = false;
+    let vrr_active = if async_submitted {
+        vrr_active
+    } else {
+        let retained = retained.unwrap_or_default();
+        let (vrr_active, retry_busy, hdr_failed) = {
+            let _normal_prio = hdr_transitioned.then(crate::rt::temporarily_drop_rt_priority);
+            submit_queued_output_frame(slot, output_id, retained, vrr_active, hdr_transitioned)
+        };
+        if hdr_failed {
+            let fd = data.drm_device.device_fd();
+            if let Some(active) = data
+                .outputs
+                .get_mut(output_id)
+                .and_then(|s| s.active.as_mut())
+            {
+                let _ = active.hdr.reset_to_sdr(fd, true);
+                active.hdr.fallback_latched = true;
+                active.compositor.reset_buffers();
+            }
+            data.render_cache.shaders.invalidate_output(output_id);
+            data.state.set_dp1_hdr_active(false, None, None);
+            arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
+            return;
+        }
+        if retry_busy {
+            arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
+            return;
+        }
+        if let Some(active) = slot.active.as_mut() {
+            active.estimated_render_time =
+                update_render_time_ewma(active.estimated_render_time, render_started_at.elapsed());
+            if let Some(feedbacks) = presentation_feedbacks.take() {
+                active
+                    .pending_presentations
+                    .push_back(InFlightPresentation {
+                        feedbacks,
+                        direct_scanout: direct_scanout_active,
+                        is_async: false,
+                    });
+            }
+        }
+        should_arm_triple_buffer =
+            !hdr_transitioned && matches!(slot.render_state, RenderState::WaitingForVBlank { .. });
+        vrr_active
+    };
+    let queue_frame_ms = t_queue_frame.elapsed().as_secs_f64() * 1_000.0;
+
+    let total_render_elapsed = render_started_at.elapsed();
+    if total_render_elapsed >= SLOW_STALL_WARN_THRESHOLD {
+        warn!(
+            ?output_id,
+            total_ms = total_render_elapsed.as_secs_f64() * 1_000.0,
+            prepare_ms,
+            render_frame_ms,
+            sync_wait_ms,
+            queue_frame_ms,
+            needs_sync,
+            use_post_buf,
+            direct_scanout_active,
+            used_cursor_plane,
+            scene_dirty,
+            vrr_active,
+            hdr_active,
+            "slow render_output frame stall"
+        );
     }
-    if retry_busy {
-        arm_hdr_retry_timer(data, output_id, HDR_NONBLOCK_RETRY_DELAY);
-        return;
+
+    if should_arm_triple_buffer {
+        arm_triple_buffer_timer(data, output_id);
+    }
+
+    // Keep driving smooth 240 Hz / 100 Hz frames strictly on outputs with active animations.
+    if has_active_animations && let Some(slot) = data.outputs.get_mut(output_id) {
+        slot.scene_dirty = true;
+        slot.render_state.mark_dirty();
     }
 
     data.state
         .update_output_telemetry(output_id, direct_scanout_active, vrr_active);
+    if data.state.is_session_locked() {
+        let _ = data
+            .state
+            .protocols
+            .session_lock_runtime
+            .note_output_cleared(output_id, &data.state.core.topology);
+    }
     data.state
         .protocols
         .screencopy
         .record_output_damaged(output_id);
+    data.state
+        .protocols
+        .image_copy_capture
+        .record_output_damaged(output_id);
     maybe_fulfill_screencopy(data, output_id);
+}
+
+/// Attempts a real asynchronous (tearing) DRM page flip (`DRM_MODE_PAGE_FLIP_ASYNC`) directly
+/// from the fullscreen client's [`WaylandBuffer`] on `slot`'s primary plane.
+///
+/// On any export or ioctl failure, returns `Err(retained)` so [`render_output`] falls back
+/// immediately and losslessly to a standard vsync `DrmCompositor::queue_frame` on the same frame.
+fn try_submit_async_flip(
+    slot: &mut OutputSlot,
+    output_id: OutputId,
+    exporter: &GbmFramebufferExporter<DrmDeviceFd>,
+    wayland_buf: &WaylandBuffer,
+    retained: drm_syncobj::RetainedFrameBuffers,
+) -> Result<(), drm_syncobj::RetainedFrameBuffers> {
+    let Some(active) = slot.active.as_mut() else {
+        return Err(retained);
+    };
+
+    let surface = active.compositor.surface();
+    let fd = surface.device_fd();
+    let fb = match exporter.add_framebuffer(fd, ExportBuffer::Wayland(wayland_buf), true) {
+        Ok(Some(fb)) => fb,
+        Ok(None) => {
+            debug!(
+                ?output_id,
+                "async flip buffer export returned None; falling back to vsync"
+            );
+            return Err(retained);
+        }
+        Err(err) => {
+            debug!(
+                ?output_id,
+                ?err,
+                "failed exporting direct-scanout framebuffer for async flip; falling back to vsync"
+            );
+            return Err(retained);
+        }
+    };
+
+    let fb_handle = *fb.as_ref();
+    let flip_result = if surface.is_legacy() {
+        ControlDevice::page_flip(
+            fd,
+            surface.crtc(),
+            fb_handle,
+            PageFlipFlags::EVENT | PageFlipFlags::ASYNC,
+            None,
+        )
+    } else if let Some(fb_id_prop) = active.primary_fb_id_prop {
+        let mut req = AtomicModeReq::new();
+        req.add_property(
+            surface.plane(),
+            fb_id_prop,
+            property::Value::Framebuffer(Some(fb_handle)),
+        );
+        ControlDevice::atomic_commit(
+            fd,
+            AtomicCommitFlags::PAGE_FLIP_EVENT
+                | AtomicCommitFlags::NONBLOCK
+                | AtomicCommitFlags::PAGE_FLIP_ASYNC,
+            req,
+        )
+    } else {
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    };
+
+    match flip_result {
+        Ok(()) => {
+            active.pending_async_flip = Some(InFlightAsyncFlip { _fb: fb, retained });
+            slot.render_state.on_frame_queued();
+            trace!(?output_id, "submitted real DRM async (tearing) page flip");
+            Ok(())
+        }
+        Err(err) => {
+            if tearing_control::is_transient_async_flip_error(&err) {
+                debug!(
+                    ?output_id,
+                    %err,
+                    "transient DRM async page flip error; falling back to vsync for this frame"
+                );
+            } else {
+                active.async_fallback_latched = true;
+                warn!(
+                    ?output_id,
+                    %err,
+                    "DRM async page flip rejected by driver; latching vsync fallback"
+                );
+            }
+            Err(retained)
+        }
+    }
 }
 
 /// Submits a rendered frame to `DrmCompositor::queue_frame`, applying Smithay 0.7 `use_vrr`
@@ -3371,6 +4829,21 @@ fn submit_queued_output_frame(
                 slot.render_state.on_empty_frame();
                 return (vrr_active, false, true);
             }
+            // If a hardware cursor-plane commit failed on this driver/output, latch software
+            // cursor fallback and immediately reschedule a clean GLES-composited retry frame.
+            if active.last_frame_used_cursor_plane && !active.cursor_plane_fallback {
+                warn!(
+                    ?output_id,
+                    crtc = ?active.crtc,
+                    "DRM queue_frame failed with hardware cursor plane active; falling back to GLES cursor compositing"
+                );
+                active.cursor_plane_fallback = true;
+                active.last_frame_used_cursor_plane = false;
+                slot.scene_dirty = true;
+                slot.render_state.reset();
+                slot.render_state.mark_dirty();
+                return (vrr_active, false, false);
+            }
             // Smithay 0.7 `AtomicDrmSurface::use_vrr` tests stale `pending.vrr` before mutating it;
             // if a VRR transition causes `queue_frame` to fail, gracefully fall back to
             // `VRR_ENABLED = 0`, latch until fullscreen exits, and reschedule a clean retry frame.
@@ -3417,6 +4890,20 @@ fn maybe_fulfill_screencopy(data: &mut UdevLoopData, output_id: OutputId) {
             output_id,
         );
     }
+    if data
+        .state
+        .protocols
+        .image_copy_capture
+        .has_actionable_pending_for(&data.state.core.windows, output_id)
+    {
+        let _ = image_copy_capture::fulfill_output_captures(
+            &mut data.renderer,
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+            output_id,
+        );
+    }
 }
 
 /// Drains queued client DMA-BUF imports, explicit-sync acquire blockers, and X11 -> Wayland
@@ -3443,6 +4930,7 @@ fn drain_protocol_queues(data: &mut UdevLoopData) {
             |loop_data: &mut UdevLoopData| &mut loop_data.state,
         );
     }
+    sync_commit_timer_wakeup(data);
     if imported > 0 || blocked > 0 {
         trace!(
             imported,
@@ -3451,10 +4939,43 @@ fn drain_protocol_queues(data: &mut UdevLoopData) {
     }
 }
 
+/// Cancels any armed `wp-commit-timing-v1` wakeup timer cleanly.
+fn cancel_commit_timer(data: &mut UdevLoopData) {
+    if let Some(token) = data.commit_timer_token.take() {
+        data.loop_handle.remove(token);
+    }
+}
+
+/// Signals any already-due `wp-commit-timing-v1` barriers and arms a single one-shot `calloop`
+/// timer for the earliest remaining future deadline so idle outputs wake right on time.
+fn sync_commit_timer_wakeup(data: &mut UdevLoopData) {
+    let next_wait = frame_pacing::process_due_commit_timers(&mut data.state);
+    cancel_commit_timer(data);
+    let Some(delay) = next_wait else {
+        return;
+    };
+    let timer = Timer::from_duration(delay.max(Duration::from_micros(250)));
+    match data.loop_handle.insert_source(timer, |_, (), loop_data| {
+        loop_data.commit_timer_token = None;
+        sync_commit_timer_wakeup(loop_data);
+        apply_pending_redraw(loop_data);
+        TimeoutAction::Drop
+    }) {
+        Ok(token) => {
+            data.commit_timer_token = Some(token);
+        }
+        Err(err) => {
+            warn!(?err, "failed to arm wp-commit-timing-v1 wakeup timer");
+        }
+    }
+}
+
 /// Clears all active CRTCs cleanly on compositor shutdown.
 fn teardown_outputs(data: &mut UdevLoopData) {
     data.state.protocols.screencopy.fail_all_pending();
+    data.state.protocols.image_copy_capture.fail_all_pending();
     cancel_pointer_coalesce_timer(data);
+    cancel_commit_timer(data);
     cancel_all_fallback_frame_callback_timers(data);
     if !data.session_active {
         return;
@@ -3703,7 +5224,69 @@ fn read_connector_edid(drm: &DrmDevice, handle: connector::Handle) -> Option<Edi
     None
 }
 
-/// Parses standard 128-byte EDID v1.3/v1.4 base block fields (PNP ID, product code, monitor name, serial).
+/// Maps common 3-letter PNP IDs to human-readable monitor manufacturer names, falling back to
+/// the 3-letter PNP code itself for unlisted vendors.
+#[must_use]
+pub(crate) fn pnp_manufacturer_name(code: &str) -> &str {
+    match code {
+        "ACI" | "AUS" => "ASUS",
+        "ACR" => "Acer",
+        "AOC" => "AOC",
+        "APP" => "Apple",
+        "BNQ" => "BenQ",
+        "BOE" => "BOE",
+        "DEL" => "Dell",
+        "ENC" => "Eizo",
+        "GBT" => "Gigabyte",
+        "GSM" => "LG Electronics",
+        "HPN" | "HWP" => "HP",
+        "IVM" => "Iiyama",
+        "LEN" => "Lenovo",
+        "MSI" => "MSI",
+        "NEC" => "NEC",
+        "PHL" => "Philips",
+        "SAM" => "Samsung",
+        "SNY" => "Sony",
+        "VSC" => "ViewSonic",
+        other => other,
+    }
+}
+
+/// Resolves [`OutputPhysicalInfo`] from DRM connector millimeter dimensions and parsed [`EdidInfo`].
+///
+/// Prefers DRM's kernel-parsed `(width_mm, height_mm)` when non-zero, falling back to EDID
+/// physical dimensions in millimeters. Maps the 3-letter EDID PNP manufacturer code to `make` and
+/// uses the EDID monitor name (falling back to the PNP ID) as `model`.
+#[must_use]
+pub(crate) fn resolve_output_physical_info(
+    drm_size_mm: Option<(u32, u32)>,
+    edid: Option<&EdidInfo>,
+) -> OutputPhysicalInfo {
+    let (width_mm, height_mm) = drm_size_mm
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| edid.and_then(|e| e.physical_size_mm))
+        .unwrap_or((0, 0));
+
+    let make = edid.map(|e| pnp_manufacturer_name(&e.manufacturer_id).to_owned());
+    let model = edid.map(|e| {
+        e.monitor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&e.pnp_id)
+            .to_owned()
+    });
+
+    OutputPhysicalInfo {
+        width_mm,
+        height_mm,
+        make,
+        model,
+    }
+}
+
+/// Parses standard 128-byte EDID v1.3/v1.4 base block fields (manufacturer, PNP ID, product code,
+/// monitor name, serial, and physical dimensions in millimeters).
 #[must_use]
 pub(crate) fn parse_edid_info(edid: &[u8]) -> Option<EdidInfo> {
     const EDID_HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
@@ -3715,11 +5298,18 @@ pub(crate) fn parse_edid_info(edid: &[u8]) -> Option<EdidInfo> {
     let c1 = edid_letter(((mfg_raw >> 10) & 0x1F) as u8)?;
     let c2 = edid_letter(((mfg_raw >> 5) & 0x1F) as u8)?;
     let c3 = edid_letter((mfg_raw & 0x1F) as u8)?;
+    let manufacturer_id = format!("{c1}{c2}{c3}");
     let product_code = u16::from_le_bytes([edid[10], edid[11]]);
-    let pnp_id = format!("{c1}{c2}{c3}{product_code:04X}");
+    let pnp_id = format!("{manufacturer_id}{product_code:04X}");
+
+    // Basic display parameters bytes 21..23: cm when BOTH are non-zero (per EDID 1.4, a single
+    // non-zero byte encodes aspect ratio rather than physical dimensions).
+    let basic_size_mm = (edid[21] > 0 && edid[22] > 0)
+        .then(|| (u32::from(edid[21]) * 10, u32::from(edid[22]) * 10));
 
     let mut monitor_name = None;
     let mut serial_number = None;
+    let mut dtd_size_mm = None;
     let (descriptors, _) = edid[54..126].as_chunks::<18>();
     for chunk in descriptors {
         if chunk[0] == 0 && chunk[1] == 0 && chunk[2] == 0 {
@@ -3728,14 +5318,34 @@ pub(crate) fn parse_edid_info(edid: &[u8]) -> Option<EdidInfo> {
                 0xFF => serial_number = parse_edid_descriptor_text(&chunk[5..18]),
                 _ => {}
             }
+        } else if dtd_size_mm.is_none() && (chunk[0] != 0 || chunk[1] != 0) {
+            let w_mm = u32::from(chunk[12]) | (u32::from(chunk[14] >> 4) << 8);
+            let h_mm = u32::from(chunk[13]) | (u32::from(chunk[14] & 0x0F) << 8);
+            if w_mm > 0 && h_mm > 0 {
+                dtd_size_mm = Some((w_mm, h_mm));
+            }
         }
     }
 
+    // Prefer exact millimeter precision from the preferred Detailed Timing Descriptor when it is
+    // consistent with the basic cm size (guards against buggy EDIDs encoding aspect ratios such
+    // as 16x9 in DTD mm fields).
+    let physical_size_mm = match (dtd_size_mm, basic_size_mm) {
+        (Some((dw, dh)), Some((bw, bh))) if dw.abs_diff(bw) <= 20 && dh.abs_diff(bh) <= 20 => {
+            Some((dw, dh))
+        }
+        (_, Some(basic)) => Some(basic),
+        (Some(dtd), None) => Some(dtd),
+        (None, None) => None,
+    };
+
     Some(EdidInfo {
+        manufacturer_id,
         pnp_id,
         product_code,
         monitor_name,
         serial_number,
+        physical_size_mm,
     })
 }
 
@@ -3918,6 +5528,71 @@ mod tests {
     }
 
     #[test]
+    fn edid_parser_extracts_physical_mm_and_resolves_make_and_model() {
+        // Basic display cm fallback (60 cm x 34 cm -> 600 mm x 340 mm).
+        let mut lg_block = make_edid_block(['G', 'S', 'M'], 0x5C7C, Some("27GS95QE"));
+        lg_block[21] = 60;
+        lg_block[22] = 34;
+        let lg_basic = parse_edid_info(&lg_block).unwrap();
+        assert_eq!(lg_basic.manufacturer_id, "GSM");
+        assert_eq!(lg_basic.physical_size_mm, Some((600, 340)));
+
+        // Preferred DTD in descriptor slot 1 refines physical dimensions to exact mm (597 x 336).
+        let [w_lo, w_hi] = 597_u16.to_le_bytes();
+        let [h_lo, h_hi] = 336_u16.to_le_bytes();
+        let dtd = &mut lg_block[72..90];
+        dtd[0] = 0x56; // non-zero pixel clock -> Detailed Timing Descriptor
+        dtd[1] = 0x5E;
+        dtd[12] = w_lo;
+        dtd[13] = h_lo;
+        dtd[14] = (w_hi << 4) | (h_hi & 0x0F);
+        let lg_dtd = parse_edid_info(&lg_block).unwrap();
+        assert_eq!(lg_dtd.physical_size_mm, Some((597, 336)));
+
+        // DRM size takes precedence over EDID mm when non-zero; falls back to EDID mm otherwise.
+        let from_drm = resolve_output_physical_info(Some((598, 337)), Some(&lg_dtd));
+        assert_eq!(from_drm.width_mm, 598);
+        assert_eq!(from_drm.height_mm, 337);
+        assert_eq!(from_drm.make.as_deref(), Some("LG Electronics"));
+        assert_eq!(from_drm.model.as_deref(), Some("27GS95QE"));
+
+        let from_edid = resolve_output_physical_info(Some((0, 0)), Some(&lg_dtd));
+        assert_eq!(from_edid.width_mm, 597);
+        assert_eq!(from_edid.height_mm, 336);
+        assert_eq!(from_edid.make.as_deref(), Some("LG Electronics"));
+        assert_eq!(from_edid.model.as_deref(), Some("27GS95QE"));
+
+        // Bogus aspect-ratio DTD (16x9 mm) must not override valid basic cm (600x340 mm).
+        let mut quirk_block = make_edid_block(['A', 'O', 'C'], 9987, Some("27B3HA2"));
+        quirk_block[21] = 60;
+        quirk_block[22] = 34;
+        quirk_block[72] = 0x01;
+        quirk_block[72 + 12] = 16;
+        quirk_block[72 + 13] = 9;
+        quirk_block[72 + 14] = 0;
+        let aoc = parse_edid_info(&quirk_block).unwrap();
+        assert_eq!(aoc.physical_size_mm, Some((600, 340)));
+        let aoc_phys = resolve_output_physical_info(None, Some(&aoc));
+        assert_eq!(aoc_phys.make.as_deref(), Some("AOC"));
+        assert_eq!(aoc_phys.model.as_deref(), Some("27B3HA2"));
+
+        // Single non-zero basic byte encodes aspect ratio per EDID 1.4, not physical mm.
+        let mut aspect_only = make_edid_block(['X', 'Y', 'Z'], 0x1234, None);
+        aspect_only[21] = 79;
+        aspect_only[22] = 0;
+        let unknown = parse_edid_info(&aspect_only).unwrap();
+        assert_eq!(unknown.physical_size_mm, None);
+        let unknown_phys = resolve_output_physical_info(None, Some(&unknown));
+        assert_eq!(unknown_phys.width_mm, 0);
+        assert_eq!(unknown_phys.height_mm, 0);
+        assert_eq!(unknown_phys.make.as_deref(), Some("XYZ"));
+        assert_eq!(unknown_phys.model.as_deref(), Some("XYZ1234"));
+
+        // No DRM size and no EDID -> empty physical info (lets state.rs keep safe fallback).
+        assert!(resolve_output_physical_info(None, None).is_empty());
+    }
+
+    #[test]
     fn connector_matching_and_crtc_assignment_work_deterministically() {
         let topology = Topology::hardware_default();
         let (dp_id, dp_spec) = match_connector_to_topology(&topology, "DP-1").unwrap();
@@ -3949,20 +5624,119 @@ mod tests {
         assert!(!dp_state.mark_dirty());
         assert_eq!(dp_state, RenderState::WaitingForVBlank { dirty: true });
 
-        // DP-1 vblank fires -> reschedules DP-1 immediately; HDMI-A-1 stays Idle.
-        assert!(dp_state.on_vblank());
+        // DP-1 vblank fires -> reschedules DP-1; HDMI-A-1 stays Idle.
+        assert_eq!(dp_state.on_vblank(), VBlankNextAction::ScheduleNext);
         assert_eq!(dp_state, RenderState::Scheduled);
         assert_eq!(hdmi_state, RenderState::Idle);
 
         // Next clean vblank with no queued damage settles to Idle.
         dp_state.on_frame_queued();
-        assert!(!dp_state.on_vblank());
+        assert_eq!(dp_state.on_vblank(), VBlankNextAction::Idle);
         assert_eq!(dp_state, RenderState::Idle);
 
-        // HDMI-A-1 empty frame settles directly to Idle.
+        // Dynamic triple buffering: queuing a 2nd frame while WaitingForVBlank transitions cleanly.
+        dp_state.mark_dirty();
+        dp_state.on_frame_queued();
+        dp_state.mark_dirty();
+        assert_eq!(dp_state, RenderState::WaitingForVBlank { dirty: true });
+        dp_state.on_frame_queued();
+        assert_eq!(
+            dp_state,
+            RenderState::WaitingForVBlankWithQueued { dirty: false }
+        );
+        dp_state.mark_dirty();
+        assert_eq!(
+            dp_state,
+            RenderState::WaitingForVBlankWithQueued { dirty: true }
+        );
+        // VBlank promotes queued_frame -> pending_frame while keeping dirty flag intact.
+        assert_eq!(
+            dp_state.on_vblank(),
+            VBlankNextAction::KeepWaitingForPromoted
+        );
+        assert_eq!(dp_state, RenderState::WaitingForVBlank { dirty: true });
+        assert_eq!(dp_state.on_vblank(), VBlankNextAction::ScheduleNext);
+        assert_eq!(dp_state, RenderState::Scheduled);
+
+        // HDMI-A-1 empty frame settles directly to Idle; from WaitingForVBlank preserves flip.
         assert!(hdmi_state.mark_dirty());
         hdmi_state.on_empty_frame();
         assert_eq!(hdmi_state, RenderState::Idle);
+        assert!(hdmi_state.mark_dirty());
+        hdmi_state.on_frame_queued();
+        hdmi_state.mark_dirty();
+        hdmi_state.on_empty_frame();
+        assert_eq!(hdmi_state, RenderState::WaitingForVBlank { dirty: false });
+    }
+
+    #[test]
+    fn render_deadline_delay_batches_mid_frame_and_renders_immediately_on_wake_or_vrr() {
+        let period_240 = Duration::from_micros(4_167);
+        let period_100 = Duration::from_millis(10);
+        let base = Instant::now();
+
+        // Waking from idle (> 1.5x period since last vblank) -> immediate 0ms render.
+        assert_eq!(
+            compute_render_deadline_delay(
+                base + Duration::from_millis(20),
+                Some(base),
+                period_240,
+                Duration::from_micros(800),
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Active 240 Hz stream right after VBlank (+200us) -> defers until ~1.5ms before next VBlank.
+        let delay_240 = compute_render_deadline_delay(
+            base + Duration::from_micros(200),
+            Some(base),
+            period_240,
+            Duration::from_micros(800),
+            false,
+            false,
+        )
+        .expect("expected mid-frame batching delay at 240 Hz");
+        assert!(delay_240 >= Duration::from_micros(2_000));
+        assert!(delay_240 <= Duration::from_micros(2_700));
+
+        // Active 100 Hz stream right after VBlank (+200us) -> defers ~8ms to batch client commits.
+        let delay_100 = compute_render_deadline_delay(
+            base + Duration::from_micros(200),
+            Some(base),
+            period_100,
+            Duration::from_micros(800),
+            false,
+            false,
+        )
+        .expect("expected mid-frame batching delay at 100 Hz");
+        assert!(delay_100 >= Duration::from_millis(7));
+        assert!(delay_100 <= Duration::from_millis(9));
+
+        // VRR or async tearing -> always bypasses deadline delay (0ms latency).
+        assert_eq!(
+            compute_render_deadline_delay(
+                base + Duration::from_micros(200),
+                Some(base),
+                period_240,
+                Duration::from_micros(800),
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_render_deadline_delay(
+                base + Duration::from_micros(200),
+                Some(base),
+                period_240,
+                Duration::from_micros(800),
+                false,
+                true,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4169,26 +5943,90 @@ mod tests {
     }
 
     #[test]
-    fn compute_frame_flags_always_enables_cursor_plane_and_gates_primary_direct_scanout() {
+    fn compute_frame_flags_gates_cursor_plane_and_primary_direct_scanout() {
         // Desktop with sRGB clamp post-process: hardware cursor plane ON, primary DS OFF.
         assert_eq!(
-            compute_frame_flags(false, true),
+            compute_frame_flags(
+                PrimaryScanoutPolicy::Disabled,
+                true,
+                true,
+                DrmCommitMode::Atomic
+            ),
             FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
         );
         // Direct scanout blocked by post-process (e.g. OLED idle dim): cursor plane ON, DS OFF.
         assert_eq!(
-            compute_frame_flags(true, true),
+            compute_frame_flags(
+                PrimaryScanoutPolicy::AllowAnyFormat,
+                true,
+                true,
+                DrmCommitMode::Atomic
+            ),
             FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
         );
         // Desktop without post-process: cursor plane ON, primary DS OFF.
         assert_eq!(
-            compute_frame_flags(false, false),
+            compute_frame_flags(
+                PrimaryScanoutPolicy::Disabled,
+                false,
+                true,
+                DrmCommitMode::Atomic
+            ),
             FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
         );
-        // Eligible solo/fullscreen without post-process: BOTH primary DS and cursor plane ON.
+        // Solo maximized desktop window (not true fullscreen): keeps swapchain-matching primary
+        // scanout only — never triggers cross-format `AB30 <-> XR24` NVIDIA atomic format flips.
         assert_eq!(
-            compute_frame_flags(true, false),
+            compute_frame_flags(
+                PrimaryScanoutPolicy::MatchSwapchainFormat,
+                false,
+                true,
+                DrmCommitMode::Atomic
+            ),
             FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Eligible true fullscreen on atomic DRM: allows cross-format Direct Scanout
+        // (`ALLOW_PRIMARY_PLANE_SCANOUT_ANY`) so 8-bit SDR games (`XR24`/`AR24`) and `XB30` HDR
+        // games bypass GLES even on a 10-bit `AB30` DP-1 swapchain!
+        assert_eq!(
+            compute_frame_flags(
+                PrimaryScanoutPolicy::AllowAnyFormat,
+                false,
+                true,
+                DrmCommitMode::Atomic
+            ),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+                | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+                | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Legacy non-atomic DRM: restricts direct scanout to matching swapchain format.
+        assert_eq!(
+            compute_frame_flags(
+                PrimaryScanoutPolicy::AllowAnyFormat,
+                false,
+                true,
+                DrmCommitMode::Legacy
+            ),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        // Hardware cursor fallback or HDR10 active: cursor plane OFF, atomic fullscreen DS still ON.
+        assert_eq!(
+            compute_frame_flags(
+                PrimaryScanoutPolicy::AllowAnyFormat,
+                false,
+                false,
+                DrmCommitMode::Atomic
+            ),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+        );
+        assert_eq!(
+            compute_frame_flags(
+                PrimaryScanoutPolicy::Disabled,
+                true,
+                false,
+                DrmCommitMode::Atomic
+            ),
+            FrameFlags::empty()
         );
     }
 
@@ -4220,5 +6058,126 @@ mod tests {
         guard.on_queue_frame_ok();
         assert!(guard.active);
         assert!(!guard.enable_pending_commit);
+    }
+
+    #[test]
+    fn oneshot_timer_spec_clamps_zero_and_splits_seconds_and_nanoseconds() {
+        let clamped = oneshot_timer_spec(0);
+        assert_eq!(clamped.it_interval.tv_sec, 0);
+        assert_eq!(clamped.it_interval.tv_nsec, 0);
+        assert_eq!(clamped.it_value.tv_sec, 0);
+        assert_eq!(clamped.it_value.tv_nsec, 1_000);
+
+        let one_ms = oneshot_timer_spec(1_000);
+        assert_eq!(one_ms.it_value.tv_sec, 0);
+        assert_eq!(one_ms.it_value.tv_nsec, 1_000_000);
+
+        let mixed = oneshot_timer_spec(2_500_125);
+        assert_eq!(mixed.it_value.tv_sec, 2);
+        assert_eq!(mixed.it_value.tv_nsec, 500_125_000);
+    }
+
+    #[test]
+    fn persistent_pointer_coalesce_timer_fires_cancels_and_handles_same_batch_races() {
+        struct TestLoopState {
+            timer: PointerCoalesceTimer,
+            fired_count: u32,
+        }
+
+        let mut event_loop: EventLoop<'static, TestLoopState> = EventLoop::try_new().unwrap();
+        let timer = PointerCoalesceTimer::new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(timer.event_source(), |_, _, state| {
+                if state.timer.consume_expiration() {
+                    state.fired_count += 1;
+                }
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+
+        let mut state = TestLoopState {
+            timer,
+            fired_count: 0,
+        };
+
+        // 1. Disarmed cancel is a safe no-op; arming while armed is a no-op.
+        state.timer.cancel();
+        assert!(!state.timer.is_armed());
+        state.timer.arm(1_000).unwrap();
+        assert!(state.timer.is_armed());
+        state.timer.arm(50_000).unwrap(); // ignored while already armed
+
+        // 2. Fires once via persistent calloop source and disarms cleanly.
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert_eq!(state.fired_count, 1);
+        assert!(!state.timer.is_armed());
+
+        // 3. Cancel before expiry produces zero firings.
+        state.timer.arm(20_000).unwrap();
+        state.timer.cancel();
+        assert!(!state.timer.is_armed());
+        event_loop
+            .dispatch(Some(Duration::from_millis(25)), &mut state)
+            .unwrap();
+        assert_eq!(state.fired_count, 1);
+
+        // 4. Same-batch race: timer expires in kernel, then libinput cancels before timer callback.
+        state.timer.arm(1_000).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        state.timer.cancel();
+        assert!(!state.timer.consume_expiration());
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut state)
+            .unwrap();
+        assert_eq!(state.fired_count, 1);
+
+        // 5. Same-batch cancel-then-rearm: expired timer is cancelled and re-armed before callback
+        //    runs — consume_expiration() must return false without clearing the new armed state.
+        state.timer.arm(1_000).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        state.timer.cancel();
+        state.timer.arm(15_000).unwrap();
+        assert!(!state.timer.consume_expiration());
+        assert!(state.timer.is_armed());
+        event_loop
+            .dispatch(Some(Duration::from_millis(60)), &mut state)
+            .unwrap();
+        assert_eq!(state.fired_count, 2);
+        assert!(!state.timer.is_armed());
+
+        // 6. Rapid arm/cancel churn on the single persistent source works cleanly without re-insert.
+        for _ in 0..100 {
+            state.timer.arm(1_000).unwrap();
+            state.timer.cancel();
+        }
+        state.timer.arm(1_000).unwrap();
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert_eq!(state.fired_count, 3);
+        assert!(!state.timer.is_armed());
+    }
+
+    #[test]
+    fn libinput_scroll_method_maps_all_variants() {
+        assert_eq!(
+            libinput_scroll_method(ScrollMethod::NoScroll),
+            LibinputScrollMethod::NoScroll
+        );
+        assert_eq!(
+            libinput_scroll_method(ScrollMethod::TwoFinger),
+            LibinputScrollMethod::TwoFinger
+        );
+        assert_eq!(
+            libinput_scroll_method(ScrollMethod::Edge),
+            LibinputScrollMethod::Edge
+        );
+        assert_eq!(
+            libinput_scroll_method(ScrollMethod::OnButtonDown),
+            LibinputScrollMethod::OnButtonDown
+        );
     }
 }

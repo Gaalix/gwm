@@ -412,6 +412,11 @@ fn finalize_pending_layer(state: &mut CompositorState, pending: &PendingLayerSur
 
     match map_result {
         (Ok(()), zone) => {
+            crate::protocols::input_ext::sync_layer_fractional_scale(
+                state,
+                target_output_id,
+                pending.surface.wl_surface(),
+            );
             pending.surface.layer_surface().send_configure();
             if let Some(usable_rect) = output_local_zone_to_global(state, target_output_id, zone) {
                 state.sync_output_usable_bounds(target_output_id, usable_rect);
@@ -564,6 +569,11 @@ fn migrate_layer_output(
     if let Some(usable) = to_usable {
         state.sync_output_usable_bounds(to_output_id, usable);
     }
+    crate::protocols::input_ext::sync_layer_fractional_scale(
+        state,
+        to_output_id,
+        layer.wl_surface(),
+    );
 }
 
 fn arrange_and_sync_output(state: &mut CompositorState, output_id: OutputId) {
@@ -644,11 +654,13 @@ fn restore_remaining_exclusive_layer_focus(
     }
 }
 
-/// Constrains a layer-parented `xdg_popup` to its owning output bounds when `root` is a mapped
-/// layer-shell surface. Returns `None` if `root` is not a mapped layer surface.
+/// Constrains a layer-parented `xdg_popup` (including nested submenus) to its owning output
+/// bounds when `root` is a mapped layer-shell surface. Returns `None` if `root` is not a mapped
+/// layer surface.
 pub(crate) fn constrain_layer_popup_for_root(
     state: &CompositorState,
     root: &WlSurface,
+    parent_offset: Point<i32, Logical>,
     positioner: smithay::wayland::shell::xdg::PositionerState,
 ) -> Option<Rectangle<i32, Logical>> {
     let (output_id, desktop_layer) = find_mapped_layer(state, root)?;
@@ -658,20 +670,26 @@ pub(crate) fn constrain_layer_popup_for_root(
         let map = layer_map_for_output(output);
         map.layer_geometry(&desktop_layer)
     }?;
-    let output_size = (
-        output_record.spec.logical_bounds.w,
-        output_record.spec.logical_bounds.h,
+    let bounds = Rectangle::<i32, Logical>::new(
+        (0, 0).into(),
+        (
+            output_record.spec.logical_bounds.w,
+            output_record.spec.logical_bounds.h,
+        )
+            .into(),
     );
-    let target = Rectangle::<i32, Logical>::new(
-        (-layer_geo.loc.x, -layer_geo.loc.y).into(),
-        output_size.into(),
-    );
-    Some(positioner.get_unconstrained_geometry(target))
+    Some(crate::protocols::constrain_positioner_to_bounds(
+        positioner,
+        bounds,
+        layer_geo.loc,
+        parent_offset,
+    ))
 }
 
 fn constrain_layer_popup(state: &CompositorState, parent: &WlrLayerSurface, popup: &PopupSurface) {
     let positioner = popup.with_pending_state(|pending| pending.positioner);
-    let Some(geometry) = constrain_layer_popup_for_root(state, parent.wl_surface(), positioner)
+    let Some(geometry) =
+        constrain_layer_popup_for_root(state, parent.wl_surface(), Point::default(), positioner)
     else {
         return;
     };

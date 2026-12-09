@@ -44,6 +44,7 @@ use smithay::wayland::drm_syncobj::{
 };
 use tracing::{debug, error, info, trace, warn};
 
+use crate::render::GwmRenderElement;
 use crate::state::CompositorState;
 
 /// A [`DrmSyncPointSource`] paired with the committing Wayland client/surface, awaiting
@@ -86,7 +87,34 @@ pub(crate) struct RetainedFrameBuffers {
 }
 
 impl RetainedFrameBuffers {
+    /// Replaces the retained set with every Wayland client buffer referenced by `elements`,
+    /// including surfaces wrapped in GLES color-transform (HDR10/scRGB) or window-animation
+    /// elements whose [`RenderElement::underlying_storage`] intentionally returns `None`.
+    pub(crate) fn refill_from_gwm_elements(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        elements: &[GwmRenderElement],
+    ) {
+        self.buffers.clear();
+        self.extend_from_gwm_elements(renderer, elements);
+    }
+
+    /// Appends every Wayland client buffer referenced by `elements` (including shader-wrapped
+    /// HDR/rounded/animated elements) into the retained set.
+    pub(crate) fn extend_from_gwm_elements(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        elements: &[GwmRenderElement],
+    ) {
+        for element in elements {
+            if let Some(buffer) = element.retained_wayland_buffer(renderer) {
+                self.buffers.push(buffer);
+            }
+        }
+    }
+
     /// Replaces the retained set with every Wayland client buffer referenced by `elements`.
+    #[allow(dead_code)]
     pub(crate) fn refill_from_elements<R, E>(&mut self, renderer: &mut R, elements: &[E])
     where
         R: Renderer,
@@ -97,6 +125,7 @@ impl RetainedFrameBuffers {
     }
 
     /// Appends every Wayland client buffer referenced by `elements` into the retained set.
+    #[allow(dead_code)]
     pub(crate) fn extend_from_elements<R, E>(&mut self, renderer: &mut R, elements: &[E])
     where
         R: Renderer,

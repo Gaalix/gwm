@@ -1,6 +1,8 @@
 //! Split-borrow-friendly compositor state bridging `gwm-core` to Smithay `0.7`.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Arc;
@@ -8,23 +10,28 @@ use std::time::{Duration, Instant};
 
 use gwm_core::{
     DpmsAction, GwmConfig, HdrPatch, HdrState, IpcEvent, IpcRequest, IpcResponse, KeyAction,
-    LogicalPoint, LogicalRect, LogicalSize, MemorySnapshot, MonitorRole, MonitorTarget, OsdKind,
-    OutputId, OutputSnapshot, OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT,
-    ShaderState, SnapDropZone, SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig,
-    StartupAppMode, StateSnapshot, Topology, VrrState, WindowArena, WindowId, WindowMemoryStore,
-    WindowMode, WindowRecord, WindowSnapshot, WindowSwitcherState, evaluate_drag_snap_on_output,
-    resolve_initial_placement,
+    LogicalPoint, LogicalRect, LogicalSize, MemorySnapshot, MonitorRole, MonitorSpec,
+    MonitorTarget, OsdKind, OutputId, OutputPhysicalInfo, OutputPresence, OutputSnapshot,
+    OverlayKind, PlacementRequest, PlacementSource, SSD_TITLEBAR_HEIGHT, ShaderState, SnapDropZone,
+    SnapPreset, SsdButton, SsdHit, SsdLayout, StartupAppConfig, StartupAppMode, StateSnapshot,
+    Topology, VrrState, WindowArena, WindowId, WindowMemoryStore, WindowMode, WindowRecord,
+    WindowSnapshot, WindowSwitcherState, evaluate_drag_snap_on_output,
+    resolve_initial_placement_with_tag,
 };
 use slotmap::SecondaryMap;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::{LayerSurface, PopupGrab, PopupManager, Space, Window};
 use smithay::input::keyboard::{ModifiersState, XkbConfig};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{EventLoop, LoopHandle};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::backend::{
+    ClientData, ClientId, DisconnectReason, GlobalId,
+};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Size};
 use smithay::wayland::compositor::{
@@ -34,14 +41,20 @@ use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::drm_syncobj::DrmSyncobjState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
+use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::security_context::{SecurityContext, SecurityContextState};
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
+use smithay::wayland::session_lock::SessionLockManagerState;
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::{
     SurfaceCachedState, ToplevelStateSet, ToplevelSurface, WmCapabilitySet, XdgShellState,
     XdgToplevelSurfaceData,
@@ -50,24 +63,37 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::XdgActivationState;
+use smithay::wayland::xdg_foreign::XdgForeignState;
+use smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use tracing::{debug, info, warn};
 
+use crate::animations::WindowAnimationManager;
 use crate::backend::BackendKind;
 use crate::config::{self, RuntimeOptions};
 use crate::cursor::CursorState;
 use crate::error::CompositorError;
 use crate::ipc::{self, IpcBroadcaster};
 use crate::memory::{self, MemoryWriter};
+use crate::protocols::KeyboardFocusTarget;
 use crate::protocols::color_management::ColorManagementState;
 use crate::protocols::companion::{self, IdleInhibitTracker};
 use crate::protocols::data_control;
+use crate::protocols::dialog::{self, DialogTracker};
 use crate::protocols::dmabuf::{DmabufFeedbackRegistration, DmabufImportQueue};
 use crate::protocols::drm_syncobj::PendingSyncBlockerQueue;
+use crate::protocols::frame_pacing::{self, FramePacingState};
+use crate::protocols::image_copy_capture::ImageCopyCaptureState;
+use crate::protocols::ime::ImeState;
+use crate::protocols::input_ext::{self, InputExtState};
 use crate::protocols::pointer_constraints;
 use crate::protocols::screencopy::ScreencopyState;
+use crate::protocols::security;
+use crate::protocols::session_lock::{self, SessionLockRuntimeState};
+use crate::protocols::shell_polish::{self, ShellPolishState};
 use crate::protocols::tearing_control::{self, TearingControlState};
 use crate::protocols::xwayland::{self, XWaylandState};
+use crate::protocols::xwayland_grab::{self, XWaylandKeyboardGrabTracker};
 use crate::render::{
     CURSOR_SEAM_MARGIN_PX, WINDOW_BORDER_PX, pointer_near_output, rect_intersects_output,
 };
@@ -167,6 +193,21 @@ pub(crate) enum PendingFullscreenRequest {
     Output(OutputId),
 }
 
+/// Maximum number of recent user-input serials retained for `xdg_activation_v1` validation.
+const RECENT_INPUT_SERIALS_CAPACITY: usize = 16;
+
+/// Pre-map activation state queued via `xdg_activation_v1` before an `xdg_toplevel` commits.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PendingActivation {
+    /// No `xdg_activation_v1` request targeted this pending toplevel.
+    #[default]
+    None,
+    /// Focus-steal-authorized activation: focus on initial map (or mark urgent if blocked).
+    Focus,
+    /// Unauthorized or HUD-deferred activation: map marked urgent without stealing focus.
+    Urgent,
+}
+
 /// Newly created `xdg_toplevel` deferred until its first `wl_surface::commit` so `app_id`,
 /// `title`, `parent`, and dialog size hints are known before sending the initial configure.
 pub(crate) struct PendingToplevel {
@@ -174,6 +215,7 @@ pub(crate) struct PendingToplevel {
     pub(crate) requested_maximized: bool,
     pub(crate) requested_fullscreen: PendingFullscreenRequest,
     pub(crate) has_ssd: bool,
+    pub(crate) pending_activation: PendingActivation,
 }
 
 /// Newly created `zwlr_layer_surface_v1` awaiting its first commit to read `exclusive_zone`
@@ -211,6 +253,7 @@ pub(crate) struct DesktopState {
     /// over their optional parent window.
     pub(crate) pending_dialog_sizes: SecondaryMap<WindowId, Option<WindowId>>,
     pub(crate) outputs: SecondaryMap<OutputId, Output>,
+    pub(crate) output_globals: SecondaryMap<OutputId, GlobalId>,
     pub(crate) pending_toplevels: Vec<PendingToplevel>,
     pub(crate) pending_layers: Vec<PendingLayerSurface>,
     /// Unmanaged X11 override-redirect windows (menus, tooltips, Steam overlays) kept out of
@@ -244,6 +287,12 @@ pub(crate) struct ProtocolState {
     pub(crate) layer_shell: WlrLayerShellState,
     /// Keeps the `zxdg_decoration_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _xdg_decoration: XdgDecorationState,
+    /// Keeps the `xdg_wm_dialog_v1` Wayland global registered for the compositor lifetime.
+    pub(crate) _xdg_dialog: XdgDialogState,
+    /// Out-of-process dialog parenting (`zxdg_exporter_v2` / `zxdg_importer_v2`).
+    pub(crate) xdg_foreign: XdgForeignState,
+    /// Parent-child and modal dialog relationship tracker for stacking and focus redirection.
+    pub(crate) dialogs: DialogTracker,
     pub(crate) shm: ShmState,
     pub(crate) dmabuf: DmabufState,
     pub(crate) dmabuf_feedback: Option<DmabufFeedbackRegistration>,
@@ -264,30 +313,70 @@ pub(crate) struct ProtocolState {
     pub(crate) data_device: DataDeviceState,
     pub(crate) primary_selection: PrimarySelectionState,
     pub(crate) data_control: DataControlState,
+    pub(crate) ext_data_control: ExtDataControlState,
     pub(crate) screencopy: ScreencopyState,
+    pub(crate) image_copy_capture: ImageCopyCaptureState,
     /// Keeps the `wp_tearing_control_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _tearing_control: TearingControlState,
     /// `wp_color_manager_v1` (v1) protocol global & output/feedback notifications for Auto-HDR10.
     pub(crate) color_management: ColorManagementState,
+    /// `wp-presentation`, `wp-fifo-v1`, `wp-commit-timing-v1`, `wp-content-type-v1`, and
+    /// `wp-alpha-modifier-v1` frame pacing & media metadata globals.
+    pub(crate) frame_pacing: FramePacingState,
     /// Keeps the `zwp_idle_inhibit_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _idle_inhibit: IdleInhibitManagerState,
     pub(crate) idle_inhibitors: IdleInhibitTracker,
+    /// Informational `ext_idle_notifier_v1` global (never triggers any automatic lockscreen).
+    pub(crate) idle_notifier: IdleNotifierState<CompositorState>,
+    /// Manual-only `ext_session_lock_manager_v1` protocol state.
+    pub(crate) session_lock: SessionLockManagerState,
+    /// Active lock phase and per-output `ext_session_lock_surface_v1` tracking.
+    pub(crate) session_lock_runtime: SessionLockRuntimeState,
+    /// `zwp_keyboard_shortcuts_inhibit_manager_v1` global state.
+    pub(crate) keyboard_shortcuts_inhibit: KeyboardShortcutsInhibitState,
+    /// Keeps the `wp_security_context_manager_v1` global registered for the compositor lifetime.
+    pub(crate) _security_context: SecurityContextState,
     pub(crate) xdg_activation: XdgActivationState,
     pub(crate) xwayland_shell: XWaylandShellState,
+    /// Keeps the `zwp_xwayland_keyboard_grab_manager_v1` Wayland global registered for `XWayland`.
+    pub(crate) _xwayland_keyboard_grab: XWaylandKeyboardGrabState,
+    pub(crate) xwayland_keyboard_grab_tracker: XWaylandKeyboardGrabTracker,
     pub(crate) xwayland: XWaylandState,
     /// Keeps the `zxdg_output_manager_v1` Wayland global registered for the compositor lifetime.
     pub(crate) _output_manager: OutputManagerState,
+    /// `zwp-text-input-v3` + `zwp-input-method-v2` IME protocol state and active candidate popups.
+    pub(crate) ime: ImeState,
+    /// Desktop shell polish protocols (`xdg-toplevel-icon-v1`, `xdg-toplevel-tag-v1`,
+    /// `xdg-system-bell-v1`, `ext-foreign-toplevel-list-v1`).
+    pub(crate) shell_polish: ShellPolishState,
+    /// Extended input & scaling protocols (`zwp-virtual-keyboard-v1`, `wp-fractional-scale-v1`,
+    /// `zwp-pointer-gestures-v1`, `zwp-tablet-v2`).
+    pub(crate) _input_ext: InputExtState,
     pub(crate) popups: PopupManager,
 }
 
 impl ProtocolState {
-    /// Registers all core, gaming, companion, and `XWayland` Wayland protocol globals.
-    fn new(display_handle: &DisplayHandle) -> Self {
+    /// Registers all core, gaming, companion, session, security, and `XWayland` protocol globals.
+    fn new(
+        display_handle: &DisplayHandle,
+        protocol_loop_handle: LoopHandle<'static, CompositorState>,
+    ) -> Self {
         let primary_selection = PrimarySelectionState::new::<CompositorState>(display_handle);
         let data_control = data_control::init_data_control(display_handle, &primary_selection);
+        let ext_data_control =
+            data_control::init_ext_data_control(display_handle, &primary_selection);
         let screencopy = ScreencopyState::new(display_handle);
+        let image_copy_capture = ImageCopyCaptureState::new(display_handle);
         let tearing_control = TearingControlState::new(display_handle);
         let color_management = ColorManagementState::new(display_handle);
+        let frame_pacing = FramePacingState::new(display_handle);
+        let idle_notifier = session_lock::init_idle_notifier(display_handle, protocol_loop_handle);
+        let session_lock = session_lock::init_session_lock(display_handle);
+        let keyboard_shortcuts_inhibit = security::init_keyboard_shortcuts_inhibit(display_handle);
+        let security_context = security::init_security_context(display_handle);
+        let ime = ImeState::new(display_handle);
+        let shell_polish = ShellPolishState::new(display_handle);
+        let input_ext = InputExtState::new(display_handle);
         Self {
             compositor: WlCompositorState::new::<CompositorState>(display_handle),
             xdg_shell: XdgShellState::new_with_capabilities::<CompositorState>(
@@ -296,6 +385,9 @@ impl ProtocolState {
             ),
             layer_shell: WlrLayerShellState::new::<CompositorState>(display_handle),
             _xdg_decoration: XdgDecorationState::new::<CompositorState>(display_handle),
+            _xdg_dialog: XdgDialogState::new::<CompositorState>(display_handle),
+            xdg_foreign: XdgForeignState::new::<CompositorState>(display_handle),
+            dialogs: DialogTracker::default(),
             shm: ShmState::new::<CompositorState>(display_handle, vec![]),
             dmabuf: DmabufState::new(),
             dmabuf_feedback: None,
@@ -311,17 +403,32 @@ impl ProtocolState {
             data_device: DataDeviceState::new::<CompositorState>(display_handle),
             primary_selection,
             data_control,
+            ext_data_control,
             screencopy,
+            image_copy_capture,
             _tearing_control: tearing_control,
             color_management,
+            frame_pacing,
             _idle_inhibit: IdleInhibitManagerState::new::<CompositorState>(display_handle),
             idle_inhibitors: IdleInhibitTracker::default(),
+            idle_notifier,
+            session_lock,
+            session_lock_runtime: SessionLockRuntimeState::default(),
+            keyboard_shortcuts_inhibit,
+            _security_context: security_context,
             xdg_activation: XdgActivationState::new::<CompositorState>(display_handle),
             xwayland_shell: XWaylandShellState::new::<CompositorState>(display_handle),
+            _xwayland_keyboard_grab: XWaylandKeyboardGrabState::new::<CompositorState>(
+                display_handle,
+            ),
+            xwayland_keyboard_grab_tracker: XWaylandKeyboardGrabTracker::default(),
             xwayland: XWaylandState::default(),
             _output_manager: OutputManagerState::new_with_xdg_output::<CompositorState>(
                 display_handle,
             ),
+            ime,
+            shell_polish,
+            _input_ext: input_ext,
             popups: PopupManager::default(),
         }
     }
@@ -361,6 +468,14 @@ impl Default for DragSnapState {
     }
 }
 
+/// Active client-supplied drag-and-drop preview surface (`wl_data_device::start_drag`).
+#[derive(Clone, Debug)]
+pub(crate) struct DndIcon {
+    pub(crate) surface: WlSurface,
+    /// Accumulated logical offset from `wl_surface::attach` / `wl_surface::offset` deltas.
+    pub(crate) offset: Point<i32, Logical>,
+}
+
 /// Top-level compositor state with disjoint ownership domains for split borrows.
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct CompositorState {
@@ -368,6 +483,10 @@ pub(crate) struct CompositorState {
     pub(crate) desktop: DesktopState,
     pub(crate) protocols: ProtocolState,
     pub(crate) cursor: CursorState,
+    /// Client-supplied drag-and-drop preview surface rendered beneath the cursor during a drag.
+    pub(crate) dnd_icon: Option<DndIcon>,
+    /// `true` while a client-initiated `wl_data_device` drag-and-drop grab is active.
+    pub(crate) dnd_grab_active: bool,
     pub(crate) config: GwmConfig,
     pub(crate) config_path: PathBuf,
     /// Monotonically incremented on every live `ReloadConfig` so backends re-apply device/timer config.
@@ -384,6 +503,14 @@ pub(crate) struct CompositorState {
     pub(crate) pending_dpms: Vec<PendingDpmsRequest>,
     /// Per-output visual damage and frame-callback work accumulated during event dispatch.
     pub(crate) pending_redraw: PendingRedraw,
+    /// Windows currently 100% covered by opaque higher-Z window(s) on the same output.
+    ///
+    /// Occluded windows are skipped during rendering, do not receive 240 Hz `wl_surface::frame`
+    /// callbacks, and carry `xdg_toplevel::State::Suspended` until uncovered (matching GNOME
+    /// Mutter's occlusion tracking so stacked maximized apps don't burn CPU/GPU in the background).
+    pub(crate) occluded_windows: SecondaryMap<WindowId, bool>,
+    /// Lightweight per-window compositor animations (`Open`, `Minimize`, `Unminimize`, geometry glides).
+    pub(crate) animations: WindowAnimationManager,
     pub(crate) display_handle: DisplayHandle,
     pub(crate) seat: Seat<Self>,
     pub(crate) pointer_location: LogicalPoint,
@@ -396,6 +523,14 @@ pub(crate) struct CompositorState {
     /// Non-dragged windows stay strictly scoped to their owning output so transient stale-buffer
     /// frames during maximize/unmaximize on `DP-1` never flash onto `HDMI-A-1`.
     pub(crate) active_drag_window: Option<WindowId>,
+    /// Window currently being interactively resized via `ResizeWindowGrab`.
+    pub(crate) active_resize_window: Option<WindowId>,
+    /// Currently physically pressed pointer button evdev codes (tracked in `input.rs` so
+    /// `_NET_WM_MOVERESIZE` can honor `button == 0` and reject late post-release requests).
+    pub(crate) pressed_pointer_buttons: Vec<u32>,
+    /// Deferred interactive resize geometry waiting for the next output `VBlank` so high-rate
+    /// (1000 Hz) pointer motion never floods clients with `xdg_toplevel::configure` spam.
+    pub(crate) pending_resize_configure: Option<(WindowId, LogicalRect)>,
     /// Live drag-snap and top-center Snap Layouts pill state during an interactive move grab.
     pub(crate) drag_snap: DragSnapState,
     /// Currently hovered SSD titlebar button `(window_id, button)`, if any.
@@ -426,6 +561,13 @@ pub(crate) struct CompositorState {
     /// Monotonic counter bumped whenever HDR config (e.g. `sdr_white_nits`) changes live so
     /// `udev.rs` forces a clean full-frame repaint even on a paused fullscreen frame.
     pub(crate) hdr_render_generation: u64,
+    /// Nested `calloop` driving `CompositorState`-bound protocol sources (`ext-idle-notify-v1`
+    /// timers and `wp-security-context-v1` sandbox listeners), bridged into backend epoll via fd.
+    protocol_loop: Option<EventLoop<'static, Self>>,
+    /// Handle for inserting `CompositorState`-bound protocol sources (`wp-security-context-v1`).
+    pub(crate) protocol_loop_handle: LoopHandle<'static, Self>,
+    /// Bounded ring of recent user-input serials used to validate `xdg_activation_v1` tokens.
+    recent_input_serials: VecDeque<Serial>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) clock: Clock<Monotonic>,
     pub(crate) running: bool,
@@ -436,6 +578,25 @@ pub(crate) struct CompositorState {
 #[derive(Default)]
 pub(crate) struct ClientState {
     pub(crate) compositor_state: CompositorClientState,
+    /// Set when the client connected via a `wp_security_context_v1` sandbox listener.
+    pub(crate) security_context: Option<SecurityContext>,
+}
+
+impl ClientState {
+    /// Creates a [`ClientState`] tagged with a `wp_security_context_v1` [`SecurityContext`].
+    #[must_use]
+    pub(crate) fn with_security_context(context: SecurityContext) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            security_context: Some(context),
+        }
+    }
+
+    /// Returns `true` when this client connected through a `wp_security_context_v1` sandbox.
+    #[must_use]
+    pub(crate) const fn is_sandboxed(&self) -> bool {
+        self.security_context.is_some()
+    }
 }
 
 impl ClientData for ClientState {
@@ -450,6 +611,7 @@ impl ClientData for ClientState {
 
 impl CompositorState {
     /// Initializes compositor state, Wayland globals, config, memory worker, and outputs.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn new(
         display_handle: DisplayHandle,
         topology: Topology,
@@ -468,10 +630,14 @@ impl CompositorState {
         let display_name = socket_name.to_string_lossy();
         let ipc_socket_path = ipc::socket_path_for_display(&display_name);
 
-        let mut protocols = ProtocolState::new(&display_handle);
+        let protocol_loop = EventLoop::<Self>::try_new()
+            .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+        let protocol_loop_handle = protocol_loop.handle();
+        let mut protocols = ProtocolState::new(&display_handle, protocol_loop_handle.clone());
         let mut seat = protocols.seat.new_wl_seat(&display_handle, "seat-0");
         init_seat_keyboard(&mut seat, &config.input)?;
         seat.add_pointer();
+        seat.add_touch();
 
         let initial_pointer = topology.output_by_role(MonitorRole::Primary).map_or_else(
             || LogicalPoint::new(0.0, 0.0),
@@ -496,6 +662,7 @@ impl CompositorState {
                 window_ssd: SecondaryMap::new(),
                 pending_dialog_sizes: SecondaryMap::new(),
                 outputs: SecondaryMap::new(),
+                output_globals: SecondaryMap::new(),
                 pending_toplevels: Vec::new(),
                 pending_layers: Vec::new(),
                 override_redirect_windows: Vec::new(),
@@ -503,6 +670,8 @@ impl CompositorState {
             },
             protocols,
             cursor: CursorState::new_from_env(),
+            dnd_icon: None,
+            dnd_grab_active: false,
             config,
             config_path,
             config_generation: 0,
@@ -521,12 +690,17 @@ impl CompositorState {
             pending_vt_switch: None,
             pending_dpms: Vec::new(),
             pending_redraw: PendingRedraw::default(),
+            occluded_windows: SecondaryMap::new(),
+            animations: WindowAnimationManager::new_from_env(),
             display_handle,
             seat,
             pointer_location: initial_pointer,
             last_raw_pointer: None,
             grab_owns_cursor_mapping: false,
             active_drag_window: None,
+            active_resize_window: None,
+            pressed_pointer_buttons: Vec::new(),
+            pending_resize_configure: None,
             drag_snap: DragSnapState::default(),
             hovered_ssd_button: None,
             last_titlebar_click: None,
@@ -541,6 +715,9 @@ impl CompositorState {
             dp1_hdr_active_max_cll: None,
             dp1_hdr_active_max_fall: None,
             hdr_render_generation: 0,
+            protocol_loop: Some(protocol_loop),
+            protocol_loop_handle,
+            recent_input_serials: VecDeque::with_capacity(RECENT_INPUT_SERIALS_CAPACITY),
             modifiers: ModifiersState::default(),
             clock: Clock::new(),
             running: true,
@@ -670,24 +847,16 @@ impl CompositorState {
 
     /// Projects every output in [`Topology`] into Smithay [`Output`] globals and [`Space`].
     fn sync_outputs_from_topology(&mut self) {
-        let specs: Vec<(OutputId, gwm_core::MonitorSpec)> = self
+        let records: Vec<(OutputId, MonitorSpec, OutputPhysicalInfo)> = self
             .core
             .topology
             .iter()
-            .map(|(id, record)| (id, record.spec.clone()))
+            .map(|(id, record)| (id, record.spec.clone(), record.physical.clone()))
             .collect();
 
-        for (output_id, spec) in specs {
-            let subpixel = match spec.role {
-                MonitorRole::Primary | MonitorRole::Secondary => Subpixel::None,
-            };
-            let physical = PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel,
-                make: String::from("gwm"),
-                model: spec.edid_id.clone(),
-            };
-            let output = Output::new(spec.connector.clone(), physical);
+        for (output_id, spec, physical_info) in records {
+            let physical = physical_properties_for_output(&spec, &physical_info);
+            let output = Output::new(spec.connector.clone(), physical.clone());
             let mode = Mode {
                 size: (spec.logical_bounds.w, spec.logical_bounds.h).into(),
                 refresh: i32::try_from(spec.refresh_mhz).unwrap_or(i32::MAX),
@@ -700,22 +869,136 @@ impl CompositorState {
             );
             output.set_preferred(mode);
             output.user_data().insert_if_missing(|| output_id);
-            let _global = output.create_global::<Self>(&self.display_handle);
+            let global = output.create_global::<Self>(&self.display_handle);
 
             self.desktop
                 .space
                 .map_output(&output, (spec.logical_bounds.x, spec.logical_bounds.y));
             self.desktop.outputs.insert(output_id, output);
+            self.desktop.output_globals.insert(output_id, global);
 
             info!(
                 connector = %spec.connector,
                 edid = %spec.edid_id,
+                make = %physical.make,
+                model = %physical.model,
+                width_mm = physical.size.w,
+                height_mm = physical.size.h,
                 role = ?spec.role,
                 bounds = ?spec.logical_bounds,
                 refresh_mhz = spec.refresh_mhz,
                 "mapped output from topology"
             );
         }
+        self.protocols.xwayland.mark_randr_primary_stale();
+        xwayland::sync_randr_primary_output(self);
+    }
+
+    /// Updates the physical properties (millimeter dimensions, make, model) advertised via
+    /// `wl_output` for `output_id` when real DRM/EDID metadata becomes available after initial
+    /// topology sync (e.g. a monitor connected via hotplug after startup).
+    ///
+    /// Returns `true` when the `wl_output` global was replaced with updated physical properties,
+    /// or `false` when `physical` was empty or already matched the current topology record.
+    pub(crate) fn update_output_physical_info(
+        &mut self,
+        output_id: OutputId,
+        physical_info: OutputPhysicalInfo,
+    ) -> bool {
+        if physical_info.is_empty() {
+            return false;
+        }
+        let Some(existing) = self.core.topology.get(output_id) else {
+            return false;
+        };
+        if existing.physical == physical_info {
+            return false;
+        }
+        let spec = existing.spec.clone();
+        let physical = physical_properties_for_output(&spec, &physical_info);
+        if self
+            .core
+            .topology
+            .set_physical_info(output_id, physical_info)
+            .is_err()
+        {
+            return false;
+        }
+
+        let new_output = Output::new(spec.connector.clone(), physical.clone());
+
+        let fallback_mode = Mode {
+            size: (spec.logical_bounds.w, spec.logical_bounds.h).into(),
+            refresh: i32::try_from(spec.refresh_mhz).unwrap_or(i32::MAX),
+        };
+        let (mode, preferred, transform, scale, location) =
+            if let Some(old_output) = self.desktop.outputs.get(output_id) {
+                (
+                    old_output.current_mode().unwrap_or(fallback_mode),
+                    old_output.preferred_mode(),
+                    old_output.current_transform(),
+                    old_output.current_scale(),
+                    old_output.current_location(),
+                )
+            } else {
+                (
+                    fallback_mode,
+                    None,
+                    smithay::utils::Transform::Normal,
+                    smithay::output::Scale::Integer(1),
+                    (spec.logical_bounds.x, spec.logical_bounds.y).into(),
+                )
+            };
+
+        new_output.change_current_state(Some(mode), Some(transform), Some(scale), Some(location));
+        new_output.set_preferred(preferred.unwrap_or(mode));
+        new_output.user_data().insert_if_missing(|| output_id);
+
+        // Migrate any layer surfaces mapped onto the previous Smithay Output before unmapping it.
+        let mut migrated_layers = Vec::new();
+        if let Some(old_output) = self.desktop.outputs.get(output_id).cloned() {
+            {
+                let mut old_map = smithay::desktop::layer_map_for_output(&old_output);
+                migrated_layers.extend(old_map.layers().cloned());
+                for layer in &migrated_layers {
+                    old_map.unmap_layer(layer);
+                }
+            }
+            self.desktop.space.unmap_output(&old_output);
+        }
+        if let Some(old_global) = self.desktop.output_globals.remove(output_id) {
+            self.display_handle.remove_global::<Self>(old_global);
+        }
+
+        let new_global = new_output.create_global::<Self>(&self.display_handle);
+        self.desktop.space.map_output(&new_output, location);
+        if !migrated_layers.is_empty() {
+            let mut new_map = smithay::desktop::layer_map_for_output(&new_output);
+            for layer in &migrated_layers {
+                let _ = new_map.map_layer(layer);
+            }
+            new_map.arrange();
+        }
+        self.desktop.space.refresh();
+        self.desktop.outputs.insert(output_id, new_output);
+        self.desktop.output_globals.insert(output_id, new_global);
+        self.protocols
+            .session_lock_runtime
+            .reconfigure_outputs(&self.core.topology);
+        self.protocols.xwayland.mark_randr_primary_stale();
+        xwayland::sync_randr_primary_output(self);
+        xwayland::sync_xsettings(self);
+        xwayland::sync_xresources(self);
+
+        info!(
+            connector = %spec.connector,
+            make = %physical.make,
+            model = %physical.model,
+            width_mm = physical.size.w,
+            height_mm = physical.size.h,
+            "updated wl_output physical properties from DRM/EDID"
+        );
+        true
     }
 
     /// Drains accumulated per-output redraw and frame-callback work (zero allocation).
@@ -739,6 +1022,106 @@ impl CompositorState {
         if let Some((output_id, _)) = self.core.topology.output_at(point) {
             self.pending_redraw.dirty.mark(output_id);
         }
+    }
+
+    /// Returns the live client drag-and-drop preview icon, if a `DnD` icon surface is active.
+    #[must_use]
+    pub(crate) fn active_dnd_icon(&self) -> Option<&DndIcon> {
+        self.dnd_icon.as_ref().filter(|icon| icon.surface.alive())
+    }
+
+    /// Returns the live client drag-and-drop preview [`WlSurface`], if any.
+    #[must_use]
+    pub(crate) fn active_dnd_icon_surface(&self) -> Option<&WlSurface> {
+        self.active_dnd_icon().map(|icon| &icon.surface)
+    }
+
+    /// Returns `true` when either the pointer cursor or a `DnD` drag preview icon is visible.
+    #[must_use]
+    pub(crate) fn has_visible_pointer_overlay(&self) -> bool {
+        !matches!(self.cursor.status(), CursorImageStatus::Hidden)
+            || self.active_dnd_icon().is_some()
+    }
+
+    /// Clears a dead `DnD` icon surface and returns `true` if one was removed.
+    pub(crate) fn refresh_dnd_icon(&mut self) -> bool {
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| !icon.surface.alive())
+        {
+            debug!("client DnD icon surface died; clearing drag preview");
+            self.dnd_icon = None;
+            return true;
+        }
+        false
+    }
+
+    /// Sends `wl_surface::enter` and `wp_fractional_scale_v1::preferred_scale` for the active
+    /// `DnD` icon surface tree on the output currently owning `self.pointer_location`.
+    pub(crate) fn sync_dnd_icon_output_enter(&self) {
+        let Some(icon_surface) = self.active_dnd_icon_surface() else {
+            return;
+        };
+        let Some((output_id, _)) = self.core.topology.output_at(self.pointer_location) else {
+            return;
+        };
+        if let Some(output) = self.desktop.outputs.get(output_id) {
+            smithay::desktop::utils::with_surfaces_surface_tree(icon_surface, |surf, _| {
+                output.enter(surf);
+            });
+            let scale = input_ext::output_fractional_scale(self, output_id);
+            input_ext::set_surface_tree_preferred_scale(icon_surface, scale);
+        }
+    }
+
+    /// Updates `wl_surface::leave`/`enter` and preferred scale for the active `DnD` icon surface
+    /// tree when the pointer crosses from `from_id` to `to_id`.
+    pub(crate) fn transition_dnd_icon_output(&self, from_id: OutputId, to_id: OutputId) {
+        let Some(icon_surface) = self.active_dnd_icon_surface() else {
+            return;
+        };
+        if let Some(from_output) = self.desktop.outputs.get(from_id) {
+            smithay::desktop::utils::with_surfaces_surface_tree(icon_surface, |surf, _| {
+                from_output.leave(surf);
+            });
+        }
+        if let Some(to_output) = self.desktop.outputs.get(to_id) {
+            smithay::desktop::utils::with_surfaces_surface_tree(icon_surface, |surf, _| {
+                to_output.enter(surf);
+            });
+            let scale = input_ext::output_fractional_scale(self, to_id);
+            input_ext::set_surface_tree_preferred_scale(icon_surface, scale);
+        }
+    }
+
+    /// Sends `wl_surface::leave` across every mapped output for a finished `DnD` icon surface tree.
+    pub(crate) fn leave_dnd_icon_outputs(&self, surface: &WlSurface) {
+        if !surface.alive() {
+            return;
+        }
+        for output in self.desktop.outputs.values() {
+            smithay::desktop::utils::with_surfaces_surface_tree(surface, |surf, _| {
+                output.leave(surf);
+            });
+        }
+    }
+
+    /// Accumulates a committed `wl_surface::attach`/`offset` `buffer_delta` onto the active `DnD`
+    /// icon if `surface` is its root surface. Returns `true` when `surface` matched.
+    pub(crate) fn accumulate_dnd_icon_offset(
+        &mut self,
+        surface: &WlSurface,
+        delta: Point<i32, Logical>,
+    ) -> bool {
+        if let Some(icon) = self.dnd_icon.as_mut()
+            && icon.surface == *surface
+        {
+            icon.offset.x = icon.offset.x.saturating_add(delta.x);
+            icon.offset.y = icon.offset.y.saturating_add(delta.y);
+            return true;
+        }
+        false
     }
 
     /// Returns the window currently being interactively dragged via `MoveWindowGrab`, if any.
@@ -835,6 +1218,22 @@ impl CompositorState {
             root = popup_root;
         }
 
+        // 0. Active `ext-session-lock-v1` lock surface.
+        if let Some(output_id) = self
+            .protocols
+            .session_lock_runtime
+            .output_for_surface(&root)
+        {
+            let mut set = OutputSet::default();
+            set.mark(output_id);
+            return set;
+        }
+
+        // 0b. Active IME `zwp_input_popup_surface_v2` candidate popup.
+        if let Some(outputs) = crate::protocols::ime::outputs_for_ime_popup_surface(self, &root) {
+            return outputs;
+        }
+
         // 1. Managed Wayland or X11 window.
         if let Some(window_id) = self.window_id_for_surface(&root) {
             return self.outputs_for_window(window_id);
@@ -872,8 +1271,10 @@ impl CompositorState {
             }
         }
 
-        // 4. Active client cursor surface.
-        if self.cursor.active_surface() == Some(&root) {
+        // 4. Active client cursor surface or DnD drag-preview icon surface.
+        if self.cursor.active_surface() == Some(&root)
+            || self.active_dnd_icon_surface() == Some(&root)
+        {
             let mut set = OutputSet::default();
             for (output_id, record) in self.core.topology.iter() {
                 if pointer_near_output(
@@ -952,17 +1353,84 @@ impl CompositorState {
         snap
     }
 
-    /// Records fresh user keyboard/pointer activity to keep OLED idle dimming awake.
+    /// Records fresh user keyboard/pointer activity to keep OLED idle dimming and
+    /// `ext-idle-notify-v1` clients awake.
     pub(crate) fn record_user_input(&mut self) {
         let now = Instant::now();
         let was_dimmed = self.shader_state.oled_idle_dim && self.oled_dim_multiplier(now) < 0.999;
         self.last_input_at = now;
+        self.protocols.idle_notifier.notify_activity(&self.seat);
         if was_dimmed {
             self.shader_state.dp1_dim_current = 1.0;
             if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
                 self.mark_output_dirty(primary_id);
             }
         }
+    }
+
+    /// Returns `true` while an `ext-session-lock-v1` session lock is engaging or active.
+    #[must_use]
+    pub(crate) const fn is_session_locked(&self) -> bool {
+        self.protocols.session_lock_runtime.is_locked()
+    }
+
+    /// Clones the nested protocol `calloop` epoll fd so backends (`udev` / `winit`) can wake
+    /// immediately on `ext-idle-notify-v1` timers and `wp-security-context-v1` connections.
+    pub(crate) fn clone_protocol_loop_fd(&self) -> Result<OwnedFd, CompositorError> {
+        let Some(ref protocol_loop) = self.protocol_loop else {
+            return Err(CompositorError::EventLoop(String::from(
+                "protocol event loop unavailable",
+            )));
+        };
+        protocol_loop
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|err| CompositorError::EventLoop(err.to_string()))
+    }
+
+    /// Non-blockingly dispatches all ready events on the nested protocol `calloop`
+    /// (`ext-idle-notify-v1` timers and `wp-security-context-v1` sandbox listeners).
+    pub(crate) fn dispatch_protocol_loop(&mut self) {
+        if let Some(mut protocol_loop) = self.protocol_loop.take() {
+            if let Err(err) = protocol_loop.dispatch(Some(Duration::ZERO), self) {
+                warn!(?err, "failed to dispatch nested protocol event loop");
+            }
+            self.protocol_loop = Some(protocol_loop);
+        }
+    }
+
+    /// Records a freshly issued user-input [`Serial`] (keyboard press or pointer button press)
+    /// for `xdg_activation_v1` focus-steal authorization checks.
+    pub(crate) fn record_input_serial(&mut self, serial: Serial) {
+        if self.recent_input_serials.len() >= RECENT_INPUT_SERIALS_CAPACITY {
+            let _ = self.recent_input_serials.pop_front();
+        }
+        self.recent_input_serials.push_back(serial);
+    }
+
+    /// Returns `true` when `serial` matches a recently recorded user-input serial on this seat.
+    #[must_use]
+    pub(crate) fn is_recent_input_serial(&self, serial: Serial) -> bool {
+        self.recent_input_serials.contains(&serial)
+    }
+
+    /// Spawns the configured manual screen-lock command (`commands.lock`, e.g. `hyprlock` /
+    /// `swaylock`).
+    ///
+    /// **Strictly manual-only**: called only from [`KeyAction::LockScreen`] or
+    /// [`IpcRequest::LockScreen`], never from idle timers or suspend hooks.
+    pub(crate) fn trigger_manual_lock_screen(&mut self) {
+        if self.is_session_locked() {
+            debug!("ignoring manual lock trigger: session is already locked");
+            return;
+        }
+        let lock_cmd = self.config.commands.lock.clone();
+        if lock_cmd.trim().is_empty() {
+            warn!("manual lock requested but commands.lock is empty");
+            return;
+        }
+        info!(command = %lock_cmd, "triggering manual screen lock");
+        self.spawn_shell_command(&lock_cmd);
     }
 
     /// Returns the live OLED brightness multiplier (`0.2..=1.0`) for `DP-1` at `now`.
@@ -1086,6 +1554,41 @@ impl CompositorState {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when `window_id` is currently marked urgent (X11 `WM_HINTS` `XUrgencyHint`
+    /// or `xdg-activation-v1` attention request).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_window_urgent(&self, window_id: WindowId) -> bool {
+        self.core
+            .windows
+            .get(window_id)
+            .is_some_and(|record| record.urgent)
+    }
+
+    /// Updates the `urgent` attention state in [`WindowRecord::urgent`] for `window_id`,
+    /// suppressing urgency on the currently focused window (while no exclusive layer HUD or
+    /// session lock covers it) and notifying IPC subscribers whenever the state transitions.
+    ///
+    /// Returns `true` when the recorded urgency state changed.
+    pub(crate) fn set_window_urgent(
+        &mut self,
+        window_id: WindowId,
+        requested_urgent: bool,
+    ) -> bool {
+        let actively_focused = !self.has_exclusive_layer_focus()
+            && !self.is_session_locked()
+            && self.core.windows.focused() == Some(window_id);
+        let next = effective_window_urgency(requested_urgent, actively_focused);
+        if !self.core.windows.set_urgent(window_id, next) {
+            return false;
+        }
+        debug!(?window_id, urgent = next, "updated window urgency state");
+        self.mark_window_outputs_dirty(window_id);
+        if let Some(snap) = self.window_snapshot(window_id) {
+            self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
+        }
+        true
+    }
+
     /// Returns `true` when `window_id` is currently minimized.
     pub(crate) fn is_window_minimized(&self, window_id: WindowId) -> bool {
         self.core
@@ -1169,6 +1672,19 @@ impl CompositorState {
         Some(eff)
     }
 
+    /// Returns the authoritative configured target outer rectangle for `window_id` from
+    /// [`CoreState`] (`effective_rect_on`), independent of any stale pre-configure client buffer
+    /// still attached in `window.geometry()`.
+    ///
+    /// Use this for `to_rect` when starting geometry glides (especially `Maximized -> Floating`
+    /// where `window.geometry()` still holds the old maximized buffer size until the client
+    /// acknowledges the unmaximize configure).
+    pub(crate) fn window_target_outer_rect(&self, window_id: WindowId) -> Option<LogicalRect> {
+        let record = self.core.windows.get(window_id)?;
+        let output_record = self.core.topology.get(record.output)?;
+        Some(record.effective_rect_on(output_record, SPLIT_GAP_PX))
+    }
+
     /// Computes the live [`SsdLayout`] for `window_id` in global logical coordinates.
     pub(crate) fn window_ssd_layout(&self, window_id: WindowId) -> Option<SsdLayout> {
         let record = self.core.windows.get(window_id)?;
@@ -1208,9 +1724,23 @@ impl CompositorState {
     }
 
     /// Hit-tests `point` front-to-back across visible mapped windows against their [`SsdLayout`]s.
+    ///
+    /// If an override-redirect X11 popup/menu/tooltip (which carries no `WindowId`) sits above an
+    /// SSD window at `point`, returns `None` so pointer hover/clicks target the popup instead of
+    /// the underlying SSD titlebar or resize border.
     pub(crate) fn ssd_hit_under(&self, point: LogicalPoint) -> Option<(WindowId, SsdHit)> {
+        let smithay_pt = to_smithay_point(point);
         for window in self.desktop.space.elements().rev() {
             let Some(window_id) = Self::window_id_of(window) else {
+                if let Some(loc) = self.desktop.space.element_location(window) {
+                    let local = smithay_pt - loc.to_f64();
+                    if window
+                        .surface_under(local, smithay::desktop::WindowSurfaceType::ALL)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                }
                 continue;
             };
             if self.is_window_minimized(window_id) {
@@ -1274,8 +1804,10 @@ impl CompositorState {
 
         pointer_constraints::deactivate_active_constraint(self);
 
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, Some(surface), serial);
+        if !self.is_session_locked()
+            && let Some(keyboard) = self.seat.get_keyboard()
+        {
+            keyboard.set_focus(self, Some(KeyboardFocusTarget::Wayland(surface)), serial);
         }
     }
 
@@ -1295,6 +1827,10 @@ impl CompositorState {
             .take()
             .and_then(|focus| focus.previous_window);
 
+        if self.is_session_locked() {
+            return;
+        }
+
         let restore_target = resolve_layer_restore_target(previous, &self.core.windows);
 
         if let Some(window_id) = restore_target {
@@ -1313,11 +1849,48 @@ impl CompositorState {
             requested_maximized: false,
             requested_fullscreen: PendingFullscreenRequest::None,
             has_ssd: false,
+            pending_activation: PendingActivation::None,
         });
+    }
+
+    /// Returns `true` when `wl_surface` matches an unmapped pending `xdg_toplevel`.
+    #[must_use]
+    pub(crate) fn has_pending_toplevel(&self, wl_surface: &WlSurface) -> bool {
+        self.desktop
+            .pending_toplevels
+            .iter()
+            .any(|pending| pending.surface.wl_surface() == wl_surface)
+    }
+
+    /// Queues an `xdg_activation_v1` request on a pending `xdg_toplevel` awaiting initial commit.
+    ///
+    /// Upgrades [`PendingActivation::Urgent`] to [`PendingActivation::Focus`] when an authorized
+    /// request arrives, without downgrading an already-authorized [`PendingActivation::Focus`].
+    pub(crate) fn queue_pending_toplevel_activation(
+        &mut self,
+        wl_surface: &WlSurface,
+        activation: PendingActivation,
+    ) {
+        if let Some(pending) = self
+            .desktop
+            .pending_toplevels
+            .iter_mut()
+            .find(|p| p.surface.wl_surface() == wl_surface)
+        {
+            pending.pending_activation = match (pending.pending_activation, activation) {
+                (PendingActivation::Focus, _) | (_, PendingActivation::Focus) => {
+                    PendingActivation::Focus
+                }
+                (_, other) => other,
+            };
+        }
     }
 
     /// Removes a pending toplevel if the client destroyed it before its first commit.
     pub(crate) fn remove_pending_toplevel(&mut self, wl_surface: &WlSurface) -> bool {
+        self.protocols
+            .shell_polish
+            .remove_pending_surface(wl_surface);
         let before = self.desktop.pending_toplevels.len();
         self.desktop
             .pending_toplevels
@@ -1505,6 +2078,7 @@ impl CompositorState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn finalize_pending_toplevel(&mut self, pending: PendingToplevel) {
         let Some(active_output) = self.active_output_id() else {
             warn!("ignoring new toplevel: topology has no outputs");
@@ -1513,9 +2087,10 @@ impl CompositorState {
 
         let wl_surface = pending.surface.wl_surface().clone();
         let attrs = read_toplevel_attrs(&wl_surface);
+        let is_modal = attrs.modal;
 
         let (is_dialog, fixed_dialog_size) = classify_toplevel_dialog(
-            attrs.parent.is_some(),
+            attrs.parent.is_some() || is_modal,
             LogicalSize::new(attrs.min_size.w, attrs.min_size.h),
             LogicalSize::new(attrs.max_size.w, attrs.max_size.h),
         );
@@ -1533,8 +2108,15 @@ impl CompositorState {
             active_output,
         };
 
-        let Ok(placement) = resolve_initial_placement(
+        let pending_tag = self
+            .protocols
+            .shell_polish
+            .pending_tag(&wl_surface)
+            .map(str::to_owned);
+
+        let Ok(placement) = resolve_initial_placement_with_tag(
             &request,
+            pending_tag.as_deref(),
             &self.core.topology,
             &self.core.windows,
             &self.core.memory,
@@ -1545,12 +2127,14 @@ impl CompositorState {
             return;
         };
 
+        let content_type = frame_pacing::surface_tree_content_type(pending.surface.wl_surface());
         let (output_id, mode) = self.apply_precommit_mode_overrides(
             placement.output,
             placement.mode,
             placement.source,
             is_dialog,
             attrs.app_id.as_deref(),
+            content_type,
             pending.requested_maximized,
             pending.requested_fullscreen,
         );
@@ -1577,9 +2161,27 @@ impl CompositorState {
         if start_minimized {
             record.minimized = true;
         }
+        let focus_blocked = self.has_exclusive_layer_focus() || self.is_session_locked();
+        let (should_focus, mark_urgent) = resolve_initial_focus_and_urgency(
+            pending.pending_activation,
+            start_minimized,
+            focus_blocked,
+        );
+        if mark_urgent {
+            record.urgent = true;
+        }
+        let previous_focused = (!should_focus)
+            .then(|| self.core.windows.focused())
+            .flatten();
         let effective_mode = record.mode;
         let window_id = self.core.windows.insert(record);
+        if let Some(prev_id) = previous_focused {
+            let _ = self.core.windows.focus(prev_id);
+        }
         self.desktop.window_ssd.insert(window_id, pending.has_ssd);
+        self.protocols
+            .dialogs
+            .register(window_id, parent_window, is_modal);
         if is_dialog {
             self.desktop
                 .pending_dialog_sizes
@@ -1589,7 +2191,7 @@ impl CompositorState {
         let window = Window::new_wayland_window(pending.surface);
         window.user_data().insert_if_missing(|| window_id);
         self.desktop.windows.insert(window_id, window.clone());
-        let should_focus = !start_minimized && !self.has_exclusive_layer_focus();
+        shell_polish::on_wayland_window_mapped(self, window_id, &wl_surface);
         self.finish_new_toplevel_mapping(
             window_id,
             &window,
@@ -1602,7 +2204,8 @@ impl CompositorState {
             start_minimized,
             should_focus,
         );
-        debug!(?window_id, ?output_id, ?initial_rect, mode = ?effective_mode, source = ?placement.source, is_dialog, start_minimized, "finalized deferred initial xdg toplevel placement");
+        session_lock::sync_idle_notifier_inhibition(self);
+        debug!(?window_id, ?output_id, ?initial_rect, mode = ?effective_mode, source = ?placement.source, is_dialog, start_minimized, should_focus, mark_urgent, "finalized deferred initial xdg toplevel placement");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1620,19 +2223,27 @@ impl CompositorState {
         should_focus: bool,
     ) {
         if !start_minimized {
+            if !matches!(effective_mode, WindowMode::Fullscreen { .. }) {
+                self.animations
+                    .start_open(window_id, output_id, Instant::now());
+            }
             self.desktop
                 .space
                 .map_element(window.clone(), (content_rect.x, content_rect.y), true);
         }
 
+        input_ext::sync_window_fractional_scale(self, window_id);
+
         let initial_configure_size =
             initial_toplevel_configure_size(is_dialog, content_rect, min_size);
+        let initial_suspended = self.is_window_suspended(window_id);
         send_initial_toplevel_configure(
             window,
             initial_configure_size,
             content_bounds,
             effective_mode,
             should_focus,
+            initial_suspended,
         );
 
         if should_focus {
@@ -1686,6 +2297,7 @@ impl CompositorState {
             floating_rect: adjusted_floating,
             is_dialog,
             minimized: false,
+            urgent: false,
         };
         let initial_rect = enforce_min_outer_rect(
             record.effective_rect_on(output_record, SPLIT_GAP_PX),
@@ -1699,6 +2311,26 @@ impl CompositorState {
         Some((record, initial_rect, ssd_layout, content_bounds))
     }
 
+    /// Returns `true` when a fullscreen window with `app_id` and `wp-content-type-v1` hint on
+    /// `output_id` satisfies the active `[vrr]` policy (`mode = "games"` allowlist +
+    /// `ContentType::Game`, `"fullscreen"`, or `"off"`).
+    #[must_use]
+    pub(crate) fn is_fullscreen_vrr_eligible_with_content_type(
+        &self,
+        output_id: OutputId,
+        app_id: Option<&str>,
+        content_type: smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type,
+    ) -> bool {
+        self.core.topology.get(output_id).is_some_and(|out| {
+            frame_pacing::is_fullscreen_vrr_eligible_with_content_type(
+                &self.config.vrr,
+                out.spec.role,
+                app_id,
+                content_type,
+            )
+        })
+    }
+
     /// Returns `true` when a fullscreen window with `app_id` on `output_id` satisfies the active
     /// `[vrr]` policy (`mode = "games"` allowlist by default, `"fullscreen"`, or `"off"`).
     #[must_use]
@@ -1707,40 +2339,67 @@ impl CompositorState {
         output_id: OutputId,
         app_id: Option<&str>,
     ) -> bool {
-        self.core.topology.get(output_id).is_some_and(|out| {
-            self.config
-                .vrr
-                .is_fullscreen_vrr_eligible(out.spec.role, app_id)
-        })
+        self.is_fullscreen_vrr_eligible_with_content_type(
+            output_id,
+            app_id,
+            smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type::None,
+        )
     }
 
-    /// Recomputes `vrr_eligible` for a single fullscreen window and marks the primary output dirty
-    /// if its eligibility changed.
+    /// Recomputes `vrr_eligible` for a single fullscreen window (incorporating both `[vrr]`
+    /// `app_id` rules and committed `wp-content-type-v1` metadata) and marks the primary output
+    /// dirty if its eligibility changed.
     pub(crate) fn refresh_window_vrr_eligibility(&mut self, window_id: WindowId) -> bool {
-        let changed = self.core.windows.refresh_window_vrr_eligibility(
-            window_id,
-            &self.core.topology,
-            &self.config.vrr,
+        let Some((output_id, app_id, current_mode)) = self
+            .core
+            .windows
+            .get(window_id)
+            .map(|r| (r.output, r.app_id.clone(), r.mode))
+        else {
+            return false;
+        };
+        let WindowMode::Fullscreen {
+            vrr_eligible: prev_eligible,
+        } = current_mode
+        else {
+            return false;
+        };
+        let content_type = self
+            .desktop
+            .windows
+            .get(window_id)
+            .map_or(
+                smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type::None,
+                frame_pacing::window_content_type,
+            );
+        let next_eligible = self.is_fullscreen_vrr_eligible_with_content_type(
+            output_id,
+            app_id.as_deref(),
+            content_type,
         );
-        if changed
-            && let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary)
-        {
+        if next_eligible == prev_eligible {
+            return false;
+        }
+        if let Some(record) = self.core.windows.get_mut(window_id) {
+            record.mode = WindowMode::Fullscreen {
+                vrr_eligible: next_eligible,
+            };
+        }
+        if let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary) {
             self.mark_output_dirty(primary_id);
         }
-        changed
+        true
     }
 
     /// Recomputes `vrr_eligible` across every fullscreen window and marks the primary output dirty
     /// if any window's eligibility changed.
     pub(crate) fn refresh_all_vrr_eligibility(&mut self) -> Vec<WindowId> {
-        let changed = self
-            .core
-            .windows
-            .recompute_vrr_eligibility(&self.core.topology, &self.config.vrr);
-        if !changed.is_empty()
-            && let Some((primary_id, _)) = self.core.topology.output_by_role(MonitorRole::Primary)
-        {
-            self.mark_output_dirty(primary_id);
+        let window_ids: Vec<WindowId> = self.core.windows.iter().map(|(id, _)| id).collect();
+        let mut changed = Vec::new();
+        for window_id in window_ids {
+            if self.refresh_window_vrr_eligibility(window_id) {
+                changed.push(window_id);
+            }
         }
         changed
     }
@@ -1777,6 +2436,7 @@ impl CompositorState {
         placement_source: PlacementSource,
         is_dialog: bool,
         app_id: Option<&str>,
+        content_type: smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type,
         requested_maximized: bool,
         requested_fullscreen: PendingFullscreenRequest,
     ) -> (OutputId, WindowMode) {
@@ -1788,11 +2448,19 @@ impl CompositorState {
                 if self.core.topology.get(target_out).is_some() {
                     output_id = target_out;
                 }
-                let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id);
+                let vrr_eligible = self.is_fullscreen_vrr_eligible_with_content_type(
+                    output_id,
+                    app_id,
+                    content_type,
+                );
                 mode = WindowMode::Fullscreen { vrr_eligible };
             }
             PendingFullscreenRequest::AnyOutput => {
-                let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id);
+                let vrr_eligible = self.is_fullscreen_vrr_eligible_with_content_type(
+                    output_id,
+                    app_id,
+                    content_type,
+                );
                 mode = WindowMode::Fullscreen { vrr_eligible };
             }
             PendingFullscreenRequest::None => {
@@ -1870,6 +2538,7 @@ impl CompositorState {
             self.sync_window_to_space(window_id);
         }
         if changed && let Some(snap) = self.window_snapshot(window_id) {
+            shell_polish::sync_foreign_toplevel(self, window_id);
             if self.window_has_ssd(window_id) {
                 self.mark_window_outputs_dirty(window_id);
             }
@@ -1978,7 +2647,16 @@ impl CompositorState {
         let Some(record) = self.core.windows.get(window_id) else {
             return;
         };
-        if self.core.memory.record_window(record, &self.core.topology) {
+        let tag = self
+            .protocols
+            .shell_polish
+            .window_tag(window_id)
+            .map(str::to_owned);
+        if self
+            .core
+            .memory
+            .record_window_with_tag(record, tag.as_deref(), &self.core.topology)
+        {
             self.memory_writer.schedule_save(&self.core.memory);
         }
     }
@@ -1986,15 +2664,22 @@ impl CompositorState {
     /// Removes a window from both [`WindowArena`] and [`Space`], persisting its memory first.
     pub(crate) fn unregister_window(&mut self, window_id: WindowId) {
         self.mark_window_outputs_dirty(window_id);
+        self.protocols
+            .image_copy_capture
+            .stop_sessions_for_window(window_id);
         self.record_window_memory(window_id);
+        shell_polish::on_window_unmapped(self, window_id);
 
         let switcher_was_active = self.core.switcher.is_active();
         let prev_switcher_target = switcher_was_active.then(|| self.switcher_target_connector());
         let switcher_changed = self.core.switcher.remove_window(window_id);
 
         let _ = self.core.windows.remove(window_id);
+        self.occluded_windows.remove(window_id);
+        self.animations.cancel(window_id);
         self.desktop.window_ssd.remove(window_id);
         self.desktop.pending_dialog_sizes.remove(window_id);
+        self.protocols.dialogs.remove_window(window_id);
         if self
             .hovered_ssd_button
             .is_some_and(|(id, _)| id == window_id)
@@ -2004,6 +2689,15 @@ impl CompositorState {
         if self.active_drag_window == Some(window_id) {
             self.active_drag_window = None;
         }
+        if self.active_resize_window == Some(window_id) {
+            self.active_resize_window = None;
+        }
+        if self
+            .pending_resize_configure
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.pending_resize_configure = None;
+        }
         if self
             .last_titlebar_click
             .is_some_and(|(id, _)| id == window_id)
@@ -2012,6 +2706,7 @@ impl CompositorState {
         }
         if let Some(window) = self.desktop.windows.remove(window_id) {
             self.desktop.space.unmap_elem(&window);
+            xwayland::sync_stacking_order(self);
         }
 
         if let Some(layer_focus) = self.layer_focus.as_mut()
@@ -2037,7 +2732,9 @@ impl CompositorState {
             }
         }
 
-        if self.has_exclusive_layer_focus() {
+        session_lock::sync_idle_notifier_inhibition(self);
+
+        if self.has_exclusive_layer_focus() || self.is_session_locked() {
             return;
         }
 
@@ -2054,27 +2751,89 @@ impl CompositorState {
         }
     }
 
+    /// Returns the active, visible modal descendant blocking `window_id`, if any.
+    #[must_use]
+    pub(crate) fn active_modal_for(&self, window_id: WindowId) -> Option<WindowId> {
+        self.protocols.dialogs.active_modal_for(window_id, |id| {
+            self.desktop.windows.contains_key(id) && !self.is_window_minimized(id)
+        })
+    }
+
+    /// Emits [`IpcEvent::WindowMenuRequested`] at the output-local position corresponding to
+    /// `global_point` (triggered by `xdg_toplevel::show_window_menu` or SSD titlebar right-click).
+    pub(crate) fn request_window_menu(&mut self, window_id: WindowId, global_point: LogicalPoint) {
+        let Some(owner_output) = self.core.windows.get(window_id).map(|r| r.output) else {
+            return;
+        };
+        let Some((output, x, y)) =
+            compute_window_menu_target(&self.core.topology, owner_output, global_point)
+        else {
+            return;
+        };
+        self.emit_ipc_event(&IpcEvent::WindowMenuRequested {
+            window_id: window_id.to_raw(),
+            output,
+            x,
+            y,
+        });
+        debug!(?window_id, x, y, "emitted window_menu_requested event");
+    }
+
     /// Raises `window_id` to the top of [`Space`], restores it if minimized, updates MRU focus,
-    /// and moves keyboard focus (unless an exclusive-keyboard layer surface is active).
+    /// and moves keyboard focus (redirecting to any active modal child dialog).
     pub(crate) fn raise_and_focus_window(&mut self, window_id: WindowId, serial: Serial) {
-        let was_minimized = self.is_window_minimized(window_id);
-        if self.core.windows.focus(window_id).is_err() {
+        let effective_id = self
+            .protocols
+            .dialogs
+            .resolve_focus_target(window_id, |id| {
+                self.desktop.windows.contains_key(id) && !self.is_window_minimized(id)
+            });
+        if effective_id != window_id {
+            // Raise the parent first so the parent + modal dialog group rises together with
+            // the modal dialog strictly stacked above its parent.
+            if !self.is_window_minimized(window_id)
+                && let Some(parent_window) = self.desktop.windows.get(window_id).cloned()
+            {
+                self.desktop.space.raise_element(&parent_window, false);
+                self.mark_window_outputs_dirty(window_id);
+            }
+        }
+
+        let was_minimized = self.is_window_minimized(effective_id);
+        if self.core.windows.focus(effective_id).is_err() {
             return;
         }
         if was_minimized {
-            let is_fullscreen = self
-                .core
-                .windows
-                .get(window_id)
-                .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }));
-            if let Some(record) = self.core.windows.get_mut(window_id) {
+            let (output_id, is_fullscreen) =
+                self.core
+                    .windows
+                    .get(effective_id)
+                    .map_or((None, false), |r| {
+                        (
+                            Some(r.output),
+                            matches!(r.mode, WindowMode::Fullscreen { .. }),
+                        )
+                    });
+            if let Some(record) = self.core.windows.get_mut(effective_id) {
                 record.minimized = false;
             }
-            self.sync_window_to_space(window_id);
-            if is_fullscreen {
-                self.notify_window_color_feedback_changed(window_id);
+            if let Some(x11) = self
+                .desktop
+                .windows
+                .get(effective_id)
+                .and_then(Window::x11_surface)
+            {
+                xwayland::set_x11_hidden(x11, false);
             }
-            if let Some(snap) = self.window_snapshot(window_id) {
+            if !is_fullscreen && let Some(out_id) = output_id {
+                self.animations
+                    .start_unminimize(effective_id, out_id, Instant::now());
+            }
+            self.sync_window_to_space(effective_id);
+            if is_fullscreen {
+                self.notify_window_color_feedback_changed(effective_id);
+            }
+            if let Some(snap) = self.window_snapshot(effective_id) {
                 self.emit_ipc_event(&IpcEvent::WindowChanged { window: snap });
             }
         }
@@ -2083,12 +2842,12 @@ impl CompositorState {
         // `CommandPalette` never snaps focus back to the previously focused window.
         if let Some(focus) = self.layer_focus.as_mut() {
             if focus.exclusive {
-                focus.previous_window = Some(window_id);
+                focus.previous_window = Some(effective_id);
             } else {
                 self.layer_focus = None;
             }
         }
-        self.apply_focus_to_window(window_id, serial);
+        self.apply_focus_to_window(effective_id, serial);
     }
 
     pub(crate) fn apply_focus_to_window(&mut self, window_id: WindowId, serial: Serial) {
@@ -2096,13 +2855,15 @@ impl CompositorState {
             return;
         };
         self.desktop.space.raise_element(&window, true);
-        self.protocols.xwayland.raise_window(&window);
+        // Keep parented / modal child dialogs stacked strictly above their parent window.
+        dialog::restack_children_above(self, window_id);
         // Keep active X11 override-redirect popups/menus/overlays above managed windows.
         for or_window in &self.desktop.override_redirect_windows {
             if or_window.alive() {
                 self.desktop.space.raise_element(or_window, false);
             }
         }
+        xwayland::sync_stacking_order(self);
         self.mark_window_outputs_dirty(window_id);
 
         let all_ids: Vec<WindowId> = self.core.windows.iter().map(|(id, _)| id).collect();
@@ -2126,12 +2887,24 @@ impl CompositorState {
             }
         }
 
-        if !self.has_exclusive_layer_focus() {
-            let focus_surface = xwayland::window_wl_surface(&window);
-            pointer_constraints::deactivate_constraint_if_not_surface(self, focus_surface.as_ref());
+        if !self.has_exclusive_layer_focus() && !self.is_session_locked() {
+            let focus_target = xwayland::window_keyboard_focus(&window);
+            let focus_surface = focus_target
+                .as_ref()
+                .map(KeyboardFocusTarget::wl_surface_ref);
+            pointer_constraints::deactivate_constraint_if_not_surface(self, focus_surface);
             if let Some(keyboard) = self.seat.get_keyboard() {
-                keyboard.set_focus(self, focus_surface, serial);
+                keyboard.set_focus(self, focus_target, serial);
             }
+        }
+
+        if !self.is_session_locked()
+            && self.core.windows.set_urgent(window_id, false)
+            && let Some(updated_snap) = self.window_snapshot(window_id)
+        {
+            self.emit_ipc_event(&IpcEvent::WindowChanged {
+                window: updated_snap,
+            });
         }
 
         let snap = self.window_snapshot(window_id);
@@ -2151,15 +2924,27 @@ impl CompositorState {
             return true;
         }
 
-        let was_fullscreen = self
-            .core
-            .windows
-            .get(window_id)
-            .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }));
+        let pre_minimize_rect = self.window_outer_rect(window_id);
+        let (owner_output, was_fullscreen) =
+            self.core.windows.get(window_id).map_or((None, false), |r| {
+                (
+                    Some(r.output),
+                    matches!(r.mode, WindowMode::Fullscreen { .. }),
+                )
+            });
         self.mark_window_outputs_dirty(window_id);
         if let Some(record) = self.core.windows.get_mut(window_id) {
             record.minimized = true;
         }
+        if !was_fullscreen
+            && let (Some(out_id), Some(origin_rect)) = (owner_output, pre_minimize_rect)
+        {
+            self.animations
+                .start_minimize(window_id, out_id, origin_rect, Instant::now());
+        } else {
+            self.animations.cancel(window_id);
+        }
+        self.sync_window_suspended_state(window_id);
         if was_fullscreen {
             self.notify_window_color_feedback_changed(window_id);
         }
@@ -2172,6 +2957,15 @@ impl CompositorState {
         if self.active_drag_window == Some(window_id) {
             self.active_drag_window = None;
         }
+        if self.active_resize_window == Some(window_id) {
+            self.active_resize_window = None;
+        }
+        if self
+            .pending_resize_configure
+            .is_some_and(|(id, _)| id == window_id)
+        {
+            self.pending_resize_configure = None;
+        }
         if self
             .last_titlebar_click
             .is_some_and(|(id, _)| id == window_id)
@@ -2179,7 +2973,11 @@ impl CompositorState {
             self.last_titlebar_click = None;
         }
         if let Some(window) = self.desktop.windows.get(window_id) {
+            if let Some(x11) = window.x11_surface() {
+                xwayland::set_x11_hidden(x11, true);
+            }
             self.desktop.space.unmap_elem(window);
+            xwayland::sync_stacking_order(self);
         }
 
         if let Some(snap) = self.window_snapshot(window_id) {
@@ -2251,13 +3049,18 @@ impl CompositorState {
                 .iter()
                 .filter_map(|&id| {
                     let record = self.core.windows.get(id)?;
-                    Some(WindowSnapshot::from_record(
-                        id,
-                        record,
-                        &self.core.topology,
-                        focused_id == Some(id),
-                        SPLIT_GAP_PX,
-                    ))
+                    Some(
+                        WindowSnapshot::from_record(
+                            id,
+                            record,
+                            &self.core.topology,
+                            focused_id == Some(id),
+                            SPLIT_GAP_PX,
+                        )
+                        .with_icon_name(
+                            self.protocols.shell_polish.icon_name(id).map(str::to_owned),
+                        ),
+                    )
                 })
                 .collect()
         } else {
@@ -2452,20 +3255,37 @@ impl CompositorState {
         });
     }
 
-    /// Evaluates live edge-snapping and the top-center Snap Layouts pill for `cursor_global`
-    /// on `output_id` during an active window drag grab.
-    ///
-    /// Broadcasts [`IpcEvent::DragSnapChanged`] strictly when `(active, target_output,
-    /// pill_visible, hovered_zone)` changes, keeping the 240 Hz pointer motion hot path
-    /// allocation-free when no transition occurred.
+    /// Convenience wrapper for tests evaluating drag-snap without top-edge suppression.
+    #[cfg(test)]
     pub(crate) fn update_drag_snap(&mut self, output_id: OutputId, cursor_global: LogicalPoint) {
+        self.update_drag_snap_with_options(output_id, cursor_global, false);
+    }
+
+    /// Evaluates live edge-snapping and the top-center Snap Layouts pill for `cursor_global`
+    /// on `output_id`, optionally suppressing top-edge `Maximize` and the top-center pill while
+    /// a drag that *started* inside the top band has not yet exited it (preventing accidental
+    /// re-maximize or pill flash when dragging a maximized or top-aligned window down).
+    pub(crate) fn update_drag_snap_with_options(
+        &mut self,
+        output_id: OutputId,
+        cursor_global: LogicalPoint,
+        suppress_top_snap: bool,
+    ) {
         let Some(output_record) = self.core.topology.get(output_id) else {
             return;
         };
-        let pill_was_visible = self.drag_snap.active
+        let pill_was_visible = !suppress_top_snap
+            && self.drag_snap.active
             && self.drag_snap.target_output == Some(output_id)
             && self.drag_snap.pill_visible;
-        let eval = evaluate_drag_snap_on_output(cursor_global, output_record, pill_was_visible);
+        let mut eval = evaluate_drag_snap_on_output(cursor_global, output_record, pill_was_visible);
+        if suppress_top_snap {
+            eval.pill_visible = false;
+            if matches!(eval.hovered_zone, Some(SnapDropZone::Maximize)) {
+                eval.hovered_zone = None;
+                eval.preview_rect = None;
+            }
+        }
 
         let changed = !self.drag_snap.active
             || self.drag_snap.target_output != Some(output_id)
@@ -2535,6 +3355,29 @@ impl CompositorState {
         String::from("configs/scripts/gwm-screenshot.sh")
     }
 
+    /// Flushes any deferred interactive resize configure whose window lives on `output_id`
+    /// (or unconditionally when `output_id` is `None`), keeping interactive resize configures
+    /// synchronized with output refresh rather than spamming at 1000 Hz pointer rate.
+    pub(crate) fn flush_pending_resize_configure(&mut self, output_id: Option<OutputId>) {
+        let Some((window_id, rect)) = self.pending_resize_configure else {
+            return;
+        };
+        if let Some(target_output) = output_id {
+            let on_target = self
+                .core
+                .windows
+                .get(window_id)
+                .is_some_and(|rec| rec.output == target_output);
+            if !on_target {
+                return;
+            }
+        }
+        self.pending_resize_configure = None;
+        if self.core.windows.get(window_id).is_some() {
+            self.apply_window_rect(window_id, rect, WindowMode::Floating(rect));
+        }
+    }
+
     /// Synchronizes a window's Smithay [`Space`] position and `xdg_toplevel` / `X11Surface`
     /// configure state to match outer `rect` and `mode` (accounting for any 32px SSD titlebar).
     pub(crate) fn apply_window_rect(
@@ -2598,7 +3441,10 @@ impl CompositorState {
                 )
             });
 
+        input_ext::sync_window_fractional_scale(self, window_id);
+
         let is_focused = self.core.windows.focused() == Some(window_id);
+        let is_suspended = self.is_window_suspended(window_id);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.size =
@@ -2622,6 +3468,12 @@ impl CompositorState {
                     xdg_toplevel::State::Fullscreen,
                     matches!(effective_mode, WindowMode::Fullscreen { .. }),
                 );
+                apply_tiled_states(&mut state.states, effective_mode);
+                set_xdg_state(
+                    &mut state.states,
+                    xdg_toplevel::State::Suspended,
+                    is_suspended,
+                );
             });
             if toplevel.is_initial_configure_sent() {
                 toplevel.send_configure();
@@ -2634,6 +3486,208 @@ impl CompositorState {
                 configured_content.h,
             );
             xwayland::configure_x11_window(x11, x11_rect, effective_mode, is_focused);
+        }
+    }
+
+    /// Returns `true` when `window_id` is currently 100% covered by opaque higher-Z window(s)
+    /// on the same output (automatically computed by [`Self::recompute_window_occlusion`]).
+    #[must_use]
+    pub(crate) fn is_window_occluded(&self, window_id: WindowId) -> bool {
+        self.occluded_windows
+            .get(window_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when `window_id` should carry `xdg_toplevel::State::Suspended` (minimized,
+    /// owned by a DPMS-parked output, or 100% occluded behind opaque higher-Z windows).
+    #[must_use]
+    pub(crate) fn is_window_suspended(&self, window_id: WindowId) -> bool {
+        let Some(record) = self.core.windows.get(window_id) else {
+            return false;
+        };
+        let presence = self
+            .core
+            .topology
+            .get(record.output)
+            .map_or(OutputPresence::Active, |out| out.presence);
+        should_suspend_toplevel(record.minimized, presence) || self.is_window_occluded(window_id)
+    }
+
+    /// Walks mapped windows front-to-back per output to determine which windows are 100% covered
+    /// by opaque higher-Z windows, syncing `xdg_toplevel::State::Suspended` on transitions and
+    /// dirtying outputs when a previously occluded window becomes visible again.
+    ///
+    /// Never occludes windows that are actively dragged, animating, holding mapped popups, or
+    /// being captured by `ext-image-copy-capture-v1`, and never treats non-opaque surfaces (e.g.
+    /// translucent terminals) as occluders.
+    pub(crate) fn recompute_window_occlusion(&mut self) {
+        let mut occluders: SecondaryMap<OutputId, Vec<smithay::utils::Rectangle<i32, Logical>>> =
+            SecondaryMap::new();
+        let mut computed: Vec<(WindowId, OutputId, bool)> =
+            Vec::with_capacity(self.desktop.windows.len());
+
+        // `space.elements()` is bottom-to-top, so `.rev()` yields front-to-back order.
+        for window in self.desktop.space.elements().rev() {
+            let Some(window_id) = Self::window_id_of(window) else {
+                continue;
+            };
+            let Some(record) = self.core.windows.get(window_id) else {
+                continue;
+            };
+            let owner_output = record.output;
+            if record.minimized {
+                computed.push((window_id, owner_output, false));
+                continue;
+            }
+            let Some(outer_rect) = self.window_outer_rect(window_id) else {
+                computed.push((window_id, owner_output, false));
+                continue;
+            };
+
+            let has_popups = window.toplevel().is_some_and(|tl| {
+                PopupManager::popups_for_surface(tl.wl_surface())
+                    .next()
+                    .is_some()
+            });
+            let protected = self.active_drag_window == Some(window_id)
+                || self.animations.is_animating(window_id)
+                || self
+                    .protocols
+                    .image_copy_capture
+                    .has_active_session_for_window(window_id)
+                || has_popups;
+
+            let outer_smithay = smithay::utils::Rectangle::<i32, Logical>::new(
+                (outer_rect.x, outer_rect.y).into(),
+                (outer_rect.w.max(1), outer_rect.h.max(1)).into(),
+            );
+            let is_occluded = !protected
+                && occluders
+                    .get(owner_output)
+                    .is_some_and(|rects| rect_fully_covered_by_occluders(outer_smithay, rects));
+            computed.push((window_id, owner_output, is_occluded));
+
+            if !is_occluded
+                && self.active_drag_window != Some(window_id)
+                && !self.animations.is_animating(window_id)
+                && let Some(opaque_rect) =
+                    self.window_opaque_occluder_rect(window, window_id, outer_rect, record.mode)
+            {
+                if !occluders.contains_key(owner_output) {
+                    occluders.insert(owner_output, Vec::with_capacity(4));
+                }
+                if let Some(list) = occluders.get_mut(owner_output) {
+                    list.push(opaque_rect);
+                }
+            }
+        }
+
+        for (window_id, owner_output, now_occluded) in computed {
+            let was_occluded = self
+                .occluded_windows
+                .get(window_id)
+                .copied()
+                .unwrap_or(false);
+            if was_occluded != now_occluded {
+                self.occluded_windows.insert(window_id, now_occluded);
+                self.sync_window_suspended_state(window_id);
+                if was_occluded && !now_occluded {
+                    // Window just became visible again: ensure its output repaints & wakes it.
+                    self.mark_output_dirty(owner_output);
+                }
+            }
+        }
+    }
+
+    /// Returns the conservative guaranteed-opaque global logical rectangle of `window` if its
+    /// committed surface is fully opaque across its content bounds (excluding rounded corners).
+    fn window_opaque_occluder_rect(
+        &self,
+        window: &Window,
+        window_id: WindowId,
+        outer_rect: LogicalRect,
+        mode: WindowMode,
+    ) -> Option<smithay::utils::Rectangle<i32, Logical>> {
+        let root = xwayland::window_wl_surface(window)?;
+        if !frame_pacing::surface_tree_is_opaque_alpha(&root) {
+            return None;
+        }
+        let has_ssd = self.window_has_ssd(window_id);
+        let layout = SsdLayout::compute(outer_rect, has_ssd, mode);
+        let content_rect = layout.content_rect;
+        if content_rect.w <= 0 || content_rect.h <= 0 {
+            return None;
+        }
+        let win_geo = window.geometry();
+        let content_local = smithay::utils::Rectangle::<i32, Logical>::new(
+            win_geo.loc,
+            (content_rect.w, content_rect.h).into(),
+        );
+        let surface_is_opaque = with_states(&root, |states| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return false;
+            };
+            let Ok(guard) = data.lock() else {
+                return false;
+            };
+            let Some(opaque_rects) = guard.opaque_regions() else {
+                return false;
+            };
+            rect_fully_covered_by_occluders(content_local, opaque_rects)
+        });
+        if !surface_is_opaque {
+            return None;
+        }
+
+        // For maximized/fullscreen windows (`corner_radius == 0`), the full `outer_rect`
+        // (including any opaque Obsidian SSD titlebar) is guaranteed opaque. For rounded
+        // floating/snapped windows, shrink vertically by `corner_radius` so transparent
+        // anti-aliased corner pixels never falsely occlude underlying windows.
+        let r = layout.corner_radius.max(0);
+        let h = outer_rect.h.saturating_sub(r.saturating_mul(2));
+        if h <= 0 || outer_rect.w <= 0 {
+            return None;
+        }
+        Some(smithay::utils::Rectangle::new(
+            (outer_rect.x, outer_rect.y + r).into(),
+            (outer_rect.w, h).into(),
+        ))
+    }
+
+    /// Synchronizes `xdg_toplevel::State::Suspended` on `window_id` and sends a pending configure
+    /// when the state actually changed.
+    pub(crate) fn sync_window_suspended_state(&self, window_id: WindowId) {
+        let is_suspended = self.is_window_suspended(window_id);
+        let Some(window) = self.desktop.windows.get(window_id) else {
+            return;
+        };
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let changed = toplevel.with_pending_state(|state| {
+            if is_suspended {
+                state.states.set(xdg_toplevel::State::Suspended)
+            } else {
+                state.states.unset(xdg_toplevel::State::Suspended)
+            }
+        });
+        if changed && toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+
+    /// Synchronizes `xdg_toplevel::State::Suspended` for all windows owned by `output_id`
+    /// (called when an output transitions into or out of [`OutputPresence::DpmsParked`]).
+    pub(crate) fn sync_output_windows_suspended_state(&self, output_id: OutputId) {
+        let window_ids: Vec<WindowId> = self
+            .core
+            .windows
+            .iter()
+            .filter_map(|(id, record)| (record.output == output_id).then_some(id))
+            .collect();
+        for window_id in window_ids {
+            self.sync_window_suspended_state(window_id);
         }
     }
 
@@ -2658,6 +3712,7 @@ impl CompositorState {
         else {
             return;
         };
+        let prev_rect = self.window_outer_rect(window_id);
         let usable = self
             .core
             .topology
@@ -2679,6 +3734,17 @@ impl CompositorState {
             };
         }
         self.sync_window_to_space(window_id);
+        if let (Some(from_rect), Some(to_rect)) =
+            (prev_rect, self.window_target_outer_rect(window_id))
+        {
+            self.animations.start_geometry(
+                window_id,
+                output_id,
+                from_rect,
+                to_rect,
+                Instant::now(),
+            );
+        }
         if matches!(current_mode, WindowMode::Fullscreen { .. }) {
             self.notify_window_color_feedback_changed(window_id);
         }
@@ -2690,14 +3756,18 @@ impl CompositorState {
 
     /// Explicitly sets maximized state in response to `xdg_toplevel` requests.
     pub(crate) fn set_maximized(&mut self, window_id: WindowId, maximized: bool) {
-        let Some((output_id, was_fullscreen)) = self
-            .core
-            .windows
-            .get(window_id)
-            .map(|r| (r.output, matches!(r.mode, WindowMode::Fullscreen { .. })))
+        let Some((output_id, was_maximized, was_fullscreen)) =
+            self.core.windows.get(window_id).map(|r| {
+                (
+                    r.output,
+                    matches!(r.mode, WindowMode::Maximized),
+                    matches!(r.mode, WindowMode::Fullscreen { .. }),
+                )
+            })
         else {
             return;
         };
+        let prev_rect = self.window_outer_rect(window_id);
         let usable = self
             .core
             .topology
@@ -2716,6 +3786,18 @@ impl CompositorState {
             };
         }
         self.sync_window_to_space(window_id);
+        if (maximized != was_maximized || was_fullscreen)
+            && let (Some(from_rect), Some(to_rect)) =
+                (prev_rect, self.window_target_outer_rect(window_id))
+        {
+            self.animations.start_geometry(
+                window_id,
+                output_id,
+                from_rect,
+                to_rect,
+                Instant::now(),
+            );
+        }
         if was_fullscreen {
             self.notify_window_color_feedback_changed(window_id);
         }
@@ -2767,7 +3849,19 @@ impl CompositorState {
         else {
             return;
         };
-        let vrr_eligible = self.is_fullscreen_vrr_eligible(output_id, app_id.as_deref());
+        let content_type = self
+            .desktop
+            .windows
+            .get(window_id)
+            .map_or(
+                smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type::None,
+                frame_pacing::window_content_type,
+            );
+        let vrr_eligible = self.is_fullscreen_vrr_eligible_with_content_type(
+            output_id,
+            app_id.as_deref(),
+            content_type,
+        );
         let usable = self
             .core
             .topology
@@ -2784,6 +3878,9 @@ impl CompositorState {
                 record.floating_rect = restored;
                 WindowMode::Floating(restored)
             };
+        }
+        if fullscreen {
+            self.animations.cancel(window_id);
         }
         self.sync_window_to_space(window_id);
         self.notify_window_color_feedback_changed(window_id);
@@ -2815,18 +3912,31 @@ impl CompositorState {
         window_id: WindowId,
         preset: SnapPreset,
     ) -> Result<(), CompositorError> {
+        let prev_rect = self.window_outer_rect(window_id);
         let Some(record) = self.core.windows.get_mut(window_id) else {
             return Err(CompositorError::Ipc(format!(
                 "unknown window id {}",
                 window_id.to_raw()
             )));
         };
+        let output_id = record.output;
         let was_fullscreen = matches!(record.mode, WindowMode::Fullscreen { .. });
         record.mode = match preset {
             SnapPreset::Maximize => WindowMode::Maximized,
             other => WindowMode::Snapped(other),
         };
         self.sync_window_to_space(window_id);
+        if let (Some(from_rect), Some(to_rect)) =
+            (prev_rect, self.window_target_outer_rect(window_id))
+        {
+            self.animations.start_geometry(
+                window_id,
+                output_id,
+                from_rect,
+                to_rect,
+                Instant::now(),
+            );
+        }
         if was_fullscreen {
             self.notify_window_color_feedback_changed(window_id);
         }
@@ -2876,6 +3986,7 @@ impl CompositorState {
         }
         .ok_or_else(|| CompositorError::Ipc(String::from("target output not found")))?;
 
+        let prev_rect = self.window_outer_rect(window_id);
         self.core
             .windows
             .move_to_output(window_id, target_output, &self.core.topology)?;
@@ -2884,12 +3995,27 @@ impl CompositorState {
         self.mark_output_dirty(current_output);
         self.mark_output_dirty(target_output);
         self.sync_window_to_space(window_id);
-        if self
+        let is_fullscreen = self
             .core
             .windows
             .get(window_id)
-            .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }))
+            .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }));
+        if !is_fullscreen && target_output != current_output {
+            self.animations
+                .start_open(window_id, target_output, Instant::now());
+        } else if !is_fullscreen
+            && let (Some(from_rect), Some(to_rect)) =
+                (prev_rect, self.window_target_outer_rect(window_id))
         {
+            self.animations.start_geometry(
+                window_id,
+                target_output,
+                from_rect,
+                to_rect,
+                Instant::now(),
+            );
+        }
+        if is_fullscreen {
             self.notify_window_color_feedback_changed(window_id);
         }
         self.record_window_memory(window_id);
@@ -2939,15 +4065,15 @@ impl CompositorState {
         pointer_constraints::deactivate_active_constraint(self);
 
         let window_ids: Vec<WindowId> = self.core.windows.iter().map(|(id, _)| id).collect();
+        let now = Instant::now();
         for &window_id in &window_ids {
             self.sync_window_to_space(window_id);
-            if self
-                .core
-                .windows
-                .get(window_id)
-                .is_some_and(|r| matches!(r.mode, WindowMode::Fullscreen { .. }))
-            {
-                self.notify_window_color_feedback_changed(window_id);
+            if let Some(record) = self.core.windows.get(window_id) {
+                if matches!(record.mode, WindowMode::Fullscreen { .. }) {
+                    self.notify_window_color_feedback_changed(window_id);
+                } else if !record.minimized && !self.is_window_occluded(window_id) {
+                    self.animations.start_open(window_id, record.output, now);
+                }
             }
             self.record_window_memory(window_id);
         }
@@ -3044,6 +4170,7 @@ impl CompositorState {
         self.config_generation = self.config_generation.wrapping_add(1);
         let vrr_changed_windows = self.refresh_all_vrr_eligibility();
         self.apply_keyboard_config();
+        xwayland::sync_wm_desktop_state(self);
         self.mark_all_outputs_dirty();
         self.emit_ipc_event(&IpcEvent::ConfigReloaded);
         for window_id in vrr_changed_windows {
@@ -3160,6 +4287,9 @@ impl CompositorState {
             KeyAction::DpmsToggle => {
                 self.request_dpms(DpmsAction::Toggle, None);
             }
+            KeyAction::LockScreen => {
+                self.trigger_manual_lock_screen();
+            }
         }
     }
 
@@ -3185,13 +4315,21 @@ impl CompositorState {
     pub(crate) fn window_snapshot(&self, window_id: WindowId) -> Option<WindowSnapshot> {
         let record = self.core.windows.get(window_id)?;
         let focused = self.core.windows.focused() == Some(window_id);
-        Some(WindowSnapshot::from_record(
-            window_id,
-            record,
-            &self.core.topology,
-            focused,
-            SPLIT_GAP_PX,
-        ))
+        let icon_name = self
+            .protocols
+            .shell_polish
+            .icon_name(window_id)
+            .map(str::to_owned);
+        Some(
+            WindowSnapshot::from_record(
+                window_id,
+                record,
+                &self.core.topology,
+                focused,
+                SPLIT_GAP_PX,
+            )
+            .with_icon_name(icon_name),
+        )
     }
 
     /// Builds snapshots of all configured outputs.
@@ -3215,6 +4353,7 @@ impl CompositorState {
             .windows
             .iter()
             .map(|(id, record)| {
+                let icon_name = self.protocols.shell_polish.icon_name(id).map(str::to_owned);
                 WindowSnapshot::from_record(
                     id,
                     record,
@@ -3222,6 +4361,7 @@ impl CompositorState {
                     focused_id == Some(id),
                     SPLIT_GAP_PX,
                 )
+                .with_icon_name(icon_name)
             })
             .collect()
     }
@@ -3253,6 +4393,9 @@ impl CompositorState {
 
     /// Broadcasts an [`IpcEvent`] to all subscribed IPC clients without blocking.
     pub(crate) fn emit_ipc_event(&mut self, event: &IpcEvent) {
+        if let IpcEvent::WindowOpened { window } | IpcEvent::WindowChanged { window } = event {
+            shell_polish::sync_foreign_toplevel(self, WindowId::from_raw(window.id));
+        }
         self.ipc.broadcast(event);
     }
 
@@ -3337,6 +4480,10 @@ impl CompositorState {
             IpcRequest::SetDpms { action, target } => {
                 self.request_dpms(action, target);
                 (IpcResponse::Ok, self.backend_kind == BackendKind::Udev)
+            }
+            IpcRequest::LockScreen => {
+                self.trigger_manual_lock_screen();
+                (IpcResponse::Ok, false)
             }
             IpcRequest::ReloadConfig => match self.reload_config() {
                 Ok(()) => (IpcResponse::Ok, true),
@@ -3555,10 +4702,13 @@ impl CompositorState {
         self.desktop.space.refresh();
         self.protocols.popups.cleanup();
         companion::cleanup_dead_idle_inhibitors(self);
+        session_lock::cleanup_dead_lock_surfaces(self);
         xwayland::cleanup_dead_override_redirect(self);
+        xwayland_grab::cleanup_dead_grab(self);
         let had_cursor_surface = self.cursor.active_surface().is_some();
         self.cursor.refresh();
-        if had_cursor_surface && self.cursor.active_surface().is_none() {
+        let dnd_icon_died = self.refresh_dnd_icon();
+        if (had_cursor_surface && self.cursor.active_surface().is_none()) || dnd_icon_died {
             self.mark_pointer_outputs_dirty(self.pointer_location);
         }
         self.ipc.flush_subscribers();
@@ -3591,6 +4741,47 @@ impl CompositorState {
         {
             warn!(?err, "failed to insert wayland client");
         }
+    }
+
+    /// Inserts a Wayland client accepted through a `wp_security_context_v1` sandbox listener,
+    /// tagging its [`ClientState`] with `context` so privileged globals are hidden from it.
+    pub(crate) fn accept_sandboxed_client(
+        &mut self,
+        stream: std::os::unix::net::UnixStream,
+        context: SecurityContext,
+    ) {
+        debug!(
+            sandbox_engine = ?context.sandbox_engine,
+            app_id = ?context.app_id,
+            instance_id = ?context.instance_id,
+            "accepting sandboxed wp_security_context_v1 wayland client"
+        );
+        if let Err(err) = self.display_handle.insert_client(
+            stream,
+            Arc::new(ClientState::with_security_context(context)),
+        ) {
+            warn!(?err, "failed to insert sandboxed wayland client");
+        }
+    }
+}
+
+/// Resolves `(should_focus, mark_urgent)` when a pending `xdg_toplevel` completes its initial map.
+#[must_use]
+const fn resolve_initial_focus_and_urgency(
+    pending_activation: PendingActivation,
+    start_minimized: bool,
+    focus_blocked: bool,
+) -> (bool, bool) {
+    match pending_activation {
+        PendingActivation::None => (!start_minimized && !focus_blocked, false),
+        PendingActivation::Focus => {
+            if !start_minimized && !focus_blocked {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        }
+        PendingActivation::Urgent => (false, true),
     }
 }
 
@@ -3626,13 +4817,14 @@ struct ToplevelAttrs {
     app_id: Option<String>,
     title: Option<String>,
     parent: Option<WlSurface>,
+    modal: bool,
     min_size: Size<i32, Logical>,
     max_size: Size<i32, Logical>,
 }
 
 fn read_toplevel_attrs(surface: &WlSurface) -> ToplevelAttrs {
     with_states(surface, |states| {
-        let (app_id, title, parent) = states
+        let (app_id, title, parent, modal) = states
             .data_map
             .get::<XdgToplevelSurfaceData>()
             .and_then(|data| {
@@ -3641,15 +4833,17 @@ fn read_toplevel_attrs(surface: &WlSurface) -> ToplevelAttrs {
                     guard.app_id.clone(),
                     guard.title.clone(),
                     guard.parent.clone(),
+                    guard.modal,
                 ))
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, false));
 
         let cached = *states.cached_state.get::<SurfaceCachedState>().current();
         ToplevelAttrs {
             app_id,
             title,
             parent,
+            modal,
             min_size: cached.min_size,
             max_size: cached.max_size,
         }
@@ -3835,6 +5029,7 @@ fn send_initial_toplevel_configure(
     configure_bounds: LogicalRect,
     mode: WindowMode,
     activated: bool,
+    suspended: bool,
 ) {
     if let Some(toplevel) = window.toplevel() {
         toplevel.with_pending_state(|state| {
@@ -3852,10 +5047,138 @@ fn send_initial_toplevel_configure(
                 xdg_toplevel::State::Fullscreen,
                 matches!(mode, WindowMode::Fullscreen { .. }),
             );
+            apply_tiled_states(&mut state.states, mode);
+            set_xdg_state(&mut state.states, xdg_toplevel::State::Suspended, suspended);
         });
         // Single initial configure at the resolved target geometry (zero resize flash).
         toplevel.send_configure();
     }
+}
+
+/// Edge bitmask mapping [`WindowMode::Snapped`] presets to `xdg_toplevel::State::Tiled*` states.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TiledEdges(u8);
+
+impl TiledEdges {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const LEFT: Self = Self(1 << 0);
+    pub(crate) const RIGHT: Self = Self(1 << 1);
+    pub(crate) const TOP: Self = Self(1 << 2);
+    pub(crate) const BOTTOM: Self = Self(1 << 3);
+
+    #[must_use]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub(crate) const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+}
+
+/// Computes the `xdg_toplevel::State::Tiled*` edges matching `mode`, so snapped GTK4/CSD
+/// windows drop floating shadow margins along their snapped edges and restore them when floating.
+#[must_use]
+pub(crate) const fn tiled_edges_for_mode(mode: WindowMode) -> TiledEdges {
+    match mode {
+        WindowMode::Snapped(SnapPreset::Maximize) => TiledEdges::LEFT
+            .union(TiledEdges::RIGHT)
+            .union(TiledEdges::TOP)
+            .union(TiledEdges::BOTTOM),
+        WindowMode::Snapped(SnapPreset::HalfLeft | SnapPreset::DevSplitLeft) => TiledEdges::LEFT
+            .union(TiledEdges::TOP)
+            .union(TiledEdges::BOTTOM),
+        WindowMode::Snapped(SnapPreset::HalfRight | SnapPreset::DevSplitRight) => TiledEdges::RIGHT
+            .union(TiledEdges::TOP)
+            .union(TiledEdges::BOTTOM),
+        WindowMode::Snapped(SnapPreset::TopHalf) => TiledEdges::LEFT
+            .union(TiledEdges::RIGHT)
+            .union(TiledEdges::TOP),
+        WindowMode::Snapped(SnapPreset::BottomHalf) => TiledEdges::LEFT
+            .union(TiledEdges::RIGHT)
+            .union(TiledEdges::BOTTOM),
+        WindowMode::Snapped(SnapPreset::TopLeft) => TiledEdges::LEFT.union(TiledEdges::TOP),
+        WindowMode::Snapped(SnapPreset::TopRight) => TiledEdges::RIGHT.union(TiledEdges::TOP),
+        WindowMode::Snapped(SnapPreset::BottomLeft) => TiledEdges::LEFT.union(TiledEdges::BOTTOM),
+        WindowMode::Snapped(SnapPreset::BottomRight) => TiledEdges::RIGHT.union(TiledEdges::BOTTOM),
+        WindowMode::Floating(_) | WindowMode::Maximized | WindowMode::Fullscreen { .. } => {
+            TiledEdges::NONE
+        }
+    }
+}
+
+/// Synchronizes all four `xdg_toplevel::State::Tiled*` flags on `states` from `mode`.
+fn apply_tiled_states(states: &mut ToplevelStateSet, mode: WindowMode) {
+    let edges = tiled_edges_for_mode(mode);
+    set_xdg_state(
+        states,
+        xdg_toplevel::State::TiledLeft,
+        edges.contains(TiledEdges::LEFT),
+    );
+    set_xdg_state(
+        states,
+        xdg_toplevel::State::TiledRight,
+        edges.contains(TiledEdges::RIGHT),
+    );
+    set_xdg_state(
+        states,
+        xdg_toplevel::State::TiledTop,
+        edges.contains(TiledEdges::TOP),
+    );
+    set_xdg_state(
+        states,
+        xdg_toplevel::State::TiledBottom,
+        edges.contains(TiledEdges::BOTTOM),
+    );
+}
+
+/// Pure predicate for `xdg_toplevel::State::Suspended`: set when minimized or DPMS-parked.
+#[must_use]
+pub(crate) const fn should_suspend_toplevel(
+    minimized: bool,
+    output_presence: OutputPresence,
+) -> bool {
+    minimized || matches!(output_presence, OutputPresence::DpmsParked)
+}
+
+/// Returns `true` when `target` is 100% covered by the union of `occluders` (using exact
+/// rectangle subtraction with a single-rect fast path for the common stacked-maximized case).
+#[must_use]
+pub(crate) fn rect_fully_covered_by_occluders(
+    target: smithay::utils::Rectangle<i32, Logical>,
+    occluders: &[smithay::utils::Rectangle<i32, Logical>],
+) -> bool {
+    if target.size.w <= 0 || target.size.h <= 0 || occluders.is_empty() {
+        return false;
+    }
+    // O(1) fast path: one higher-Z maximized/fullscreen window covers `target` completely.
+    if occluders.iter().any(|occ| occ.contains_rect(target)) {
+        return true;
+    }
+    smithay::utils::Rectangle::subtract_rects_many([target], occluders.iter().copied()).is_empty()
+}
+
+/// Resolves the output connector and clamped output-local `(x, y)` coordinates for a
+/// [`IpcEvent::WindowMenuRequested`] event from a global logical pointer/anchor coordinate.
+#[must_use]
+pub(crate) fn compute_window_menu_target(
+    topology: &Topology,
+    owner_output: OutputId,
+    global_point: LogicalPoint,
+) -> Option<(String, i32, i32)> {
+    let record = topology
+        .output_at(global_point)
+        .map(|(_, rec)| rec)
+        .or_else(|| topology.get(owner_output))?;
+    let bounds = record.spec.logical_bounds;
+    let local_x = round_to_i32(global_point.x)
+        .saturating_sub(bounds.x)
+        .clamp(0, bounds.w.saturating_sub(1).max(0));
+    let local_y = round_to_i32(global_point.y)
+        .saturating_sub(bounds.y)
+        .clamp(0, bounds.h.saturating_sub(1).max(0));
+    Some((record.spec.connector.clone(), local_x, local_y))
 }
 
 fn subtract_titlebar_height(bounds: LogicalRect, titlebar_h: i32) -> LogicalRect {
@@ -3886,6 +5209,15 @@ fn set_xdg_state(states: &mut ToplevelStateSet, flag: xdg_toplevel::State, enabl
     } else {
         states.unset(flag);
     }
+}
+
+/// Resolves whether a window should be marked urgent given its requested urgency hint and focus.
+///
+/// Urgency hints on the currently focused window are suppressed because the user is already
+/// looking at it.
+#[must_use]
+pub(crate) const fn effective_window_urgency(requested_urgent: bool, is_focused: bool) -> bool {
+    requested_urgent && !is_focused
 }
 
 /// Pure OLED idle-dimming curve (`1.0` when disabled or within `oled_idle_timeout_secs`,
@@ -3942,6 +5274,41 @@ pub(crate) const fn from_smithay_point(point: Point<f64, Logical>) -> LogicalPoi
 /// Converts a `gwm_core::LogicalSize` into a Smithay `Size<i32, Logical>`.
 pub(crate) fn to_smithay_size(size: LogicalSize) -> Size<i32, Logical> {
     Size::new(size.w, size.h)
+}
+
+/// Builds Smithay [`PhysicalProperties`] for `wl_output` from [`MonitorSpec`] and discovered
+/// DRM/EDID [`OutputPhysicalInfo`], falling back cleanly to `(0, 0)` / `"gwm"` / `spec.edid_id`
+/// in nested `winit` and headless test sessions.
+#[must_use]
+pub(crate) fn physical_properties_for_output(
+    spec: &MonitorSpec,
+    physical: &OutputPhysicalInfo,
+) -> PhysicalProperties {
+    let subpixel = match spec.role {
+        MonitorRole::Primary | MonitorRole::Secondary => Subpixel::None,
+    };
+    let width_mm = i32::try_from(physical.width_mm).unwrap_or(0);
+    let height_mm = i32::try_from(physical.height_mm).unwrap_or(0);
+    let make = physical
+        .make
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gwm")
+        .to_owned();
+    let model = physical
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&spec.edid_id)
+        .to_owned();
+    PhysicalProperties {
+        size: (width_mm, height_mm).into(),
+        subpixel,
+        make,
+        model,
+    }
 }
 
 /// Computes which output(s) should be marked dirty for `window_id`.
@@ -4150,6 +5517,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(
             resolve_osd_target_output(&topology, &windows),
@@ -4167,6 +5535,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(
             resolve_osd_target_output(&topology, &windows),
@@ -4205,6 +5574,7 @@ mod tests {
             floating_rect: LogicalRect::new(0, 0, 800, 600),
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         assert_eq!(
             resolve_osd_target_output(&nested, &nested_windows),
@@ -4445,6 +5815,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let win_b = windows.insert(WindowRecord {
             app_id: Some(String::from("google-chrome")),
@@ -4454,6 +5825,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         // After selecting `win_b` while an exclusive layer (`dismissScrim`) is open,
@@ -4478,5 +5850,375 @@ mod tests {
         // Removed `previous_window` also returns `None` cleanly.
         let _ = windows.remove(win_a);
         assert_eq!(resolve_layer_restore_target(Some(win_a), &windows), None);
+    }
+
+    #[test]
+    fn output_physical_properties_use_edid_metadata_with_safe_fallback_and_hotplug_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwm-state-physical-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let options = RuntimeOptions {
+            config_path: Some(dir.join("config.toml")),
+            state_file: Some(dir.join("window_memory.dev.json")),
+            autostart: false,
+            dev_mode: true,
+            xwayland: false,
+        };
+
+        // 1. Pre-populated primary + fallback secondary at startup sync.
+        let mut topology = Topology::hardware_default();
+        let (primary_id, _) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let (secondary_id, _) = topology.output_by_role(MonitorRole::Secondary).unwrap();
+        let lg_physical = OutputPhysicalInfo {
+            width_mm: 597,
+            height_mm: 336,
+            make: Some(String::from("LG Electronics")),
+            model: Some(String::from("27GS95QE")),
+        };
+        topology
+            .set_physical_info(primary_id, lg_physical.clone())
+            .unwrap();
+
+        let display =
+            smithay::reexports::wayland_server::Display::<CompositorState>::new().unwrap();
+        let mut state = CompositorState::new(
+            display.handle(),
+            topology,
+            OsString::from("wayland-phys-test"),
+            &options,
+        )
+        .unwrap();
+
+        let primary_out = state.desktop.outputs.get(primary_id).unwrap().clone();
+        let primary_props = primary_out.physical_properties();
+        assert_eq!(primary_props.size, (597, 336).into());
+        assert_eq!(primary_props.make, "LG Electronics");
+        assert_eq!(primary_props.model, "27GS95QE");
+        assert_eq!(primary_props.subpixel, Subpixel::None);
+        assert_eq!(
+            primary_out.description(),
+            "LG Electronics - 27GS95QE - DP-1"
+        );
+
+        // Secondary had no EDID at startup -> falls back safely to (0, 0) / "gwm" / spec.edid_id.
+        let secondary_out = state.desktop.outputs.get(secondary_id).unwrap().clone();
+        let secondary_props = secondary_out.physical_properties();
+        assert_eq!(secondary_props.size, (0, 0).into());
+        assert_eq!(secondary_props.make, "gwm");
+        assert_eq!(secondary_props.model, "9987");
+
+        // 2. Identical or empty updates are no-ops and preserve Output identity.
+        assert!(!state.update_output_physical_info(primary_id, lg_physical));
+        assert!(!state.update_output_physical_info(primary_id, OutputPhysicalInfo::default()));
+        assert_eq!(state.desktop.outputs.get(primary_id).unwrap(), &primary_out);
+
+        // 3. Hotplug discovery updates secondary wl_output while preserving OutputId and location.
+        let aoc_physical = OutputPhysicalInfo {
+            width_mm: 598,
+            height_mm: 336,
+            make: Some(String::from("AOC")),
+            model: Some(String::from("27B3HA2")),
+        };
+        assert!(state.update_output_physical_info(secondary_id, aoc_physical));
+        let updated_secondary = state.desktop.outputs.get(secondary_id).unwrap();
+        let updated_props = updated_secondary.physical_properties();
+        assert_eq!(updated_props.size, (598, 336).into());
+        assert_eq!(updated_props.make, "AOC");
+        assert_eq!(updated_props.model, "27B3HA2");
+        assert_eq!(updated_secondary.description(), "AOC - 27B3HA2 - HDMI-A-1");
+        assert_eq!(
+            CompositorState::output_id_of(updated_secondary),
+            Some(secondary_id)
+        );
+        assert_eq!(
+            updated_secondary.current_location(),
+            secondary_out.current_location()
+        );
+        assert!(
+            state
+                .desktop
+                .space
+                .outputs()
+                .any(|o| o == updated_secondary)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_urgency_tracks_unfocused_hints_and_clears_on_focus_or_unregister() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwm-urgency-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let options = RuntimeOptions {
+            config_path: Some(dir.join("config.toml")),
+            state_file: Some(dir.join("window_memory.dev.json")),
+            autostart: false,
+            dev_mode: true,
+            xwayland: false,
+        };
+
+        let topology = Topology::hardware_default();
+        let (primary_id, _) = topology.output_by_role(MonitorRole::Primary).unwrap();
+        let display =
+            smithay::reexports::wayland_server::Display::<CompositorState>::new().unwrap();
+        let mut state = CompositorState::new(
+            display.handle(),
+            topology,
+            OsString::from("wayland-urgency-test"),
+            &options,
+        )
+        .unwrap();
+
+        let first = state.core.windows.insert(WindowRecord {
+            app_id: Some(String::from("Steam")),
+            title: Some(String::from("Steam")),
+            output: primary_id,
+            mode: WindowMode::Floating(LogicalRect::new(100, 100, 800, 600)),
+            floating_rect: LogicalRect::new(100, 100, 800, 600),
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        });
+        let second = state.core.windows.insert(WindowRecord {
+            app_id: Some(String::from("discord")),
+            title: Some(String::from("Discord")),
+            output: primary_id,
+            mode: WindowMode::Floating(LogicalRect::new(200, 120, 900, 700)),
+            floating_rect: LogicalRect::new(200, 120, 900, 700),
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        });
+        assert_eq!(state.core.windows.focused(), Some(second));
+
+        // Urgency on the already-focused window is suppressed.
+        assert!(!state.set_window_urgent(second, true));
+        assert!(!state.is_window_urgent(second));
+
+        // Urgency on an unfocused window records and reports a change.
+        assert!(state.set_window_urgent(first, true));
+        assert!(state.is_window_urgent(first));
+        // Duplicate set is a no-op.
+        assert!(!state.set_window_urgent(first, true));
+
+        // Explicit withdrawal clears urgency.
+        assert!(state.set_window_urgent(first, false));
+        assert!(!state.is_window_urgent(first));
+
+        // Re-marking urgent and unregistering cleans up the SecondaryMap cleanly.
+        assert!(state.set_window_urgent(first, true));
+        assert!(state.is_window_urgent(first));
+        state.unregister_window(first);
+        assert!(!state.is_window_urgent(first));
+
+        // Unknown WindowId is a safe no-op.
+        assert!(!state.set_window_urgent(first, true));
+
+        // Pure urgency policy sanity check.
+        assert!(effective_window_urgency(true, false));
+        assert!(!effective_window_urgency(true, true));
+        assert!(!effective_window_urgency(false, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toplevel_tiled_states_match_snapped_edges_and_clear_when_floating() {
+        let mut states = ToplevelStateSet::default();
+
+        // Left half / 65% left sets Left + Top + Bottom, leaves Right unset.
+        for preset in [SnapPreset::HalfLeft, SnapPreset::DevSplitLeft] {
+            apply_tiled_states(&mut states, WindowMode::Snapped(preset));
+            assert!(states.contains(xdg_toplevel::State::TiledLeft));
+            assert!(!states.contains(xdg_toplevel::State::TiledRight));
+            assert!(states.contains(xdg_toplevel::State::TiledTop));
+            assert!(states.contains(xdg_toplevel::State::TiledBottom));
+        }
+
+        // Right half / 35% right sets Right + Top + Bottom, clears Left.
+        for preset in [SnapPreset::HalfRight, SnapPreset::DevSplitRight] {
+            apply_tiled_states(&mut states, WindowMode::Snapped(preset));
+            assert!(!states.contains(xdg_toplevel::State::TiledLeft));
+            assert!(states.contains(xdg_toplevel::State::TiledRight));
+            assert!(states.contains(xdg_toplevel::State::TiledTop));
+            assert!(states.contains(xdg_toplevel::State::TiledBottom));
+        }
+
+        // TopHalf / BottomHalf / Quadrants / Maximize.
+        apply_tiled_states(&mut states, WindowMode::Snapped(SnapPreset::TopHalf));
+        assert!(states.contains(xdg_toplevel::State::TiledLeft));
+        assert!(states.contains(xdg_toplevel::State::TiledRight));
+        assert!(states.contains(xdg_toplevel::State::TiledTop));
+        assert!(!states.contains(xdg_toplevel::State::TiledBottom));
+
+        apply_tiled_states(&mut states, WindowMode::Snapped(SnapPreset::BottomRight));
+        assert!(!states.contains(xdg_toplevel::State::TiledLeft));
+        assert!(states.contains(xdg_toplevel::State::TiledRight));
+        assert!(!states.contains(xdg_toplevel::State::TiledTop));
+        assert!(states.contains(xdg_toplevel::State::TiledBottom));
+
+        apply_tiled_states(&mut states, WindowMode::Snapped(SnapPreset::Maximize));
+        assert!(states.contains(xdg_toplevel::State::TiledLeft));
+        assert!(states.contains(xdg_toplevel::State::TiledRight));
+        assert!(states.contains(xdg_toplevel::State::TiledTop));
+        assert!(states.contains(xdg_toplevel::State::TiledBottom));
+
+        // Floating clears all four Tiled* states cleanly.
+        apply_tiled_states(
+            &mut states,
+            WindowMode::Floating(LogicalRect::new(100, 100, 800, 600)),
+        );
+        assert!(!states.contains(xdg_toplevel::State::TiledLeft));
+        assert!(!states.contains(xdg_toplevel::State::TiledRight));
+        assert!(!states.contains(xdg_toplevel::State::TiledTop));
+        assert!(!states.contains(xdg_toplevel::State::TiledBottom));
+    }
+
+    #[test]
+    fn toplevel_suspended_state_tracks_minimized_and_dpms_parked() {
+        assert!(!should_suspend_toplevel(false, OutputPresence::Active));
+        assert!(should_suspend_toplevel(true, OutputPresence::Active));
+        assert!(should_suspend_toplevel(false, OutputPresence::DpmsParked));
+        assert!(should_suspend_toplevel(true, OutputPresence::DpmsParked));
+        assert!(!should_suspend_toplevel(
+            false,
+            OutputPresence::Disconnected
+        ));
+    }
+
+    #[test]
+    fn compute_window_menu_target_converts_global_coords_to_clamped_output_local() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, hdmi) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+
+        // Point on DP-1 (0,0,2560,1440).
+        assert_eq!(
+            compute_window_menu_target(&topo, dp_id, LogicalPoint::new(420.0, 18.0)),
+            Some((String::from("DP-1"), 420, 18))
+        );
+
+        // Point on HDMI-A-1 subtracts secondary origin (2560, 180).
+        let gx = f64::from(hdmi.spec.logical_bounds.x + 300);
+        let gy = f64::from(hdmi.spec.logical_bounds.y + 44);
+        assert_eq!(
+            compute_window_menu_target(&topo, dp_id, LogicalPoint::new(gx, gy)),
+            Some((String::from("HDMI-A-1"), 300, 44))
+        );
+
+        // Out-of-bounds global point falls back to owner output and clamps within its bounds.
+        assert_eq!(
+            compute_window_menu_target(&topo, hdmi_id, LogicalPoint::new(-50.0, -50.0)),
+            Some((String::from("HDMI-A-1"), 0, 0))
+        );
+    }
+
+    #[test]
+    fn recent_input_serial_ring_and_protocol_loop_operate_cleanly_without_auto_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwm-session-security-state-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let options = RuntimeOptions {
+            config_path: Some(dir.join("missing-config.toml")),
+            state_file: Some(dir.join("window_memory.json")),
+            autostart: false,
+            dev_mode: true,
+            xwayland: false,
+        };
+        let display =
+            smithay::reexports::wayland_server::Display::<CompositorState>::new().unwrap();
+        let mut state = CompositorState::new(
+            display.handle(),
+            Topology::hardware_default(),
+            OsString::from("wayland-session-security-test"),
+            &options,
+        )
+        .unwrap();
+
+        // Starts unlocked and never locks automatically on input or idle loop dispatch.
+        assert!(!state.is_session_locked());
+        assert!(state.clone_protocol_loop_fd().is_ok());
+        state.record_user_input();
+        state.dispatch_protocol_loop();
+        assert!(!state.is_session_locked());
+
+        // Recent input serial ring retains the latest RECENT_INPUT_SERIALS_CAPACITY serials.
+        let cap = u32::try_from(RECENT_INPUT_SERIALS_CAPACITY).unwrap();
+        let first = Serial::from(100_u32);
+        state.record_input_serial(first);
+        assert!(state.is_recent_input_serial(first));
+        for offset in 1..=cap {
+            state.record_input_serial(Serial::from(100 + offset));
+        }
+        assert!(!state.is_recent_input_serial(first));
+        assert!(state.is_recent_input_serial(Serial::from(100 + cap)));
+
+        // Pending activation matrix resolves initial focus & urgency deterministically.
+        assert_eq!(
+            resolve_initial_focus_and_urgency(PendingActivation::None, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_initial_focus_and_urgency(PendingActivation::Focus, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_initial_focus_and_urgency(PendingActivation::Focus, false, true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_initial_focus_and_urgency(PendingActivation::Urgent, false, false),
+            (false, true)
+        );
+
+        // Reconfigure outputs helper is a safe no-op while unlocked.
+        state
+            .protocols
+            .session_lock_runtime
+            .reconfigure_outputs(&state.core.topology);
+
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn occlusion_rect_coverage_handles_single_maximized_and_split_occluders() {
+        use smithay::utils::Rectangle;
+
+        let target = Rectangle::<i32, Logical>::new((0, 0).into(), (2560, 1440).into());
+        assert!(!rect_fully_covered_by_occluders(target, &[]));
+
+        // Single maximized opaque window completely covers lower maximized window.
+        assert!(rect_fully_covered_by_occluders(target, &[target]));
+
+        // Two side-by-side opaque half-screen windows together cover the full output.
+        let left = Rectangle::new((0, 0).into(), (1280, 1440).into());
+        let right = Rectangle::new((1280, 0).into(), (1280, 1440).into());
+        assert!(!rect_fully_covered_by_occluders(target, &[left]));
+        assert!(rect_fully_covered_by_occluders(target, &[left, right]));
+
+        // A 1px gap leaves the underlying window visible (never falsely occluded).
+        let right_with_gap = Rectangle::new((1281, 0).into(), (1279, 1440).into());
+        assert!(!rect_fully_covered_by_occluders(
+            target,
+            &[left, right_with_gap]
+        ));
     }
 }

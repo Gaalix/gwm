@@ -24,7 +24,7 @@ use smithay::backend::renderer::gles::{
     UniformType,
 };
 use smithay::backend::renderer::utils::{
-    CommitCounter, DamageBag, DamageSet, DamageSnapshot, OpaqueRegions,
+    Buffer as WaylandBuffer, CommitCounter, DamageBag, DamageSet, DamageSnapshot, OpaqueRegions,
 };
 use smithay::backend::renderer::{Bind, Color32F, Offscreen, Texture};
 use smithay::utils::{
@@ -368,21 +368,28 @@ void main() {
             bt709_nits = lin_nits;
         }
         vec3 rel = max(bt709_nits, vec3(0.0)) / max(u_sdr_white_nits, 80.0);
-        float lum = max(dot(rel, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-        // Preserve 0..0.80 SDR luminance 1:1 (zero darkening on white UI/midtones) and roll off
-        // HDR highlights smoothly above the 0.80 knee so `u_peak_ratio` maps cleanly to 1.0
-        // with C1 slope continuity at the knee.
-        const float knee = 0.80;
-        const float headroom = 1.0 - knee;
-        float mapped_lum = lum;
-        if (lum > knee) {
-            float excess = lum - knee;
-            float max_excess = max(max(u_peak_ratio, 1.5) - knee, headroom + 0.05);
-            float k = (1.0 / headroom) - (1.0 / max_excess);
-            mapped_lum = knee + (excess / (1.0 + excess * k));
+        if (u_peak_ratio <= 1.05) {
+            // SDR-in-PQ container (e.g. Chromium fullscreen SDR primary plane with
+            // max_cll <= reference_white_nits): zero highlight rolloff, exact gamma 2.2
+            // round-trip back to desktop SDR.
+            out_rgb = pow(clamp(rel, 0.0, 1.0), vec3(1.0 / 2.2));
+        } else {
+            float lum = max(dot(rel, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            // Preserve 0..0.80 SDR luminance 1:1 (zero darkening on white UI/midtones) and roll off
+            // HDR highlights smoothly above the 0.80 knee so `u_peak_ratio` maps cleanly to 1.0
+            // with C1 slope continuity at the knee.
+            const float knee = 0.80;
+            const float headroom = 1.0 - knee;
+            float mapped_lum = lum;
+            if (lum > knee) {
+                float excess = lum - knee;
+                float max_excess = max(max(u_peak_ratio, 1.5) - knee, headroom + 0.05);
+                float k = (1.0 / headroom) - (1.0 / max_excess);
+                mapped_lum = knee + (excess / (1.0 + excess * k));
+            }
+            vec3 sdr_lin = (lum > 0.0001) ? (rel * (mapped_lum / lum)) : vec3(0.0);
+            out_rgb = linear_to_srgb(clamp(sdr_lin, 0.0, 1.0));
         }
-        vec3 sdr_lin = (lum > 0.0001) ? (rel * (mapped_lum / lum)) : vec3(0.0);
-        out_rgb = linear_to_srgb(clamp(sdr_lin, 0.0, 1.0));
     }
 
     float clip_alpha = 1.0;
@@ -757,6 +764,73 @@ impl OutputShaderPipeline {
         }
     }
 
+    /// Returns the already-rendered offscreen [`PostProcessElement`] for `output_id` without
+    /// rebuilding scene elements, binding the FBO, or running `OutputDamageTracker` when ONLY
+    /// the cursor moved (`!scene_dirty`) and the cached offscreen texture + shader uniforms match.
+    ///
+    /// Returns `None` whenever the target is uninitialized, resized, scale-changed, or its shader
+    /// pass/uniforms changed (callers transparently fall back to [`Self::render_output_pass`]).
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn cached_output_pass(
+        &self,
+        output_id: OutputId,
+        dest_logical: Rectangle<i32, Logical>,
+        render_scale: Scale<f64>,
+        pass: OutputShaderPass,
+    ) -> Option<PostProcessElement> {
+        if matches!(pass, OutputShaderPass::None)
+            || dest_logical.size.w <= 0
+            || dest_logical.size.h <= 0
+        {
+            return None;
+        }
+        let program = match pass {
+            OutputShaderPass::None => return None,
+            OutputShaderPass::Oled { .. } => self.oled_program.as_ref()?.clone(),
+            OutputShaderPass::IpsCas { .. } => self.ips_cas_program.as_ref()?.clone(),
+        };
+        let phys_size = dest_logical.size.to_physical_precise_round(render_scale);
+        if phys_size.w <= 0 || phys_size.h <= 0 {
+            return None;
+        }
+        let buf_size = Size::<i32, BufferCoord>::from((phys_size.w, phys_size.h));
+        let target_entry = self.targets.get(output_id)?;
+        if !target_entry.initialized
+            || target_entry.size != buf_size
+            || target_entry.scale != render_scale
+            || should_force_full_post_damage(target_entry.initialized, target_entry.last_pass, pass)
+        {
+            return None;
+        }
+
+        let uniforms = match pass {
+            OutputShaderPass::None => return None,
+            OutputShaderPass::Oled {
+                srgb_clamp,
+                dim_multiplier,
+            } => vec![
+                Uniform::new("u_srgb_clamp", if srgb_clamp { 1.0_f32 } else { 0.0_f32 }),
+                Uniform::new("u_dim_factor", clamp_dim_factor(dim_multiplier)),
+            ],
+            OutputShaderPass::IpsCas { strength } => vec![
+                Uniform::new(
+                    "u_texel_size",
+                    [1.0_f32 / phys_size.w as f32, 1.0_f32 / phys_size.h as f32],
+                ),
+                Uniform::new("u_strength", clamp_sharpen_strength(strength)),
+            ],
+        };
+
+        Some(PostProcessElement {
+            texture: target_entry.texture.clone(),
+            program,
+            id: target_entry.id.clone(),
+            damage: target_entry.damage_bag.snapshot(),
+            area_logical: dest_logical,
+            uniforms,
+        })
+    }
+
     /// Renders `elements` into `output_id`'s cached offscreen [`GlesTexture`] and returns a
     /// [`PostProcessElement`] applying `pass` placed at `dest_logical`.
     ///
@@ -1042,22 +1116,32 @@ pub(crate) fn resolve_surface_color_transform(
         // Pure SDR desktop + normal SDR surface -> ZERO color-transform overhead!
         (false, None) => None,
         (false, Some(d)) if !d.is_hdr() => None,
-        // Pure SDR desktop + windowed HDR surface -> tone-map HDR -> SDR in GLES!
+        // Pure SDR desktop + windowed HDR surface (or SDR-in-PQ fullscreen primary plane) -> decode to SDR!
         (false, Some(d)) => {
-            let content_peak = d
-                .mastering
-                .max_cll
-                .or(d.mastering.max_luminance_nits)
-                .filter(|&v| v > 0)
-                .map_or(1000.0, |v| {
-                    f32::from(u16::try_from(v.min(4000)).unwrap_or(4000))
-                });
+            let surface_white = if d.reference_white_nits > 0 {
+                f32::from(d.reference_white_nits.clamp(80, 400))
+            } else {
+                white
+            };
+            let peak_ratio = if d.has_hdr_headroom() {
+                let content_peak = d
+                    .mastering
+                    .max_cll
+                    .or(d.mastering.max_luminance_nits)
+                    .filter(|&v| v > 0)
+                    .map_or(1000.0, |v| {
+                        f32::from(u16::try_from(v.min(4000)).unwrap_or(4000))
+                    });
+                (content_peak / surface_white).clamp(2.0, 12.0)
+            } else {
+                1.0
+            };
             Some(SurfaceColorTransformSpec {
                 src_tf: encode_src_tf(d.transfer_function),
                 src_primaries: encode_src_primaries(d.primaries),
                 dst_mode: 0.0,
-                sdr_white_nits: white,
-                peak_ratio: (content_peak / white).clamp(2.0, 12.0),
+                sdr_white_nits: surface_white,
+                peak_ratio,
             })
         }
         // Active HDR10 output + native BT.2020 ST2084 PQ surface -> 1:1 passthrough!
@@ -1136,6 +1220,19 @@ impl ColorTransformSurfaceElement {
             clip_rect_i32,
             clip_rect_phys,
             radii_phys,
+        }
+    }
+
+    /// Returns a cloned handle to the underlying client [`WaylandBuffer`] for post-`VBlank`
+    /// explicit-sync release retention while keeping [`RenderElement::underlying_storage`] as
+    /// `None` so `DrmCompositor` never bypasses required GLES color conversion.
+    pub(crate) fn retained_wayland_buffer(
+        &self,
+        renderer: &mut GlesRenderer,
+    ) -> Option<WaylandBuffer> {
+        match self.inner.underlying_storage(renderer) {
+            Some(UnderlyingStorage::Wayland(buffer)) => Some(buffer.clone()),
+            _ => None,
         }
     }
 }
@@ -1500,9 +1597,33 @@ mod tests {
                 dst_mode,
                 src_tf,
                 src_primaries,
+                peak_ratio,
                 ..
-            }) if dst_mode == 0.0 && src_tf == 2.0 && src_primaries == 1.0
+            }) if dst_mode == 0.0 && src_tf == 2.0 && src_primaries == 1.0 && peak_ratio >= 2.0
         ));
+
+        // Desktop SDR output: Chromium SDR-in-PQ fullscreen primary plane (`max_cll == ref_white`)
+        // decodes PQ -> SDR 1:1 with `peak_ratio == 1.0` (zero highlight compression).
+        let sdr_in_pq = SurfaceImageDescription {
+            mastering: gwm_core::MasteringDisplayMetadata {
+                primaries: Some(gwm_core::ChromaticityPrimaries::BT2020),
+                min_luminance_10k: Some(0),
+                max_luminance_nits: Some(203),
+                max_cll: Some(203),
+                max_fall: Some(203),
+            },
+            ..pq_bt2020
+        };
+        assert_eq!(
+            resolve_surface_color_transform(Some(sdr_in_pq), false, 203),
+            Some(SurfaceColorTransformSpec {
+                src_tf: 2.0,
+                src_primaries: 1.0,
+                dst_mode: 0.0,
+                sdr_white_nits: 203.0,
+                peak_ratio: 1.0,
+            })
+        );
 
         // HDR10 output: native BT.2020 ST2084 PQ is 1:1 passthrough (None).
         assert!(resolve_surface_color_transform(Some(pq_bt2020), true, 203).is_none());

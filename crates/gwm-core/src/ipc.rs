@@ -137,6 +137,7 @@ impl OutputSnapshot {
 
 /// Serializable snapshot of a managed window in [`crate::WindowArena`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WindowSnapshot {
     /// Generational handle encoded via [`WindowId::to_raw`].
     pub id: u64,
@@ -161,6 +162,12 @@ pub struct WindowSnapshot {
     /// `true` if this window is currently minimized (hidden until restored/focused).
     #[serde(default)]
     pub minimized: bool,
+    /// `true` if this window is requesting user attention / urgency.
+    #[serde(default)]
+    pub urgent: bool,
+    /// Optional `xdg-toplevel-icon-v1` icon name supplied by the client (useful for AppImages/PWAs).
+    #[serde(default)]
+    pub icon_name: Option<String>,
 }
 
 impl WindowSnapshot {
@@ -194,7 +201,16 @@ impl WindowSnapshot {
             focused,
             is_dialog: record.is_dialog,
             minimized: record.minimized,
+            urgent: record.urgent,
+            icon_name: None,
         }
+    }
+
+    /// Attaches a client-provided `xdg-toplevel-icon-v1` icon name to this [`WindowSnapshot`].
+    #[must_use]
+    pub fn with_icon_name(mut self, icon_name: Option<String>) -> Self {
+        self.icon_name = icon_name;
+        self
     }
 }
 
@@ -526,6 +542,10 @@ pub enum IpcRequest {
         #[serde(default)]
         target: Option<MonitorTarget>,
     },
+    /// Manually lock the session by spawning `commands.lock` (`gwmctl lock`).
+    ///
+    /// Strictly manual-only: never triggered automatically by any idle timeout or suspend.
+    LockScreen,
     /// Request clean compositor exit (`gwmctl quit`).
     Quit,
     /// Upgrade the connection to a live push-event stream (`gwmctl subscribe [--waybar]`).
@@ -696,6 +716,24 @@ pub enum IpcEvent {
         preview_rect: Option<LogicalRect>,
         /// Output-local bounding rectangle (`{x, y, w, h}`) of the top-center Snap Layouts pill.
         pill_rect: LogicalRect,
+    },
+    /// Compositor or client (`xdg_toplevel::show_window_menu` / SSD titlebar right-click)
+    /// requested a window context menu at output-local logical coordinates `(x, y)`.
+    WindowMenuRequested {
+        /// Target window ID (`WindowId::to_raw`).
+        window_id: u64,
+        /// Target output connector name (e.g. `"DP-1"`, `"HDMI-A-1"`).
+        output: String,
+        /// Output-local logical X coordinate where the context menu should open.
+        x: i32,
+        /// Output-local logical Y coordinate where the context menu should open.
+        y: i32,
+    },
+    /// A Wayland client rang the system bell via `xdg-system-bell-v1`.
+    SystemBell {
+        /// Owning managed window handle (`WindowId::to_raw`), if the bell targeted a mapped window.
+        #[serde(default)]
+        window_id: Option<u64>,
     },
 }
 
@@ -890,6 +928,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         let out_snap = OutputSnapshot::from_record(hdmi_id, topo.get(hdmi_id).unwrap());
@@ -1002,6 +1041,7 @@ mod tests {
             floating_rect: rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let win_snap =
             WindowSnapshot::from_record(win_id, arena.get(win_id).unwrap(), &topo, true, 1);
@@ -1236,5 +1276,120 @@ mod tests {
         assert_eq!(ev_json["vrr"]["mode"], "games");
         assert_eq!(ev_json["vrr"]["dp1_vrr_active"], true);
         assert_eq!(decode_ndjson_line::<IpcEvent>(&ev_line).unwrap(), ev);
+    }
+
+    #[test]
+    fn window_menu_requested_event_roundtrips_ndjson() {
+        let ev = IpcEvent::WindowMenuRequested {
+            window_id: 99,
+            output: String::from("DP-1"),
+            x: 640,
+            y: 48,
+        };
+        let line = encode_ndjson_line(&ev).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["event"], "window_menu_requested");
+        assert_eq!(json["window_id"], 99);
+        assert_eq!(json["output"], "DP-1");
+        assert_eq!(json["x"], 640);
+        assert_eq!(json["y"], 48);
+        assert_eq!(decode_ndjson_line::<IpcEvent>(&line).unwrap(), ev);
+    }
+
+    #[test]
+    fn window_snapshot_icon_name_and_system_bell_ipc_roundtrip() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let rect = LogicalRect::new(100, 100, 1280, 720);
+        let mut arena = WindowArena::new();
+        let win_id = arena.insert(WindowRecord {
+            app_id: Some(String::from("appimage-pwa")),
+            title: Some(String::from("Linear")),
+            output: dp_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        });
+        let record = arena.get(win_id).unwrap();
+
+        let snap = WindowSnapshot::from_record(win_id, record, &topo, true, 1)
+            .with_icon_name(Some(String::from("linear-app")));
+        assert_eq!(snap.icon_name.as_deref(), Some("linear-app"));
+
+        let line = encode_ndjson_line(&snap).unwrap();
+        let decoded: WindowSnapshot = decode_ndjson_line(&line).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Backwards compatibility: omitting `icon_name` deserializes as `None`.
+        let mut raw_val: serde_json::Value = serde_json::from_str(&line).unwrap();
+        raw_val.as_object_mut().unwrap().remove("icon_name");
+        let legacy: WindowSnapshot = serde_json::from_value(raw_val).unwrap();
+        assert_eq!(legacy.icon_name, None);
+
+        // `IpcEvent::SystemBell` with and without `window_id` roundtrips cleanly.
+        let bell_win = IpcEvent::SystemBell {
+            window_id: Some(win_id.to_raw()),
+        };
+        let bell_line = encode_ndjson_line(&bell_win).unwrap();
+        assert_eq!(
+            decode_ndjson_line::<IpcEvent>(&bell_line).unwrap(),
+            bell_win
+        );
+
+        let bell_global = IpcEvent::SystemBell { window_id: None };
+        let bell_global_line = encode_ndjson_line(&bell_global).unwrap();
+        assert_eq!(
+            decode_ndjson_line::<IpcEvent>(&bell_global_line).unwrap(),
+            bell_global
+        );
+        assert_eq!(
+            decode_ndjson_line::<IpcEvent>(r#"{"event":"system_bell"}"#).unwrap(),
+            bell_global
+        );
+    }
+
+    #[test]
+    fn lock_screen_request_and_window_urgent_snapshot_roundtrip_ndjson() {
+        let lock_line = encode_ndjson_line(&IpcRequest::LockScreen).unwrap();
+        assert_eq!(lock_line.trim(), r#"{"op":"lock_screen"}"#);
+        assert_eq!(
+            decode_ndjson_line::<IpcRequest>(&lock_line).unwrap(),
+            IpcRequest::LockScreen
+        );
+
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let mut arena = WindowArena::new();
+        let rect = LogicalRect::new(40, 40, 900, 600);
+        let id = arena.insert(WindowRecord {
+            app_id: Some(String::from("slack")),
+            title: Some(String::from("Slack")),
+            output: dp_id,
+            mode: WindowMode::Floating(rect),
+            floating_rect: rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: true,
+        });
+        let snap = WindowSnapshot::from_record(id, arena.get(id).unwrap(), &topo, false, 1);
+        assert!(snap.urgent);
+
+        let encoded = encode_ndjson_line(&IpcEvent::WindowChanged {
+            window: snap.clone(),
+        })
+        .unwrap();
+        let decoded: IpcEvent = decode_ndjson_line(&encoded).unwrap();
+        assert_eq!(decoded, IpcEvent::WindowChanged { window: snap });
+
+        // Older snapshots without an `urgent` field deserialize cleanly with `urgent == false`.
+        let legacy_json = format!(
+            r#"{{"id":{},"app_id":"foot","title":null,"output_id":{},"output_connector":"DP-1","mode":"maximized","effective_rect":{{"x":0,"y":0,"w":2560,"h":1440}},"floating_rect":{{"x":40,"y":40,"w":900,"h":600}},"focused":false,"is_dialog":false}}"#,
+            id.to_raw(),
+            dp_id.to_raw()
+        );
+        let legacy: WindowSnapshot = decode_ndjson_line(&legacy_json).unwrap();
+        assert!(!legacy.urgent);
     }
 }

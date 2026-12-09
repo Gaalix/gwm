@@ -146,6 +146,8 @@ enum Command {
         /// Optional monitor selector (`primary` or `secondary`; omits to target all outputs).
         target: Option<CliDpmsTarget>,
     },
+    /// Manually lock the session via `commands.lock` (strictly manual, never idle-triggered).
+    Lock,
     /// Request clean compositor shutdown.
     Quit,
     /// Stream live compositor state updates.
@@ -634,6 +636,7 @@ impl Command {
                 action: (*action).into(),
                 target: target.map(Into::into),
             },
+            Self::Lock => IpcRequest::LockScreen,
             Self::Quit => IpcRequest::Quit,
             Self::Subscribe { .. } => IpcRequest::Subscribe,
         }
@@ -710,7 +713,9 @@ impl SubscriberState {
             | IpcEvent::SwitcherStateChanged { .. }
             | IpcEvent::OverlayRequested { .. }
             | IpcEvent::OsdRequested { .. }
-            | IpcEvent::DragSnapChanged { .. } => {}
+            | IpcEvent::DragSnapChanged { .. }
+            | IpcEvent::WindowMenuRequested { .. }
+            | IpcEvent::SystemBell { .. } => {}
         }
     }
 
@@ -976,8 +981,9 @@ fn format_windows_human(windows: &[WindowSnapshot]) -> String {
             let title = win.title.as_deref().unwrap_or("");
             let dialog = if win.is_dialog { " [dialog]" } else { "" };
             let minimized = if win.minimized { " [minimized]" } else { "" };
+            let urgent = if win.urgent { " [urgent]" } else { "" };
             format!(
-                "{focus} {:<12} {:<8} {:<15} {:<18} {app_id} — {title}{dialog}{minimized}",
+                "{focus} {:<12} {:<8} {:<15} {:<18} {app_id} — {title}{dialog}{minimized}{urgent}",
                 win.id,
                 win.output_connector,
                 format_window_mode(win.mode),
@@ -1074,6 +1080,7 @@ fn format_shader_state_human(shaders: &ShaderState) -> String {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_event_human(event: &IpcEvent) -> String {
     match event {
         IpcEvent::FocusChanged { window: Some(win) } => format!(
@@ -1170,6 +1177,16 @@ fn format_event_human(event: &IpcEvent) -> String {
         } => format!(
             "drag_snap_changed active={active} output={target_output} pill={pill_visible} zone={}",
             hovered_zone.map_or("-", format_snap_drop_zone)
+        ),
+        IpcEvent::WindowMenuRequested {
+            window_id,
+            output,
+            x,
+            y,
+        } => format!("window_menu_requested id={window_id} output={output} pos={x},{y}"),
+        IpcEvent::SystemBell { window_id } => format!(
+            "system_bell window_id={}",
+            window_id.map_or_else(|| String::from("-"), |id| id.to_string())
         ),
     }
 }
@@ -1403,6 +1420,8 @@ mod tests {
             focused,
             is_dialog: false,
             minimized: false,
+            urgent: false,
+            icon_name: None,
         }
     }
 
@@ -1522,6 +1541,19 @@ mod tests {
         let parsed = Cli::try_parse_from(["gwmctl", "subscribe", "--waybar"]).unwrap();
         assert_eq!(parsed.command, Command::Subscribe { waybar: true });
         assert_eq!(parsed.command.to_ipc_request(), IpcRequest::Subscribe);
+    }
+
+    #[test]
+    fn cli_parses_manual_lock_and_formats_urgent_windows() {
+        let parsed = Cli::try_parse_from(["gwmctl", "lock"]).unwrap();
+        assert_eq!(parsed.command, Command::Lock);
+        assert_eq!(parsed.command.to_ipc_request(), IpcRequest::LockScreen);
+
+        let mut urgent_win = sample_window(77, "DP-1", 1, WindowMode::Maximized, false);
+        assert!(!format_windows_human(std::slice::from_ref(&urgent_win)).contains("[urgent]"));
+        urgent_win.urgent = true;
+        let formatted = format_windows_human(&[urgent_win]);
+        assert!(formatted.contains("[urgent]"));
     }
 
     #[test]
@@ -2120,5 +2152,41 @@ mod tests {
             format_event_human(&IpcEvent::HdrStateChanged { hdr }),
             "hdr_state_changed mode=fullscreen dp1_hdr_capable=true dp1_hdr_active=true sdr_white=203nits"
         );
+        assert_eq!(
+            format_event_human(&IpcEvent::WindowMenuRequested {
+                window_id: 77,
+                output: String::from("DP-1"),
+                x: 512,
+                y: 28,
+            }),
+            "window_menu_requested id=77 output=DP-1 pos=512,28"
+        );
+    }
+
+    #[test]
+    fn system_bell_event_formats_and_does_not_perturb_subscriber_state() {
+        assert_eq!(
+            format_event_human(&IpcEvent::SystemBell {
+                window_id: Some(42),
+            }),
+            "system_bell window_id=42"
+        );
+        assert_eq!(
+            format_event_human(&IpcEvent::SystemBell { window_id: None }),
+            "system_bell window_id=-"
+        );
+
+        let mut state = SubscriberState::from_snapshot(StateSnapshot {
+            outputs: Vec::new(),
+            windows: vec![sample_window(1, "DP-1", 10, WindowMode::Maximized, true)],
+            focused_window: Some(1),
+            has_fullscreen_on_primary: false,
+            shaders: ShaderState::default(),
+            vrr_mode: VrrMode::Games,
+            hdr_mode: HdrMode::Fullscreen,
+        });
+        state.apply_event(&IpcEvent::SystemBell { window_id: Some(1) });
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.focused_window, Some(1));
     }
 }

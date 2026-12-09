@@ -1,10 +1,12 @@
-//! `zwlr_screencopy_manager_v1` + `zwlr_screencopy_frame_v1` (version 3) implementation
-//! (`Milestone 4A.1`).
+//! `zwlr_screencopy_manager_v1` + `zwlr_screencopy_frame_v1` (version 3) implementation.
 //!
-//! Supports `capture_output`, `capture_output_region`, `copy`, and `copy_with_damage` into client
-//! `wl_shm` buffers via shared GLES offscreen rendering and `ExportMem::copy_framebuffer`
-//! readback, enabling `grim` + `slurp` screenshots and `xdg-desktop-portal-wlr` screen sharing
-//! identically in both `backend/udev.rs` and `backend/winit.rs`.
+//! Supports `capture_output`, `capture_output_region`, `copy`, and `copy_with_damage` into both:
+//! - zero-copy client `zwp_linux_dmabuf_v1` buffers (via direct `GlesRenderer` `Bind<Dmabuf>`
+//!   rendering or GPU texture blit — zero CPU readback), and
+//! - fallback client `wl_shm` buffers via `ExportMem::copy_framebuffer` readback,
+//!
+//! enabling `grim` + `slurp` screenshots, `xdg-desktop-portal-wlr`, `wf-recorder`, and OBS screen
+//! sharing cleanly in both `backend/udev.rs` and `backend/winit.rs`.
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +15,8 @@ use std::time::Duration;
 
 use gwm_core::{LogicalSize, OutputId, OutputPresence};
 use slotmap::SecondaryMap;
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::allocator::{Buffer as AllocatorBuffer, Fourcc};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture};
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, Offscreen, Renderer};
 use smithay::input::pointer::CursorImageStatus;
@@ -31,6 +33,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Scale, Size, Transform};
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::shm::{self, BufferAccessError, BufferData};
 use tracing::{debug, trace, warn};
 
@@ -45,6 +48,50 @@ const SCREENCOPY_VERSION: u32 = 3;
 /// `Xrgb8888` is mandatory across all Wayland `wl_shm` clients (`grim`, `xdg-desktop-portal-wlr`,
 /// `wf-recorder`, OBS) and matches opaque output captures without stray alpha transparency.
 pub(crate) const ADVERTISED_SHM_FORMAT: wl_shm::Format = wl_shm::Format::Xrgb8888;
+
+/// Canonical DRM fourcc advertised in `zwlr_screencopy_frame_v1::linux_dmabuf`.
+pub(crate) const ADVERTISED_DMABUF_FORMAT: Fourcc = Fourcc::Xrgb8888;
+
+/// All 32-bit DRM fourcc pixel formats accepted for zero-copy GPU DMA-BUF capture targets.
+pub(crate) const SUPPORTED_DMABUF_CAPTURE_FORMATS: [Fourcc; 4] = [
+    Fourcc::Xrgb8888,
+    Fourcc::Argb8888,
+    Fourcc::Xbgr8888,
+    Fourcc::Abgr8888,
+];
+
+/// Returns `true` when `format` is supported as a GLES DMA-BUF capture target.
+#[must_use]
+pub(crate) const fn is_supported_dmabuf_capture_format(format: Fourcc) -> bool {
+    matches!(
+        format,
+        Fourcc::Xrgb8888 | Fourcc::Argb8888 | Fourcc::Xbgr8888 | Fourcc::Abgr8888
+    )
+}
+
+/// Pure validation errors for a client-supplied DMA-BUF capture buffer.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DmabufBufferValidationError {
+    /// Client DMA-BUF pixel format is not a supported capture render target format.
+    UnsupportedFormat,
+    /// Client DMA-BUF dimensions do not match the expected capture region.
+    DimensionMismatch,
+}
+
+/// Validates that a client DMA-BUF buffer's `(size, format)` matches `region`.
+pub(crate) const fn validate_dmabuf_buffer(
+    size: Size<i32, BufferCoord>,
+    format: Fourcc,
+    region: CaptureRegion,
+) -> Result<(), DmabufBufferValidationError> {
+    if !is_supported_dmabuf_capture_format(format) {
+        return Err(DmabufBufferValidationError::UnsupportedFormat);
+    }
+    if size.w != region.width || size.h != region.height {
+        return Err(DmabufBufferValidationError::DimensionMismatch);
+    }
+    Ok(())
+}
 
 /// Bytes per pixel for 32-bit RGBA/XRGB/BGRA/XBGR formats.
 pub(crate) const BYTES_PER_PIXEL: usize = 4;
@@ -291,10 +338,18 @@ pub(crate) struct ScreencopyFrameData {
     used: AtomicBool,
 }
 
-/// A validated client screencopy request waiting for backend GLES framebuffer readback.
+/// Backing buffer kind validated for a queued capture request.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureBufferKind {
+    Shm,
+    Dmabuf,
+}
+
+/// A validated client screencopy request waiting for backend GLES capture.
 struct PendingScreencopy {
     frame: ZwlrScreencopyFrameV1,
     buffer: WlBuffer,
+    kind: CaptureBufferKind,
     spec: FrameSpec,
     with_damage: bool,
 }
@@ -537,9 +592,144 @@ pub(crate) fn fulfill_all_pending_captures(
     total
 }
 
-/// Renders `output_id` once into an offscreen [`GlesTexture`] (either with or without the
-/// compositor cursor) and reads back every capture region in `group` into its client `wl_shm`.
-#[allow(clippy::too_many_arguments)]
+/// Renders `elements` directly into a client DMA-BUF `wl_buffer` via `GlesRenderer` (`Bind<Dmabuf>`)
+/// with zero intermediate offscreen texture and zero CPU readback.
+pub(crate) fn render_elements_into_dmabuf(
+    renderer: &mut GlesRenderer,
+    buffer: &WlBuffer,
+    phys_size: Size<i32, Physical>,
+    clear_color: Color32F,
+    scale: Scale<f64>,
+    elements: &[GwmRenderElement],
+) -> Result<(), &'static str> {
+    let mut dmabuf = get_dmabuf(buffer)
+        .map_err(|_| "buffer is not a linux-dmabuf")?
+        .clone();
+    let mut target = renderer
+        .bind(&mut dmabuf)
+        .map_err(|_| "failed binding client dmabuf as GLES render target")?;
+    let full_damage = [Rectangle::from_size(phys_size)];
+
+    let mut frame = renderer
+        .render(&mut target, phys_size, Transform::Normal)
+        .map_err(|_| "failed starting GLES frame on client dmabuf")?;
+    frame
+        .clear(clear_color, &full_damage)
+        .map_err(|_| "failed clearing client dmabuf")?;
+    let _ = draw_render_elements(&mut frame, scale, elements, &full_damage)
+        .map_err(|_| "failed drawing elements into client dmabuf")?;
+    let sync = frame
+        .finish()
+        .map_err(|_| "failed finishing GLES frame on client dmabuf")?;
+    let _ = renderer.wait(&sync);
+    Ok(())
+}
+
+/// GPU-blits `region` from an already-rendered offscreen [`GlesTexture`] directly into a client
+/// DMA-BUF `wl_buffer` via `GlesRenderer::render` + `render_texture_from_to` (zero CPU readback).
+pub(crate) fn blit_texture_region_into_dmabuf(
+    renderer: &mut GlesRenderer,
+    src_texture: &GlesTexture,
+    region: CaptureRegion,
+    buffer: &WlBuffer,
+) -> Result<(), &'static str> {
+    let mut dmabuf = get_dmabuf(buffer)
+        .map_err(|_| "buffer is not a linux-dmabuf")?
+        .clone();
+    let mut dst_target = renderer
+        .bind(&mut dmabuf)
+        .map_err(|_| "failed binding client dmabuf as GLES blit target")?;
+    let dst_size = Size::<i32, Physical>::from((region.width, region.height));
+    let dst_rect = Rectangle::from_size(dst_size);
+    let src_rect = Rectangle::<f64, BufferCoord>::new(
+        (f64::from(region.x), f64::from(region.y)).into(),
+        (f64::from(region.width), f64::from(region.height)).into(),
+    );
+
+    let mut frame = renderer
+        .render(&mut dst_target, dst_size, Transform::Normal)
+        .map_err(|_| "failed starting GLES blit frame on client dmabuf")?;
+    frame
+        .render_texture_from_to(
+            src_texture,
+            src_rect,
+            dst_rect,
+            &[dst_rect],
+            &[dst_rect],
+            Transform::Normal,
+            1.0,
+            None,
+            &[],
+        )
+        .map_err(|_| "failed GPU-blitting offscreen texture into client dmabuf")?;
+    let sync = frame
+        .finish()
+        .map_err(|_| "failed finishing GLES blit frame on client dmabuf")?;
+    let _ = renderer.wait(&sync);
+    Ok(())
+}
+
+/// Reads back `region` from a bound GLES `target` into a client `wl_shm` buffer.
+pub(crate) fn readback_target_region_to_shm(
+    renderer: &mut GlesRenderer,
+    target: &GlesTarget<'_>,
+    region: CaptureRegion,
+    buffer: &WlBuffer,
+    expected_format: wl_shm::Format,
+    row_scratch: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    let read_rect = Rectangle::<i32, BufferCoord>::new(
+        (region.x, region.y).into(),
+        (region.width, region.height).into(),
+    );
+    let mapping = renderer
+        .copy_framebuffer(target, read_rect, Fourcc::Abgr8888)
+        .map_err(|_| "GLES copy_framebuffer failed")?;
+    let pixels = renderer
+        .map_texture(&mapping)
+        .map_err(|_| "GLES map_texture failed")?;
+    write_pixels_to_shm_buffer(buffer, pixels, region, expected_format, row_scratch)
+}
+
+/// Emits `flags` + optional `damage` + `ready` on a completed `zwlr_screencopy_frame_v1`.
+fn complete_screencopy_frame(
+    output_id: OutputId,
+    overlay_cursor: bool,
+    req: &PendingScreencopy,
+    (tv_sec_hi, tv_sec_lo, tv_nsec): (u32, u32, u32),
+    current_damage_gen: u64,
+) {
+    // `GlesRenderer::render(..., Transform::Normal)` places Wayland top-left (0, 0) at buffer
+    // row 0 for both DMA-BUF EGLImage targets and `glReadPixels`, so the raster is upright.
+    req.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+    if req.with_damage {
+        req.spec
+            .manager_state
+            .set_last_gen(output_id, current_damage_gen);
+        if req.frame.version() >= 2
+            && let (Ok(w), Ok(h)) = (
+                u32::try_from(req.spec.region.width),
+                u32::try_from(req.spec.region.height),
+            )
+        {
+            req.frame.damage(0, 0, w, h);
+        }
+    }
+    req.frame.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
+    trace!(
+        ?output_id,
+        kind = ?req.kind,
+        region = ?req.spec.region,
+        overlay_cursor,
+        with_damage = req.with_damage,
+        "completed wlr-screencopy frame"
+    );
+}
+
+/// Renders `output_id` into client DMA-BUF targets (direct zero-copy when full-output single
+/// capture, or shared offscreen GPU blit for sub-regions/multi-client batches) and/or `wl_shm`
+/// targets via [`ExportMem::copy_framebuffer`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_and_readback_group(
     renderer: &mut GlesRenderer,
     state: &mut CompositorState,
@@ -575,6 +765,53 @@ fn render_and_readback_group(
         state.cursor.set_status(saved_cursor);
     }
 
+    let phys_size = Size::<i32, Physical>::from((output_size.w, output_size.h));
+    let clear_color = Color32F::from(render::background_color_for_role(role));
+    let full_region = CaptureRegion {
+        x: 0,
+        y: 0,
+        width: output_size.w,
+        height: output_size.h,
+    };
+
+    // Fast zero-copy path: single full-output DMA-BUF capture renders directly into the client's
+    // DMA-BUF without allocating an intermediate offscreen texture or blitting.
+    if group.len() == 1
+        && group[0].kind == CaptureBufferKind::Dmabuf
+        && group[0].spec.region == full_region
+    {
+        let req = &group[0];
+        let capture_time = Duration::from(state.clock.now());
+        let timestamp = split_timestamp(capture_time);
+        let current_damage_gen = state.protocols.screencopy.damage_gen(output_id);
+        match render_elements_into_dmabuf(
+            renderer,
+            &req.buffer,
+            phys_size,
+            clear_color,
+            scale,
+            elements_buf,
+        ) {
+            Ok(()) => {
+                complete_screencopy_frame(
+                    output_id,
+                    overlay_cursor,
+                    req,
+                    timestamp,
+                    current_damage_gen,
+                );
+            }
+            Err(err) => {
+                warn!(
+                    ?output_id,
+                    err, "zero-copy direct DMA-BUF screencopy render failed"
+                );
+                req.frame.failed();
+            }
+        }
+        return;
+    }
+
     let buffer_size = Size::<i32, BufferCoord>::from((output_size.w, output_size.h));
     let mut offscreen: GlesTexture = match renderer.create_buffer(Fourcc::Abgr8888, buffer_size) {
         Ok(tex) => tex,
@@ -589,144 +826,90 @@ fn render_and_readback_group(
         }
     };
 
-    let mut target = match renderer.bind(&mut offscreen) {
-        Ok(target) => target,
-        Err(err) => {
-            warn!(
-                ?output_id,
-                ?err,
-                "failed to bind offscreen screencopy texture"
-            );
-            fail_requests(group);
-            return;
-        }
-    };
-
-    let phys_size = Size::<i32, Physical>::from((output_size.w, output_size.h));
     let full_damage = [Rectangle::from_size(phys_size)];
-    let clear_color = Color32F::from(render::background_color_for_role(role));
-
-    let render_res = (|| -> Result<(), smithay::backend::renderer::gles::GlesError> {
-        let mut frame = renderer.render(&mut target, phys_size, Transform::Normal)?;
-        frame.clear(clear_color, &full_damage)?;
-        let _ = draw_render_elements(&mut frame, scale, elements_buf, &full_damage)?;
-        let sync = frame.finish()?;
-        let _ = renderer.wait(&sync);
-        Ok(())
-    })();
-
-    if let Err(err) = render_res {
-        warn!(
-            ?output_id,
-            ?err,
-            "failed rendering offscreen screencopy frame"
-        );
-        drop(target);
-        fail_requests(group);
-        return;
-    }
-
     let capture_time = Duration::from(state.clock.now());
     let timestamp = split_timestamp(capture_time);
     let current_damage_gen = state.protocols.screencopy.damage_gen(output_id);
 
-    for req in &group {
-        copy_and_complete_capture(
-            renderer,
-            &target,
-            output_id,
-            overlay_cursor,
-            req,
-            timestamp,
-            current_damage_gen,
-            &mut state.protocols.screencopy.row_scratch,
-        );
-    }
-}
+    {
+        let mut target = match renderer.bind(&mut offscreen) {
+            Ok(target) => target,
+            Err(err) => {
+                warn!(
+                    ?output_id,
+                    ?err,
+                    "failed to bind offscreen screencopy texture"
+                );
+                fail_requests(group);
+                return;
+            }
+        };
 
-/// Reads back a single capture region from the rendered offscreen target and emits the
-/// `wlr-screencopy` completion (`flags` + optional `damage` + `ready`) or `failed` events.
-#[allow(clippy::too_many_arguments)]
-fn copy_and_complete_capture(
-    renderer: &mut GlesRenderer,
-    target: &smithay::backend::renderer::gles::GlesTarget<'_>,
-    output_id: OutputId,
-    overlay_cursor: bool,
-    req: &PendingScreencopy,
-    (tv_sec_hi, tv_sec_lo, tv_nsec): (u32, u32, u32),
-    current_damage_gen: u64,
-    row_scratch: &mut Vec<u8>,
-) {
-    let read_rect = Rectangle::<i32, BufferCoord>::new(
-        (req.spec.region.x, req.spec.region.y).into(),
-        (req.spec.region.width, req.spec.region.height).into(),
-    );
-    let mapping = match renderer.copy_framebuffer(target, read_rect, Fourcc::Abgr8888) {
-        Ok(mapping) => mapping,
-        Err(err) => {
+        let render_res = (|| -> Result<(), smithay::backend::renderer::gles::GlesError> {
+            let mut frame = renderer.render(&mut target, phys_size, Transform::Normal)?;
+            frame.clear(clear_color, &full_damage)?;
+            let _ = draw_render_elements(&mut frame, scale, elements_buf, &full_damage)?;
+            let sync = frame.finish()?;
+            let _ = renderer.wait(&sync);
+            Ok(())
+        })();
+
+        if let Err(err) = render_res {
             warn!(
                 ?output_id,
-                ?read_rect,
                 ?err,
-                "GLES copy_framebuffer failed for screencopy"
+                "failed rendering offscreen screencopy frame"
             );
-            req.frame.failed();
+            drop(target);
+            fail_requests(group);
             return;
         }
-    };
 
-    let pixels = match renderer.map_texture(&mapping) {
-        Ok(pixels) => pixels,
-        Err(err) => {
-            warn!(?output_id, ?err, "GLES map_texture failed for screencopy");
-            req.frame.failed();
-            return;
-        }
-    };
-
-    let write_result = write_pixels_to_shm_buffer(
-        &req.buffer,
-        pixels,
-        req.spec.region,
-        req.spec.format,
-        row_scratch,
-    );
-
-    match write_result {
-        Ok(()) => {
-            // `GlesRenderer::render(..., Transform::Normal)` places Wayland top-left (0, 0)
-            // at `glReadPixels` row 0 (`GlesMapping::flipped() == true`), so the copied
-            // raster is already upright and requires no `YInvert` flag.
-            req.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
-            if req.with_damage {
-                req.spec
-                    .manager_state
-                    .set_last_gen(output_id, current_damage_gen);
-                if req.frame.version() >= 2
-                    && let (Ok(w), Ok(h)) = (
-                        u32::try_from(req.spec.region.width),
-                        u32::try_from(req.spec.region.height),
-                    )
-                {
-                    req.frame.damage(0, 0, w, h);
+        // 1. Fulfill SHM requests while `target` is bound to `offscreen`.
+        for req in group.iter().filter(|r| r.kind == CaptureBufferKind::Shm) {
+            match readback_target_region_to_shm(
+                renderer,
+                &target,
+                req.spec.region,
+                &req.buffer,
+                req.spec.format,
+                &mut state.protocols.screencopy.row_scratch,
+            ) {
+                Ok(()) => complete_screencopy_frame(
+                    output_id,
+                    overlay_cursor,
+                    req,
+                    timestamp,
+                    current_damage_gen,
+                ),
+                Err(err) => {
+                    warn!(
+                        ?output_id,
+                        err, "failed writing screencopy pixels to wl_shm buffer"
+                    );
+                    req.frame.failed();
                 }
             }
-            req.frame.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
-            trace!(
-                ?output_id,
-                region = ?req.spec.region,
-                overlay_cursor,
-                with_damage = req.with_damage,
-                "completed wlr-screencopy frame"
-            );
         }
-        Err(err) => {
-            warn!(
-                ?output_id,
-                ?err,
-                "failed writing screencopy pixels to wl_shm buffer"
-            );
-            req.frame.failed();
+    }
+
+    // 2. Fulfill DMA-BUF requests via zero-copy GPU texture blit from `offscreen`.
+    for req in group.iter().filter(|r| r.kind == CaptureBufferKind::Dmabuf) {
+        match blit_texture_region_into_dmabuf(renderer, &offscreen, req.spec.region, &req.buffer) {
+            Ok(()) => complete_screencopy_frame(
+                output_id,
+                overlay_cursor,
+                req,
+                timestamp,
+                current_damage_gen,
+            ),
+            Err(err) => {
+                warn!(
+                    ?output_id,
+                    err, "failed GPU-blitting screencopy region into client dmabuf"
+                );
+                req.frame.failed();
+            }
         }
     }
 }
@@ -827,6 +1010,19 @@ fn start_capture_frame(
     wl_output: &WlOutput,
     region_override: Option<(i32, i32, i32, i32)>,
 ) {
+    if state.is_session_locked() {
+        let frame = data_init.init(
+            frame_new,
+            ScreencopyFrameData {
+                spec: None,
+                used: AtomicBool::new(false),
+            },
+        );
+        frame.failed();
+        debug!("denying wlr-screencopy capture while session is locked");
+        return;
+    }
+
     let resolved = Output::from_resource(wl_output)
         .and_then(|output| CompositorState::output_id_of(&output))
         .and_then(|output_id| {
@@ -874,6 +1070,9 @@ fn start_capture_frame(
 
     frame.buffer(ADVERTISED_SHM_FORMAT, width_u32, height_u32, stride_u32);
     if frame.version() >= 3 {
+        if state.protocols.dmabuf_feedback.is_some() {
+            frame.linux_dmabuf(ADVERTISED_DMABUF_FORMAT as u32, width_u32, height_u32);
+        }
         frame.buffer_done();
     }
 }
@@ -899,45 +1098,72 @@ fn enqueue_copy_request(
         return;
     };
 
-    let validation = shm::with_buffer_contents_mut(&buffer, |_, pool_len, buf_data| {
-        validate_shm_buffer(buf_data, pool_len, spec.region, spec.format)
-    });
-
-    match validation {
-        Ok(Ok(_layout)) => {}
-        Ok(Err(reason)) => {
+    let kind = if let Ok(dmabuf) = get_dmabuf(&buffer) {
+        if state.protocols.dmabuf_feedback.is_none() {
+            debug!("rejecting linux-dmabuf screencopy buffer while dmabuf feedback is inactive");
+            frame.post_error(
+                zwlr_screencopy_frame_v1::Error::InvalidBuffer,
+                "linux-dmabuf screencopy is unavailable on this backend",
+            );
+            return;
+        }
+        if let Err(reason) =
+            validate_dmabuf_buffer(dmabuf.size(), dmabuf.format().code, spec.region)
+        {
             debug!(
                 ?reason,
-                "rejecting invalid wl_shm buffer on wlr-screencopy copy"
+                size = ?dmabuf.size(),
+                format = ?dmabuf.format().code,
+                "rejecting invalid linux-dmabuf buffer on wlr-screencopy copy"
             );
             frame.post_error(
                 zwlr_screencopy_frame_v1::Error::InvalidBuffer,
-                "invalid wl_shm buffer format, size, stride, or pool bounds",
+                "invalid linux-dmabuf buffer format or dimensions",
             );
             return;
         }
-        Err(BufferAccessError::NotManaged) => {
-            debug!("rejecting non-wl_shm buffer on wlr-screencopy copy");
-            frame.post_error(
-                zwlr_screencopy_frame_v1::Error::InvalidBuffer,
-                "screencopy buffer must be a wl_shm buffer",
-            );
-            return;
+        CaptureBufferKind::Dmabuf
+    } else {
+        let validation = shm::with_buffer_contents_mut(&buffer, |_, pool_len, buf_data| {
+            validate_shm_buffer(buf_data, pool_len, spec.region, spec.format)
+        });
+
+        match validation {
+            Ok(Ok(_layout)) => CaptureBufferKind::Shm,
+            Ok(Err(reason)) => {
+                debug!(
+                    ?reason,
+                    "rejecting invalid wl_shm buffer on wlr-screencopy copy"
+                );
+                frame.post_error(
+                    zwlr_screencopy_frame_v1::Error::InvalidBuffer,
+                    "invalid wl_shm buffer format, size, stride, or pool bounds",
+                );
+                return;
+            }
+            Err(BufferAccessError::NotManaged) => {
+                debug!("rejecting unsupported buffer type on wlr-screencopy copy");
+                frame.post_error(
+                    zwlr_screencopy_frame_v1::Error::InvalidBuffer,
+                    "screencopy buffer must be a wl_shm or linux-dmabuf buffer",
+                );
+                return;
+            }
+            Err(BufferAccessError::NotReadable | BufferAccessError::NotWritable) => {
+                debug!("rejecting non-writable wl_shm buffer on wlr-screencopy copy");
+                frame.post_error(
+                    zwlr_screencopy_frame_v1::Error::InvalidBuffer,
+                    "screencopy wl_shm buffer must be writable",
+                );
+                return;
+            }
+            Err(BufferAccessError::BadMap) => {
+                warn!("wl_shm buffer pool mapping failed during screencopy validation");
+                frame.failed();
+                return;
+            }
         }
-        Err(BufferAccessError::NotReadable | BufferAccessError::NotWritable) => {
-            debug!("rejecting non-writable wl_shm buffer on wlr-screencopy copy");
-            frame.post_error(
-                zwlr_screencopy_frame_v1::Error::InvalidBuffer,
-                "screencopy wl_shm buffer must be writable",
-            );
-            return;
-        }
-        Err(BufferAccessError::BadMap) => {
-            warn!("wl_shm buffer pool mapping failed during screencopy validation");
-            frame.failed();
-            return;
-        }
-    }
+    };
 
     let output_id = spec.output_id;
     let should_schedule = !with_damage
@@ -949,6 +1175,7 @@ fn enqueue_copy_request(
     state.protocols.screencopy.pending.push(PendingScreencopy {
         frame: frame.clone(),
         buffer,
+        kind,
         spec,
         with_damage,
     });
@@ -970,6 +1197,10 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, Arc::new(ManagerCopyState::default()));
+    }
+
+    fn can_view(client: Client, (): &()) -> bool {
+        crate::protocols::security::client_allows_privileged_global(&client)
     }
 }
 
@@ -1251,5 +1482,33 @@ mod tests {
     fn split_timestamp_preserves_64bit_seconds_and_nanoseconds() {
         let dur = Duration::new((3_u64 << 32) | 0x1234_5678, 987_654_321);
         assert_eq!(split_timestamp(dur), (3, 0x1234_5678, 987_654_321));
+    }
+
+    #[test]
+    fn validate_dmabuf_buffer_accepts_32bit_formats_and_rejects_mismatches() {
+        let region = CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let exact = Size::<i32, BufferCoord>::from((2560, 1440));
+        for format in SUPPORTED_DMABUF_CAPTURE_FORMATS {
+            assert!(is_supported_dmabuf_capture_format(format));
+            assert_eq!(validate_dmabuf_buffer(exact, format, region), Ok(()));
+        }
+
+        // Unsupported format rejected.
+        assert!(!is_supported_dmabuf_capture_format(Fourcc::Nv12));
+        assert_eq!(
+            validate_dmabuf_buffer(exact, Fourcc::Nv12, region),
+            Err(DmabufBufferValidationError::UnsupportedFormat)
+        );
+
+        // Wrong dimensions rejected.
+        assert_eq!(
+            validate_dmabuf_buffer((1920, 1080).into(), Fourcc::Xrgb8888, region),
+            Err(DmabufBufferValidationError::DimensionMismatch)
+        );
     }
 }

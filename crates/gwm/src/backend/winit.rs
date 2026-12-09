@@ -12,10 +12,11 @@ use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::desktop::layer_map_for_output;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize as WinitLogicalSize;
 use smithay::reexports::winit::window::WindowAttributes;
 use smithay::utils::{Physical, Scale, Size, Transform};
+use smithay::wayland::commit_timing::Timestamp;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{error, info, warn};
 
@@ -23,7 +24,9 @@ use crate::config::RuntimeOptions;
 use crate::error::CompositorError;
 use crate::input;
 use crate::ipc;
-use crate::protocols::{layer_shell, pointer_constraints, screencopy, xwayland};
+use crate::protocols::{
+    frame_pacing, image_copy_capture, layer_shell, pointer_constraints, screencopy, xwayland,
+};
 use crate::render::{self, DEAD_SPACE_CLEAR, GwmRenderElement, RenderCache};
 use crate::state::CompositorState;
 
@@ -60,6 +63,8 @@ struct WinitLoopData {
     surface_current: bool,
     last_window_size: Size<i32, Physical>,
     last_render_scale: Scale<f64>,
+    /// Monotonic presented frame sequence counter for fallback `wp-presentation` feedback.
+    presentation_seq: u64,
 }
 
 xwayland::delegate_xwm_backend!(WinitLoopData, state, |data: &mut Self| {
@@ -118,8 +123,9 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         .map_err(|err| CompositorError::Wayland(err.to_string()))?;
     let socket_name = socket.socket_name().to_os_string();
 
-    let state = CompositorState::new(display_handle, topology, socket_name, options)?;
+    let mut state = CompositorState::new(display_handle, topology, socket_name, options)?;
     let ipc_socket_path = state.ipc_socket_path.clone();
+    let protocol_loop_fd = state.clone_protocol_loop_fd()?;
 
     let mut event_loop: EventLoop<'static, WinitLoopData> =
         EventLoop::try_new().map_err(|err| CompositorError::EventLoop(err.to_string()))?;
@@ -129,10 +135,11 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         &loop_handle,
         socket,
         wayland_fd,
+        protocol_loop_fd,
         &ipc_socket_path,
         winit_event_loop,
     )?;
-    maybe_start_xwayland(options, &state.display_handle, &loop_handle);
+    maybe_start_xwayland(options, &mut state, &loop_handle);
 
     let mut backend = backend;
     let last_window_size = backend.window_size();
@@ -156,6 +163,7 @@ pub(crate) fn run(options: &RuntimeOptions) -> Result<(), CompositorError> {
         surface_current: false,
         last_window_size,
         last_render_scale,
+        presentation_seq: 0,
     };
 
     let display_name = loop_data.state.socket_name.to_string_lossy().into_owned();
@@ -204,6 +212,11 @@ fn tick_winit_loop(
     }
     if data.state.cursor.is_animated()
         || data.state.protocols.screencopy.has_actionable_pending()
+        || data
+            .state
+            .protocols
+            .image_copy_capture
+            .has_actionable_pending()
         || dim_changed
     {
         data.backend.window().request_redraw();
@@ -212,12 +225,20 @@ fn tick_winit_loop(
     if let Err(err) = data.display.dispatch_clients(&mut data.state) {
         error!(?err, "failed to dispatch wayland clients");
     }
+    let _ = frame_pacing::process_due_commit_timers(&mut data.state);
     drain_xwayland_selection_sends(data);
+    data.state.flush_pending_resize_configure(None);
+    let _ = data.state.animations.tick(Instant::now());
+    data.state.recompute_window_occlusion();
     let pending = data.state.take_pending_redraw();
     if !pending.dirty.is_empty() {
         data.state
             .protocols
             .screencopy
+            .record_all_outputs_damaged(&data.state.core.topology);
+        data.state
+            .protocols
+            .image_copy_capture
             .record_all_outputs_damaged(&data.state.core.topology);
     }
     let has_pending_frames = data
@@ -226,11 +247,17 @@ fn tick_winit_loop(
         .outputs
         .keys()
         .any(|output_id| render::has_pending_frame_callbacks(&data.state, output_id));
-    let has_pending_screencopy = data.state.protocols.screencopy.has_actionable_pending();
+    let has_pending_screencopy = data.state.protocols.screencopy.has_actionable_pending()
+        || data
+            .state
+            .protocols
+            .image_copy_capture
+            .has_actionable_pending();
     if !pending.dirty.is_empty()
         || !pending.frame_callbacks.is_empty()
         || has_pending_frames
         || has_pending_screencopy
+        || !data.state.animations.is_empty()
     {
         data.backend.window().request_redraw();
     }
@@ -247,6 +274,11 @@ fn tick_winit_loop(
     }
     if has_pending_screencopy && data.last_redraw_at.elapsed() >= OCCLUDED_FRAME_CALLBACK_FALLBACK {
         let fulfilled = screencopy::fulfill_all_pending_captures(
+            data.backend.renderer(),
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+        ) + image_copy_capture::fulfill_all_pending_captures(
             data.backend.renderer(),
             &mut data.state,
             &mut data.render_cache,
@@ -268,21 +300,26 @@ fn tick_winit_loop(
 /// Starts `XWayland` in nested `--winit` mode when explicitly enabled via `--xwayland`.
 fn maybe_start_xwayland(
     options: &RuntimeOptions,
-    display_handle: &DisplayHandle,
+    state: &mut CompositorState,
     loop_handle: &LoopHandle<'static, WinitLoopData>,
 ) {
     if !options.xwayland {
         return;
     }
-    if let Err(err) = xwayland::start_xwayland(
-        display_handle,
+    match xwayland::start_xwayland(
+        &state.display_handle,
         loop_handle,
         |data: &mut WinitLoopData| &mut data.state,
         |data: &mut WinitLoopData| {
             data.backend.window().request_redraw();
         },
     ) {
-        warn!(%err, "failed to start XWayland in nested winit backend; continuing without X11 support");
+        Ok(display) => {
+            state.protocols.xwayland.set_pending_display(display);
+        }
+        Err(err) => {
+            warn!(%err, "failed to start XWayland in nested winit backend; continuing without X11 support");
+        }
     }
 }
 
@@ -306,6 +343,7 @@ fn register_event_sources(
     loop_handle: &LoopHandle<'static, WinitLoopData>,
     socket: ListeningSocketSource,
     wayland_fd: std::os::fd::OwnedFd,
+    protocol_loop_fd: std::os::fd::OwnedFd,
     ipc_socket_path: &std::path::Path,
     winit_event_loop: winit::WinitEventLoop,
 ) -> Result<(), CompositorError> {
@@ -327,6 +365,18 @@ fn register_event_sources(
                 }
                 drain_xwayland_selection_sends(data);
                 data.backend.window().request_redraw();
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| CompositorError::EventLoop(err.to_string()))?;
+
+    // 2b. Dispatch nested protocol `calloop` (`ext-idle-notify-v1` timers & `wp-security-context-v1`
+    //     sandbox socket listeners) whenever its epoll fd becomes readable.
+    loop_handle
+        .insert_source(
+            Generic::new(protocol_loop_fd, Interest::READ, Mode::Level),
+            |_, _, data| {
+                data.state.dispatch_protocol_loop();
                 Ok(PostAction::Continue)
             },
         )
@@ -474,6 +524,13 @@ fn render_frame(data: &mut WinitLoopData) {
     };
 
     let presented = submit_winit_frame(data, damage);
+    if data.state.is_session_locked() {
+        let _ = data
+            .state
+            .protocols
+            .session_lock_runtime
+            .note_all_active_outputs_cleared(&data.state.core.topology);
+    }
     finish_winit_frame_callbacks_and_screencopy(data, presented);
 }
 
@@ -505,26 +562,75 @@ fn submit_winit_frame(
             .protocols
             .screencopy
             .record_all_outputs_damaged(&data.state.core.topology);
+        data.state
+            .protocols
+            .image_copy_capture
+            .record_all_outputs_damaged(&data.state.core.topology);
     }
     presented
 }
 
 fn finish_winit_frame_callbacks_and_screencopy(data: &mut WinitLoopData, presented: bool) {
+    let mut fulfilled = 0;
     if data.state.protocols.screencopy.has_actionable_pending() {
-        let fulfilled = screencopy::fulfill_all_pending_captures(
+        fulfilled += screencopy::fulfill_all_pending_captures(
             data.backend.renderer(),
             &mut data.state,
             &mut data.render_cache,
             &mut data.elements_buf,
         );
-        if fulfilled > 0 {
-            // Offscreen GLES readback binds a surfaceless EGL context; clear `surface_current`
-            // so the next `render_frame` never queries `EGL_BUFFER_AGE_EXT` while unbound.
-            data.surface_current = false;
-        }
+    }
+    if data
+        .state
+        .protocols
+        .image_copy_capture
+        .has_actionable_pending()
+    {
+        fulfilled += image_copy_capture::fulfill_all_pending_captures(
+            data.backend.renderer(),
+            &mut data.state,
+            &mut data.render_cache,
+            &mut data.elements_buf,
+        );
+    }
+    if fulfilled > 0 {
+        // Offscreen GLES readback binds a surfaceless EGL context; clear `surface_current`
+        // so the next `render_frame` never queries `EGL_BUFFER_AGE_EXT` while unbound.
+        data.surface_current = false;
     }
 
     let now = data.state.clock.now();
+    let now_dur = Duration::from(now);
+    let output_ids: Vec<gwm_core::OutputId> = data.state.desktop.outputs.keys().collect();
+    if presented {
+        data.presentation_seq = data.presentation_seq.saturating_add(1);
+        let seq = data.presentation_seq;
+        let flags = frame_pacing::presentation_flags(frame_pacing::PresentationOutcome {
+            vsync: false,
+            hw_clock: false,
+            hw_completion: false,
+            zero_copy: false,
+        });
+        for output_id in &output_ids {
+            let mut feedbacks =
+                frame_pacing::take_output_presentation_feedbacks(&data.state, *output_id);
+            if let Some(output) = data.state.desktop.outputs.get(*output_id) {
+                let refresh_mhz = data
+                    .state
+                    .core
+                    .topology
+                    .get(*output_id)
+                    .map_or(60_000, |rec| rec.spec.refresh_mhz);
+                let refresh = frame_pacing::presentation_refresh(refresh_mhz, false);
+                feedbacks.presented(output, now_dur, refresh, seq, flags);
+            }
+        }
+    }
+    let deadline = Timestamp::from(now);
+    for output_id in output_ids {
+        let _ = frame_pacing::signal_output_frame_barriers(&mut data.state, output_id, deadline);
+    }
+
     let frame_throttle = if presented {
         Some(Duration::ZERO)
     } else {

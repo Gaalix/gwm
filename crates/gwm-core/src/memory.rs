@@ -14,6 +14,22 @@ use crate::window::{WindowArena, WindowMode, WindowRecord};
 /// Pixel offset applied per overlapping floating instance of the same `app_id`.
 pub const FLOATING_CASCADE_OFFSET_PX: i32 = 24;
 
+/// Separator between `app_id` and `xdg-toplevel-tag-v1` tag in `window_memory.json` keys.
+pub const MEMORY_TAG_SEPARATOR: &str = "::";
+
+/// Builds the canonical `window_memory.json` lookup/storage key for `(app_id, tag)`.
+///
+/// Backwards-compatible: when `tag` is `None` or empty/whitespace-only, returns `app_id`
+/// verbatim; when a non-empty tag is present, returns `"{app_id}::{tag}"` so distinct roles
+/// within one application (e.g. main window vs `PiP` vs `DevTools`) never collide.
+#[must_use]
+pub fn format_memory_key(app_id: &str, tag: Option<&str>) -> String {
+    match tag.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tag) => format!("{app_id}{MEMORY_TAG_SEPARATOR}{tag}"),
+        None => app_id.to_owned(),
+    }
+}
+
 /// Default floating dimensions for dialogs without a client-provided preferred size.
 pub const DEFAULT_DIALOG_SIZE: LogicalSize = LogicalSize::new(560, 360);
 
@@ -132,6 +148,17 @@ impl WindowMemoryStore {
         })
     }
 
+    /// Looks up the remembered entry for `(app_id, tag)` using [`format_memory_key`].
+    ///
+    /// When `tag` is `None` or blank, matches the legacy plain `app_id` key. When `tag` is
+    /// present, matches only the tagged key (`"{app_id}::{tag}"`) so main windows, `PiP` popouts,
+    /// and `DevTools` never collide.
+    #[must_use]
+    pub fn get_for_window(&self, app_id: &str, tag: Option<&str>) -> Option<&WindowMemoryEntry> {
+        let key = format_memory_key(app_id, tag);
+        self.get(&key)
+    }
+
     /// Inserts or replaces the remembered entry for `app_id`.
     pub fn upsert(&mut self, app_id: impl Into<String>, entry: WindowMemoryEntry) {
         self.entries.insert(app_id.into(), entry);
@@ -162,6 +189,17 @@ impl WindowMemoryStore {
     /// Dialog windows, windows without an `app_id`, and fullscreen windows are ignored.
     /// Existing keys differing only in ASCII case are updated in place to avoid duplicate entries.
     pub fn record_window(&mut self, record: &WindowRecord, topology: &Topology) -> bool {
+        self.record_window_with_tag(record, None, topology)
+    }
+
+    /// Variant of [`Self::record_window`] incorporating an optional `xdg-toplevel-tag-v1` tag
+    /// into the persistence key via [`format_memory_key`].
+    pub fn record_window_with_tag(
+        &mut self,
+        record: &WindowRecord,
+        tag: Option<&str>,
+        topology: &Topology,
+    ) -> bool {
         if record.is_dialog {
             return false;
         }
@@ -183,14 +221,15 @@ impl WindowMemoryStore {
             floating,
         };
 
-        let storage_key = if self.entries.contains_key(app_id) {
-            app_id.to_owned()
+        let key = format_memory_key(app_id, tag);
+        let storage_key = if self.entries.contains_key(&key) {
+            key
         } else {
             self.entries
                 .keys()
-                .find(|key| key.eq_ignore_ascii_case(app_id))
+                .find(|existing| existing.eq_ignore_ascii_case(&key))
                 .cloned()
-                .unwrap_or_else(|| app_id.to_owned())
+                .unwrap_or(key)
         };
 
         if self.entries.get(&storage_key) == Some(&next) {
@@ -276,6 +315,28 @@ pub fn resolve_initial_placement(
     rules: &[WindowRule],
     split_gap_px: i32,
 ) -> Result<InitialPlacement, CoreError> {
+    resolve_initial_placement_with_tag(
+        request,
+        None,
+        topology,
+        windows,
+        memory,
+        rules,
+        split_gap_px,
+    )
+}
+
+/// Variant of [`resolve_initial_placement`] incorporating an optional `xdg-toplevel-tag-v1` tag
+/// when looking up `window_memory.json` entries (backwards-compatible when `tag` is `None`).
+pub fn resolve_initial_placement_with_tag(
+    request: &PlacementRequest<'_>,
+    tag: Option<&str>,
+    topology: &Topology,
+    windows: &WindowArena,
+    memory: &WindowMemoryStore,
+    rules: &[WindowRule],
+    split_gap_px: i32,
+) -> Result<InitialPlacement, CoreError> {
     let (active_id, active_rec) = resolve_active_output(topology, request.active_output)?;
 
     // Step 1: Dialogs always float centered over parent (or active output) and skip persistence.
@@ -290,7 +351,7 @@ pub fn resolve_initial_placement(
         ));
     }
 
-    let existing_memory = request.app_id.and_then(|id| memory.get(id));
+    let existing_memory = request.app_id.and_then(|id| memory.get_for_window(id, tag));
     let matching_rule = rules
         .iter()
         .find(|rule| rule.matches(request.app_id, request.title));
@@ -491,6 +552,7 @@ mod tests {
             floating_rect: LogicalRect::new(100, 100, 400, 300),
             is_dialog: true,
             minimized: false,
+            urgent: false,
         };
         assert!(!store.record_window(&dialog, &topo));
         assert!(store.is_empty());
@@ -504,6 +566,7 @@ mod tests {
             floating_rect: LogicalRect::new(100, 100, 800, 600),
             is_dialog: false,
             minimized: false,
+            urgent: false,
         };
         assert!(!store.record_window(&fullscreen, &topo));
         assert!(store.is_empty());
@@ -517,6 +580,7 @@ mod tests {
             floating_rect: LogicalRect::new(256, 144, 1280, 720),
             is_dialog: false,
             minimized: false,
+            urgent: false,
         };
         assert!(store.record_window(&snapped, &topo));
         // Recording identical state again reports unchanged (false) to avoid noisy writes.
@@ -530,6 +594,7 @@ mod tests {
             floating_rect: LogicalRect::new(2752, 316, 960, 524),
             is_dialog: false,
             minimized: false,
+            urgent: false,
         };
         assert!(store.record_window(&maximized, &topo));
         assert_eq!(store.len(), 2);
@@ -568,6 +633,7 @@ mod tests {
             floating_rect: parent_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         let rules = vec![WindowRule {
@@ -785,6 +851,7 @@ mod tests {
             floating_rect: p1.floating_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         // 2nd instance of same app_id cascades by (+24, +24).
@@ -802,6 +869,7 @@ mod tests {
             floating_rect: p2.floating_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         // 3rd instance cascades again by (+24, +24) (total +48, +48) clamped inside usable_bounds.
@@ -851,6 +919,7 @@ mod tests {
             floating_rect: corner_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
 
         let req = PlacementRequest {
@@ -875,6 +944,7 @@ mod tests {
             floating_rect: p2.floating_rect,
             is_dialog: false,
             minimized: false,
+            urgent: false,
         });
         let p3 = resolve_initial_placement(&req, &topo, &arena, &memory, &[], 1).unwrap();
         assert_eq!(p3.effective_rect, p2.effective_rect);
@@ -897,6 +967,7 @@ mod tests {
             floating_rect: LogicalRect::new(2660, 300, 900, 700),
             is_dialog: false,
             minimized: false,
+            urgent: false,
         };
         assert!(store.record_window(&slack_snapped, &topo));
         assert_eq!(store.len(), 1);
@@ -943,5 +1014,130 @@ mod tests {
         // Case-insensitive forget removes the entry cleanly.
         assert!(store.forget("SLACK").is_some());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn format_memory_key_handles_empty_and_tagged_keys() {
+        assert_eq!(format_memory_key("firefox", None), "firefox");
+        assert_eq!(format_memory_key("firefox", Some("")), "firefox");
+        assert_eq!(format_memory_key("firefox", Some("   ")), "firefox");
+        assert_eq!(format_memory_key("firefox", Some("pip")), "firefox::pip");
+        assert_eq!(
+            format_memory_key("firefox", Some(" devtools ")),
+            "firefox::devtools"
+        );
+    }
+
+    #[test]
+    fn toplevel_tag_separates_memory_keys_while_staying_backwards_compatible() {
+        let topo = Topology::hardware_default();
+        let (dp_id, _) = topo.output_by_role(MonitorRole::Primary).unwrap();
+        let (hdmi_id, _) = topo.output_by_role(MonitorRole::Secondary).unwrap();
+        let mut store = WindowMemoryStore::new();
+
+        // Main untagged Firefox window maximized on DP-1.
+        let main_rect = LogicalRect::new(100, 100, 1280, 720);
+        let main_win = WindowRecord {
+            app_id: Some(String::from("firefox")),
+            title: Some(String::from("Mozilla Firefox")),
+            output: dp_id,
+            mode: WindowMode::Maximized,
+            floating_rect: main_rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        };
+        assert!(store.record_window_with_tag(&main_win, None, &topo));
+
+        // Picture-in-Picture window with tag `"pip"` floating in corner of HDMI-A-1.
+        let pip_rect = LogicalRect::new(3800, 820, 480, 270);
+        let pip_win = WindowRecord {
+            app_id: Some(String::from("firefox")),
+            title: Some(String::from("Picture-in-Picture")),
+            output: hdmi_id,
+            mode: WindowMode::Floating(pip_rect),
+            floating_rect: pip_rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        };
+        assert!(store.record_window_with_tag(&pip_win, Some("pip"), &topo));
+
+        // DevTools window with tag `"devtools"` snapped right on DP-1.
+        let devtools_win = WindowRecord {
+            app_id: Some(String::from("firefox")),
+            title: Some(String::from("Developer Tools")),
+            output: dp_id,
+            mode: WindowMode::Snapped(SnapPreset::DevSplitRight),
+            floating_rect: main_rect,
+            is_dialog: false,
+            minimized: false,
+            urgent: false,
+        };
+        assert!(store.record_window_with_tag(&devtools_win, Some("devtools"), &topo));
+        assert_eq!(store.len(), 3);
+
+        // Verify JSON persistence preserves legacy key + tagged keys side by side.
+        let json = store.to_json_pretty().unwrap();
+        let reparsed = WindowMemoryStore::from_json_str(&json).unwrap();
+        assert_eq!(
+            reparsed.get("firefox").unwrap().mode,
+            PersistedMode::Maximized
+        );
+        assert_eq!(
+            reparsed.get_for_window("firefox", None).unwrap().mode,
+            PersistedMode::Maximized
+        );
+        assert_eq!(
+            reparsed
+                .get_for_window("firefox", Some("pip"))
+                .unwrap()
+                .mode,
+            PersistedMode::Floating
+        );
+        assert_eq!(
+            reparsed
+                .get_for_window("firefox", Some("devtools"))
+                .unwrap()
+                .mode,
+            PersistedMode::Snapped(SnapPreset::DevSplitRight)
+        );
+        // Unseen tag does NOT collide with the untagged main window entry.
+        assert!(
+            reparsed
+                .get_for_window("firefox", Some("library"))
+                .is_none()
+        );
+
+        // Placement resolution restores each tagged role independently.
+        let arena = WindowArena::new();
+        let req = PlacementRequest {
+            app_id: Some("firefox"),
+            title: None,
+            is_dialog: false,
+            preferred_size: None,
+            parent_window: None,
+            active_output: dp_id,
+        };
+        let resolve = |tag: Option<&str>| {
+            resolve_initial_placement_with_tag(&req, tag, &topo, &arena, &reparsed, &[], 1).unwrap()
+        };
+        let main_place = resolve(None);
+        assert_eq!(main_place.source, PlacementSource::Memory);
+        assert_eq!(main_place.output, dp_id);
+        assert_eq!(main_place.mode, WindowMode::Maximized);
+
+        let pip_place = resolve(Some("pip"));
+        assert_eq!(pip_place.source, PlacementSource::Memory);
+        assert_eq!(pip_place.output, hdmi_id);
+        assert_eq!(pip_place.mode, WindowMode::Floating(pip_rect));
+
+        let devtools_place = resolve(Some("devtools"));
+        assert_eq!(devtools_place.source, PlacementSource::Memory);
+        assert_eq!(devtools_place.output, dp_id);
+        assert_eq!(
+            devtools_place.mode,
+            WindowMode::Snapped(SnapPreset::DevSplitRight)
+        );
     }
 }

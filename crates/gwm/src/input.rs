@@ -6,22 +6,34 @@ use gwm_core::{
     OutputId, OutputPresence, SsdButton, SsdHit, Topology, WindowId,
 };
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+    TabletToolTipEvent, TabletToolTipState, TouchEvent,
 };
 use smithay::desktop::{PopupUngrabStrategy, find_popup_root_surface};
 use smithay::input::keyboard::{FilterResult, Keysym, KeysymHandle, keysyms, xkb};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GestureHoldBeginEvent,
+    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+    GesturePinchUpdateEvent as PointerGesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent as PointerGestureSwipeUpdateEvent, MotionEvent,
+    RelativeMotionEvent,
+};
+use smithay::input::touch::{
+    DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, UpEvent as TouchUpEvent,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::compositor::get_parent;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait, TabletToolHandle};
 use tracing::debug;
 
 use crate::protocols::layer_shell;
 use crate::protocols::pointer_constraints::{self, ConstrainedMotion};
+use crate::protocols::{KeyboardFocusTarget, security, session_lock, xwayland_grab};
 use crate::state::{
     CompositorState, from_smithay_point, round_to_i32, to_smithay_point, to_smithay_size,
 };
@@ -29,6 +41,8 @@ use crate::window_ops;
 
 /// Linux input event code for the primary (left) mouse button (`BTN_LEFT`).
 const BTN_LEFT: u32 = 0x110;
+/// Linux input event code for the secondary (right) mouse button (`BTN_RIGHT`).
+const BTN_RIGHT: u32 = 0x111;
 /// Maximum interval between two SSD titlebar left-clicks to trigger double-click maximize (ms).
 const TITLEBAR_DOUBLE_CLICK_MS: u32 = 350;
 
@@ -187,6 +201,24 @@ const fn is_modifier_keysym(keysym: Keysym) -> bool {
     )
 }
 
+#[must_use]
+fn resolve_vt_switch_keysym(modified: Keysym, raw_syms: &[Keysym]) -> Option<i32> {
+    if let Some(vt) = crate::backend::udev::vt_number_for_keysym(modified.raw()) {
+        return Some(vt);
+    }
+    raw_syms
+        .iter()
+        .find_map(|raw_sym| crate::backend::udev::vt_number_for_keysym(raw_sym.raw()))
+}
+
+#[must_use]
+const fn should_forward_key_for_xwayland_grab(
+    xwayland_grab_active: bool,
+    vt_switch: Option<i32>,
+) -> bool {
+    xwayland_grab_active && vt_switch.is_none()
+}
+
 /// Dispatches any Smithay [`InputEvent`] into [`CompositorState`] with an optional
 /// physical-to-logical render scale for nested backends (`winit`).
 pub(crate) fn process_input_event_with_scale<B: InputBackend>(
@@ -215,8 +247,143 @@ pub(crate) fn process_input_event_with_scale<B: InputBackend>(
             state.record_user_input();
             handle_pointer_axis::<B>(state, &event);
         }
-        _ => {}
+        InputEvent::GestureSwipeBegin { event } => {
+            state.record_user_input();
+            handle_gesture_swipe_begin::<B>(state, &event);
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            state.record_user_input();
+            handle_gesture_swipe_update::<B>(state, &event);
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            state.record_user_input();
+            handle_gesture_swipe_end::<B>(state, &event);
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            state.record_user_input();
+            handle_gesture_pinch_begin::<B>(state, &event);
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            state.record_user_input();
+            handle_gesture_pinch_update::<B>(state, &event);
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            state.record_user_input();
+            handle_gesture_pinch_end::<B>(state, &event);
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            state.record_user_input();
+            handle_gesture_hold_begin::<B>(state, &event);
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            state.record_user_input();
+            handle_gesture_hold_end::<B>(state, &event);
+        }
+        InputEvent::TouchDown { event } => {
+            state.record_user_input();
+            handle_touch_down::<B>(state, &event, physical_to_logical_scale);
+        }
+        InputEvent::TouchMotion { event } => {
+            state.record_user_input();
+            handle_touch_motion::<B>(state, &event, physical_to_logical_scale);
+        }
+        InputEvent::TouchUp { event } => {
+            state.record_user_input();
+            handle_touch_up::<B>(state, &event);
+        }
+        InputEvent::TouchCancel { .. } => {
+            state.record_user_input();
+            handle_touch_cancel(state);
+        }
+        InputEvent::TouchFrame { .. } => {
+            handle_touch_frame(state);
+        }
+        InputEvent::TabletToolAxis { event } => {
+            state.record_user_input();
+            handle_tablet_tool_axis::<B>(state, &event, physical_to_logical_scale);
+        }
+        InputEvent::TabletToolProximity { event } => {
+            state.record_user_input();
+            handle_tablet_tool_proximity::<B>(state, &event, physical_to_logical_scale);
+        }
+        InputEvent::TabletToolTip { event } => {
+            state.record_user_input();
+            handle_tablet_tool_tip::<B>(state, &event, physical_to_logical_scale);
+        }
+        InputEvent::TabletToolButton { event } => {
+            state.record_user_input();
+            handle_tablet_tool_button::<B>(state, &event);
+        }
+        InputEvent::DeviceAdded { .. }
+        | InputEvent::DeviceRemoved { .. }
+        | InputEvent::SwitchToggle { .. }
+        | InputEvent::Special(_) => {}
     }
+}
+
+fn filter_pressed_key(
+    comp_state: &CompositorState,
+    modifiers: &smithay::input::keyboard::ModifiersState,
+    handle: &KeysymHandle<'_>,
+    xwayland_keyboard_grab_active: bool,
+    shortcuts_inhibited: bool,
+) -> FilterResult<KeyboardAction> {
+    let modified = handle.modified_sym();
+    // Highest priority: hardcoded VT switching ahead of session lock, XWayland keyboard grabs,
+    // shortcut inhibitors, exclusive layers, switcher, popup grabs, and user config bindings so
+    // a broken config, locker, or grab can never trap the user on TTY3.
+    let vt_switch = resolve_vt_switch_keysym(modified, &handle.raw_syms());
+    if let Some(vt) = vt_switch {
+        return FilterResult::Intercept(KeyboardAction::SwitchVt(vt));
+    }
+
+    let flags = ModifierFlags::NONE
+        .with_super(modifiers.logo)
+        .with_shift(modifiers.shift)
+        .with_alt(modifiers.alt)
+        .with_ctrl(modifiers.ctrl);
+
+    // While locked (`ext-session-lock-v1`), suppress all normal compositor keybindings
+    // (allowing only explicit safe hardware controls such as DPMS toggle) and route keys
+    // straight to the active lock surface.
+    if comp_state.is_session_locked() {
+        if let Some(action) = match_config_keybinding(comp_state, flags, handle)
+            && session_lock::is_key_action_allowed_while_locked(&action)
+        {
+            return FilterResult::Intercept(KeyboardAction::Compositor(action));
+        }
+        return FilterResult::Forward;
+    }
+
+    // Active `zwp_xwayland_keyboard_grab_v1` or `zwp_keyboard_shortcuts_inhibit_v1` on the
+    // focused surface forwards all non-VT keys straight to the client without intercepting
+    // compositor keybindings.
+    if should_forward_key_for_xwayland_grab(xwayland_keyboard_grab_active, vt_switch)
+        || shortcuts_inhibited
+    {
+        return FilterResult::Forward;
+    }
+
+    // Hold-Alt window switcher owns navigation, close, cancel, and commit keys while open.
+    if comp_state.core.switcher.is_active() {
+        return intercept_active_switcher_key(comp_state, modifiers, modified, handle);
+    }
+
+    if modified.raw() == keysyms::KEY_Escape
+        && (comp_state
+            .active_popup_grab
+            .as_ref()
+            .is_some_and(|grab| !grab.has_ended())
+            || (comp_state.layer_focus.is_none() && layer_shell::has_open_layer_popups(comp_state)))
+    {
+        return FilterResult::Intercept(KeyboardAction::DismissPopupGrab);
+    }
+
+    if let Some(action) = match_config_keybinding(comp_state, flags, handle) {
+        return FilterResult::Intercept(KeyboardAction::Compositor(action));
+    }
+
+    FilterResult::Forward
 }
 
 fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::KeyboardKeyEvent) {
@@ -224,6 +391,10 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
     let time = Event::time_msec(event);
     let keycode = event.key_code();
     let key_state = event.state();
+
+    if key_state == KeyState::Pressed {
+        state.record_input_serial(serial);
+    }
 
     if state
         .active_popup_grab
@@ -233,9 +404,23 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
         state.active_popup_grab = None;
     }
 
+    let session_locked = state.is_session_locked();
+    if session_locked {
+        session_lock::ensure_lock_keyboard_focus(state, serial);
+    }
+
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
+
+    // Query keyboard focus & grabs BEFORE entering `keyboard.input(...)` because Smithay holds
+    // the internal keyboard mutex while running the filter closure.
+    let xwayland_keyboard_grab_active =
+        !session_locked && xwayland_grab::is_active_keyboard_grab(state, &keyboard);
+    let shortcuts_inhibited = !session_locked
+        && keyboard.current_focus().as_ref().is_some_and(|target| {
+            security::is_surface_shortcuts_inhibited(&state.seat, target.wl_surface_ref())
+        });
 
     let mut commit_switcher_on_release = false;
     let action = keyboard.input::<KeyboardAction, _>(
@@ -246,55 +431,23 @@ fn handle_keyboard<B: InputBackend>(state: &mut CompositorState, event: &B::Keyb
         time,
         |comp_state, modifiers, handle| {
             comp_state.modifiers = *modifiers;
-            let switcher_active = comp_state.core.switcher.is_active();
-
             if key_state != KeyState::Pressed {
-                if should_commit_switcher_on_key_event(switcher_active, key_state, modifiers.alt) {
+                if should_commit_switcher_on_key_event(
+                    comp_state.core.switcher.is_active(),
+                    key_state,
+                    modifiers.alt,
+                ) {
                     commit_switcher_on_release = true;
                 }
                 return FilterResult::Forward;
             }
-
-            let modified = handle.modified_sym();
-            // Highest priority: hardcoded VT switching ahead of exclusive layers, switcher,
-            // popup grabs, and user config bindings so a broken config or grab can never trap
-            // the user on TTY3.
-            if let Some(vt) = crate::backend::udev::vt_number_for_keysym(modified.raw()) {
-                return FilterResult::Intercept(KeyboardAction::SwitchVt(vt));
-            }
-            for raw_sym in handle.raw_syms() {
-                if let Some(vt) = crate::backend::udev::vt_number_for_keysym(raw_sym.raw()) {
-                    return FilterResult::Intercept(KeyboardAction::SwitchVt(vt));
-                }
-            }
-
-            // Hold-Alt window switcher owns navigation, close, cancel, and commit keys while open.
-            if switcher_active {
-                return intercept_active_switcher_key(comp_state, modifiers, modified, &handle);
-            }
-
-            if modified.raw() == keysyms::KEY_Escape
-                && (comp_state
-                    .active_popup_grab
-                    .as_ref()
-                    .is_some_and(|grab| !grab.has_ended())
-                    || (comp_state.layer_focus.is_none()
-                        && layer_shell::has_open_layer_popups(comp_state)))
-            {
-                return FilterResult::Intercept(KeyboardAction::DismissPopupGrab);
-            }
-
-            let flags = ModifierFlags::NONE
-                .with_super(modifiers.logo)
-                .with_shift(modifiers.shift)
-                .with_alt(modifiers.alt)
-                .with_ctrl(modifiers.ctrl);
-
-            if let Some(action) = match_config_keybinding(comp_state, flags, &handle) {
-                return FilterResult::Intercept(KeyboardAction::Compositor(action));
-            }
-
-            FilterResult::Forward
+            filter_pressed_key(
+                comp_state,
+                modifiers,
+                &handle,
+                xwayland_keyboard_grab_active,
+                shortcuts_inhibited,
+            )
         },
     );
 
@@ -387,7 +540,7 @@ fn dismiss_active_popup_grab(state: &mut CompositorState, serial: Serial, time: 
                     keyboard.set_focus(state, None, serial);
                 }
             } else {
-                keyboard.set_focus(state, root_surface, serial);
+                keyboard.set_focus(state, root_surface.map(KeyboardFocusTarget::Wayland), serial);
             }
         }
         state.mark_all_outputs_dirty();
@@ -723,6 +876,10 @@ fn surface_under_pointer_z_order(
     state: &CompositorState,
     point: LogicalPoint,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
+    if state.is_session_locked() {
+        return session_lock::lock_surface_under(state, point)
+            .map(|(surface, origin, _)| (surface, origin));
+    }
     if let Some((surface, origin, _)) =
         layer_shell::surface_under_layers(state, point, &FOREGROUND_LAYERS)
     {
@@ -772,16 +929,33 @@ fn dispatch_mapped_pointer_motion(
     if let Some((from_id, to_id)) = crossed_seam {
         // Immediately dirty both the exited and entered outputs so the old output clears its
         // cursor and the new output draws the post-seam-warp coordinates on the very same tick.
+        state.transition_dnd_icon_output(from_id, to_id);
         state.mark_output_dirty(from_id);
         state.mark_output_dirty(to_id);
         debug!(?from_id, ?to_id, pos = ?position, "cursor crossed monitor seam");
     }
 
-    // Active window move grabs suppress surface focus while receiving the already-mapped
-    // compositor pointer coordinate so nested absolute motion is never double-mapped.
-    let (under, compositor_cursor) = if state.grab_owns_cursor_mapping {
+    // While locked (`ext-session-lock-v1`), route pointer focus strictly to the active lock
+    // surface under the cursor (never exposing desktop windows, SSD titlebars, or layers).
+    let (under, compositor_cursor) = if state.is_session_locked() {
+        state.set_hovered_ssd_button(None);
+        if let Some((surface, origin, _)) = session_lock::lock_surface_under(state, position) {
+            (Some((surface, origin)), None)
+        } else {
+            (None, Some(CursorIcon::Default))
+        }
+    } else if state.grab_owns_cursor_mapping {
         state.set_hovered_ssd_button(None);
         (None, None)
+    } else if state.dnd_grab_active {
+        // During a client DnD grab, keep hit-testing foreground layers and windows so Smithay's
+        // `DnDGrab` delivers `wl_data_device::enter/motion/leave`, but do not highlight SSD
+        // buttons or clobber the client's DnD cursor shape when crossing empty space/titlebars.
+        state.set_hovered_ssd_button(None);
+        let under = layer_shell::surface_under_layers(state, position, &FOREGROUND_LAYERS)
+            .map(|(surface, origin, _)| (surface, origin))
+            .or_else(|| surface_under_pointer_z_order(state, position));
+        (under, None)
     } else if let Some((surface, origin, _)) =
         layer_shell::surface_under_layers(state, position, &FOREGROUND_LAYERS)
     {
@@ -796,6 +970,13 @@ fn dispatch_mapped_pointer_motion(
             SsdHit::Titlebar => {
                 state.set_hovered_ssd_button(None);
                 (None, Some(CursorIcon::Default))
+            }
+            SsdHit::Resize(edge) => {
+                state.set_hovered_ssd_button(None);
+                (
+                    None,
+                    Some(window_ops::ResizeEdges::from(edge).cursor_icon()),
+                )
             }
             SsdHit::Client | SsdHit::None => {
                 state.set_hovered_ssd_button(None);
@@ -872,7 +1053,11 @@ fn maybe_dismiss_popup_on_press(
     if let Some(grab) = state.active_popup_grab.as_ref()
         && !grab.has_ended()
     {
-        let grab_root = grab.keyboard_grab_start_data().focus.as_ref();
+        let grab_root = grab
+            .keyboard_grab_start_data()
+            .focus
+            .as_ref()
+            .map(KeyboardFocusTarget::wl_surface_ref);
         let target = if clicked_popup_root.is_some() && clicked_popup_root.as_ref() == grab_root {
             PopupClickTarget::InsidePopup
         } else {
@@ -905,6 +1090,14 @@ fn maybe_dismiss_popup_on_press(
     false
 }
 
+/// Re-evaluates pointer focus at the current cursor location after unlocking the session so the
+/// underlying desktop surface immediately receives `wl_pointer::enter`.
+pub(crate) fn refresh_pointer_focus_after_unlock(state: &mut CompositorState) {
+    let time = state.clock.now().as_millis();
+    let pos = state.pointer_location;
+    dispatch_mapped_pointer_motion(state, pos, None, None, time);
+}
+
 fn handle_pointer_button<B: InputBackend>(
     state: &mut CompositorState,
     event: &B::PointerButtonEvent,
@@ -914,9 +1107,38 @@ fn handle_pointer_button<B: InputBackend>(
     let button_state = event.state();
     let time = Event::time_msec(event);
 
+    if button_state == ButtonState::Pressed {
+        state.record_input_serial(serial);
+        if !state.pressed_pointer_buttons.contains(&button) {
+            state.pressed_pointer_buttons.push(button);
+        }
+    } else {
+        state.pressed_pointer_buttons.retain(|b| *b != button);
+    }
+
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
+
+    if state.is_session_locked() {
+        if button_state == ButtonState::Pressed
+            && let Some((_, _, output_id)) =
+                session_lock::lock_surface_under(state, state.pointer_location)
+        {
+            session_lock::focus_lock_surface_for_output(state, output_id, serial);
+        }
+        pointer.button(
+            state,
+            &ButtonEvent {
+                button,
+                state: button_state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(state);
+        return;
+    }
 
     let was_grabbed = pointer.is_grabbed();
 
@@ -926,35 +1148,11 @@ fn handle_pointer_button<B: InputBackend>(
         return;
     }
 
-    if button_state == ButtonState::Pressed && !was_grabbed {
-        let pos = state.pointer_location;
-
-        if let Some((_, _, layer_surface)) =
-            layer_shell::surface_under_layers(state, pos, &FOREGROUND_LAYERS)
-        {
-            state.last_titlebar_click = None;
-            apply_layer_click_focus(state, &layer_surface, serial);
-        } else if let Some((window_id, hit)) = state.ssd_hit_under(pos)
-            && matches!(hit, SsdHit::Button(_) | SsdHit::Titlebar)
-        {
-            handle_ssd_titlebar_press(state, window_id, hit, button, serial, time);
-            return;
-        } else if let Some((window_id, _)) = state.window_under(pos) {
-            state.last_titlebar_click = None;
-            state.raise_and_focus_window(window_id, serial);
-
-            if state.modifiers.logo && button == BTN_LEFT {
-                window_ops::begin_compositor_move(state, window_id, button, serial);
-                return;
-            }
-        } else if let Some((_, _, layer_surface)) =
-            layer_shell::surface_under_layers(state, pos, &BACKGROUND_LAYERS)
-        {
-            state.last_titlebar_click = None;
-            apply_layer_click_focus(state, &layer_surface, serial);
-        } else {
-            state.last_titlebar_click = None;
-        }
+    if button_state == ButtonState::Pressed
+        && !was_grabbed
+        && handle_ungrabbed_pointer_press(state, button, serial, time)
+    {
+        return;
     }
 
     pointer.button(
@@ -1000,6 +1198,76 @@ fn handle_pointer_button<B: InputBackend>(
     }
 }
 
+/// Processes an ungrabbed pointer button press against layers, compositor Super+click grabs,
+/// SSD chrome (buttons, titlebar, resize edges), and managed windows.
+///
+/// Returns `true` when the press was consumed by the compositor (interactive move/resize grab,
+/// SSD button/menu action, or modal dialog focus redirection) and must not be forwarded.
+fn handle_ungrabbed_pointer_press(
+    state: &mut CompositorState,
+    button: u32,
+    serial: Serial,
+    time: u32,
+) -> bool {
+    let pos = state.pointer_location;
+
+    if let Some((_, _, layer_surface)) =
+        layer_shell::surface_under_layers(state, pos, &FOREGROUND_LAYERS)
+    {
+        state.last_titlebar_click = None;
+        apply_layer_click_focus(state, &layer_surface, serial);
+        return false;
+    }
+
+    if state.modifiers.logo
+        && (button == BTN_LEFT || button == BTN_RIGHT)
+        && let Some(window_id) = state
+            .ssd_hit_under(pos)
+            .map(|(id, _)| id)
+            .or_else(|| state.window_under(pos).map(|(id, _)| id))
+    {
+        state.last_titlebar_click = None;
+        state.raise_and_focus_window(window_id, serial);
+        if state.active_modal_for(window_id).is_some() {
+            return true;
+        }
+        if button == BTN_LEFT {
+            window_ops::begin_compositor_move(state, window_id, button, serial);
+            return true;
+        }
+        return window_ops::begin_compositor_quadrant_resize(state, window_id, button, serial);
+    }
+
+    if let Some((window_id, hit)) = state.ssd_hit_under(pos)
+        && matches!(
+            hit,
+            SsdHit::Button(_) | SsdHit::Titlebar | SsdHit::Resize(_)
+        )
+    {
+        if state.active_modal_for(window_id).is_some() {
+            state.last_titlebar_click = None;
+            state.raise_and_focus_window(window_id, serial);
+            return true;
+        }
+        handle_ssd_titlebar_press(state, window_id, hit, button, serial, time);
+        return true;
+    }
+
+    if let Some((window_id, _)) = state.window_under(pos) {
+        state.last_titlebar_click = None;
+        state.raise_and_focus_window(window_id, serial);
+        return state.active_modal_for(window_id).is_some();
+    }
+
+    state.last_titlebar_click = None;
+    if let Some((_, _, layer_surface)) =
+        layer_shell::surface_under_layers(state, pos, &BACKGROUND_LAYERS)
+    {
+        apply_layer_click_focus(state, &layer_surface, serial);
+    }
+    false
+}
+
 fn handle_ssd_titlebar_press(
     state: &mut CompositorState,
     window_id: WindowId,
@@ -1008,6 +1276,13 @@ fn handle_ssd_titlebar_press(
     serial: Serial,
     time: u32,
 ) {
+    if button == BTN_RIGHT && matches!(hit, SsdHit::Titlebar) {
+        state.last_titlebar_click = None;
+        state.raise_and_focus_window(window_id, serial);
+        state.request_window_menu(window_id, state.pointer_location);
+        return;
+    }
+
     if button != BTN_LEFT {
         state.last_titlebar_click = None;
         state.raise_and_focus_window(window_id, serial);
@@ -1037,6 +1312,17 @@ fn handle_ssd_titlebar_press(
                 state.last_titlebar_click = Some((window_id, time));
                 window_ops::begin_compositor_move(state, window_id, button, serial);
             }
+        }
+        SsdHit::Resize(edge) => {
+            state.last_titlebar_click = None;
+            state.raise_and_focus_window(window_id, serial);
+            window_ops::begin_compositor_resize(
+                state,
+                window_id,
+                button,
+                serial,
+                window_ops::ResizeEdges::from(edge),
+            );
         }
         SsdHit::Client | SsdHit::None => {}
     }
@@ -1097,6 +1383,387 @@ fn handle_pointer_axis<B: InputBackend>(state: &mut CompositorState, event: &B::
 
     pointer.axis(state, frame);
     pointer.frame(state);
+}
+
+fn map_absolute_event_position<B, E>(
+    state: &CompositorState,
+    event: &E,
+    physical_to_logical_scale: Option<f64>,
+) -> LogicalPoint
+where
+    B: InputBackend,
+    E: AbsolutePositionEvent<B>,
+{
+    let raw = match physical_to_logical_scale {
+        Some(scale) if scale.is_finite() && scale > 0.0 => {
+            LogicalPoint::new(event.x() / scale, event.y() / scale)
+        }
+        _ => {
+            let total_size = to_smithay_size(state.core.topology.total_bounding_size());
+            from_smithay_point(event.position_transformed(total_size))
+        }
+    };
+    map_absolute_pointer(&state.core.topology, state.pointer_location, raw)
+}
+
+fn focus_target_at_point(state: &mut CompositorState, pos: LogicalPoint, serial: Serial) {
+    if state.is_session_locked() {
+        if let Some((_, _, output_id)) = session_lock::lock_surface_under(state, pos) {
+            session_lock::focus_lock_surface_for_output(state, output_id, serial);
+        }
+        return;
+    }
+    if let Some((_, _, layer_surface)) =
+        layer_shell::surface_under_layers(state, pos, &FOREGROUND_LAYERS)
+    {
+        apply_layer_click_focus(state, &layer_surface, serial);
+    } else if let Some((window_id, _)) = state.window_under(pos) {
+        state.raise_and_focus_window(window_id, serial);
+    } else if let Some((_, _, layer_surface)) =
+        layer_shell::surface_under_layers(state, pos, &BACKGROUND_LAYERS)
+    {
+        apply_layer_click_focus(state, &layer_surface, serial);
+    }
+}
+
+fn handle_gesture_swipe_begin<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GestureSwipeBeginEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_swipe_begin(
+        state,
+        &GestureSwipeBeginEvent {
+            serial,
+            time: Event::time_msec(event),
+            fingers: event.fingers(),
+        },
+    );
+}
+
+fn handle_gesture_swipe_update<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GestureSwipeUpdateEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    pointer.gesture_swipe_update(
+        state,
+        &PointerGestureSwipeUpdateEvent {
+            time: Event::time_msec(event),
+            delta: event.delta(),
+        },
+    );
+}
+
+fn handle_gesture_swipe_end<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GestureSwipeEndEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_swipe_end(
+        state,
+        &GestureSwipeEndEvent {
+            serial,
+            time: Event::time_msec(event),
+            cancelled: event.cancelled(),
+        },
+    );
+}
+
+fn handle_gesture_pinch_begin<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GesturePinchBeginEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_pinch_begin(
+        state,
+        &GesturePinchBeginEvent {
+            serial,
+            time: Event::time_msec(event),
+            fingers: event.fingers(),
+        },
+    );
+}
+
+fn handle_gesture_pinch_update<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GesturePinchUpdateEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    pointer.gesture_pinch_update(
+        state,
+        &PointerGesturePinchUpdateEvent {
+            time: Event::time_msec(event),
+            delta: event.delta(),
+            scale: event.scale(),
+            rotation: event.rotation(),
+        },
+    );
+}
+
+fn handle_gesture_pinch_end<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GesturePinchEndEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_pinch_end(
+        state,
+        &GesturePinchEndEvent {
+            serial,
+            time: Event::time_msec(event),
+            cancelled: event.cancelled(),
+        },
+    );
+}
+
+fn handle_gesture_hold_begin<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GestureHoldBeginEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_hold_begin(
+        state,
+        &GestureHoldBeginEvent {
+            serial,
+            time: Event::time_msec(event),
+            fingers: event.fingers(),
+        },
+    );
+}
+
+fn handle_gesture_hold_end<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::GestureHoldEndEvent,
+) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    pointer.gesture_hold_end(
+        state,
+        &GestureHoldEndEvent {
+            serial,
+            time: Event::time_msec(event),
+            cancelled: event.cancelled(),
+        },
+    );
+}
+
+fn handle_touch_down<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TouchDownEvent,
+    physical_to_logical_scale: Option<f64>,
+) {
+    let Some(touch) = state.seat.get_touch() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    let time = Event::time_msec(event);
+    let pos = map_absolute_event_position::<B, _>(state, event, physical_to_logical_scale);
+    focus_target_at_point(state, pos, serial);
+    let under = surface_under_pointer_z_order(state, pos);
+    touch.down(
+        state,
+        under,
+        &TouchDownEvent {
+            slot: event.slot(),
+            location: to_smithay_point(pos),
+            serial,
+            time,
+        },
+    );
+}
+
+fn handle_touch_motion<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TouchMotionEvent,
+    physical_to_logical_scale: Option<f64>,
+) {
+    let Some(touch) = state.seat.get_touch() else {
+        return;
+    };
+    let time = Event::time_msec(event);
+    let pos = map_absolute_event_position::<B, _>(state, event, physical_to_logical_scale);
+    let under = surface_under_pointer_z_order(state, pos);
+    touch.motion(
+        state,
+        under,
+        &TouchMotionEvent {
+            slot: event.slot(),
+            location: to_smithay_point(pos),
+            time,
+        },
+    );
+}
+
+fn handle_touch_up<B: InputBackend>(state: &mut CompositorState, event: &B::TouchUpEvent) {
+    let Some(touch) = state.seat.get_touch() else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    touch.up(
+        state,
+        &TouchUpEvent {
+            slot: event.slot(),
+            serial,
+            time: Event::time_msec(event),
+        },
+    );
+}
+
+fn handle_touch_cancel(state: &mut CompositorState) {
+    let Some(touch) = state.seat.get_touch() else {
+        return;
+    };
+    touch.cancel(state);
+}
+
+fn handle_touch_frame(state: &mut CompositorState) {
+    let Some(touch) = state.seat.get_touch() else {
+        return;
+    };
+    touch.frame(state);
+}
+
+fn apply_tablet_tool_axes<B: InputBackend, E: TabletToolEvent<B>>(
+    tool: &TabletToolHandle,
+    event: &E,
+) {
+    if event.pressure_has_changed() {
+        tool.pressure(event.pressure());
+    }
+    if event.distance_has_changed() {
+        tool.distance(event.distance());
+    }
+    if event.tilt_has_changed() {
+        tool.tilt(event.tilt());
+    }
+    if event.slider_has_changed() {
+        tool.slider_position(event.slider_position());
+    }
+    if event.rotation_has_changed() {
+        tool.rotation(event.rotation());
+    }
+    if event.wheel_has_changed() {
+        tool.wheel(event.wheel_delta(), event.wheel_delta_discrete());
+    }
+}
+
+fn handle_tablet_tool_proximity<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TabletToolProximityEvent,
+    physical_to_logical_scale: Option<f64>,
+) {
+    let tablet_seat = state.seat.tablet_seat();
+    let display_handle = state.display_handle.clone();
+    let tablet_desc = TabletDescriptor::from(&event.device());
+    let tablet = tablet_seat.add_tablet::<CompositorState>(&display_handle, &tablet_desc);
+    let tool = tablet_seat.add_tool::<CompositorState>(state, &display_handle, &event.tool());
+
+    let time = Event::time_msec(event);
+    let pos = map_absolute_event_position::<B, _>(state, event, physical_to_logical_scale);
+    state.pointer_location = pos;
+
+    match event.state() {
+        ProximityState::In => {
+            apply_tablet_tool_axes::<B, _>(&tool, event);
+            if let Some(under) = surface_under_pointer_z_order(state, pos) {
+                let serial = SERIAL_COUNTER.next_serial();
+                tool.proximity_in(to_smithay_point(pos), under, &tablet, serial, time);
+            }
+        }
+        ProximityState::Out => {
+            tool.proximity_out(time);
+        }
+    }
+}
+
+fn handle_tablet_tool_axis<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TabletToolAxisEvent,
+    physical_to_logical_scale: Option<f64>,
+) {
+    let tablet_seat = state.seat.tablet_seat();
+    let display_handle = state.display_handle.clone();
+    let tablet_desc = TabletDescriptor::from(&event.device());
+    let tablet = tablet_seat.add_tablet::<CompositorState>(&display_handle, &tablet_desc);
+    let tool = tablet_seat.add_tool::<CompositorState>(state, &display_handle, &event.tool());
+
+    let serial = SERIAL_COUNTER.next_serial();
+    let time = Event::time_msec(event);
+    let pos = map_absolute_event_position::<B, _>(state, event, physical_to_logical_scale);
+    state.pointer_location = pos;
+    let under = surface_under_pointer_z_order(state, pos);
+
+    apply_tablet_tool_axes::<B, _>(&tool, event);
+    tool.motion(to_smithay_point(pos), under, &tablet, serial, time);
+}
+
+fn handle_tablet_tool_tip<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TabletToolTipEvent,
+    physical_to_logical_scale: Option<f64>,
+) {
+    let tablet_seat = state.seat.tablet_seat();
+    let display_handle = state.display_handle.clone();
+    let tablet_desc = TabletDescriptor::from(&event.device());
+    let tablet = tablet_seat.add_tablet::<CompositorState>(&display_handle, &tablet_desc);
+    let tool = tablet_seat.add_tool::<CompositorState>(state, &display_handle, &event.tool());
+
+    let serial = SERIAL_COUNTER.next_serial();
+    let time = Event::time_msec(event);
+    let pos = map_absolute_event_position::<B, _>(state, event, physical_to_logical_scale);
+    state.pointer_location = pos;
+
+    apply_tablet_tool_axes::<B, _>(&tool, event);
+    match event.tip_state() {
+        TabletToolTipState::Down => {
+            focus_target_at_point(state, pos, serial);
+            let under = surface_under_pointer_z_order(state, pos);
+            tool.motion(to_smithay_point(pos), under, &tablet, serial, time);
+            tool.tip_down(serial, time);
+        }
+        TabletToolTipState::Up => {
+            let under = surface_under_pointer_z_order(state, pos);
+            tool.motion(to_smithay_point(pos), under, &tablet, serial, time);
+            tool.tip_up(time);
+        }
+    }
+}
+
+fn handle_tablet_tool_button<B: InputBackend>(
+    state: &mut CompositorState,
+    event: &B::TabletToolButtonEvent,
+) {
+    let tablet_seat = state.seat.tablet_seat();
+    let display_handle = state.display_handle.clone();
+    let tool = tablet_seat.add_tool::<CompositorState>(state, &display_handle, &event.tool());
+    let serial = SERIAL_COUNTER.next_serial();
+    tool.button(
+        event.button(),
+        event.button_state(),
+        serial,
+        Event::time_msec(event),
+    );
 }
 
 #[cfg(test)]
@@ -1404,5 +2071,39 @@ mod tests {
             ButtonState::Released,
             PopupClickTarget::InsidePopup
         ));
+    }
+
+    #[test]
+    fn xwayland_keyboard_grab_bypasses_bindings_except_vt_switch() {
+        let vt3 = resolve_vt_switch_keysym(Keysym::new(keysyms::KEY_XF86Switch_VT_3), &[]);
+        assert_eq!(vt3, Some(3));
+        // VT switch (`Ctrl+Alt+F3`) is NEVER forwarded/bypassed even with an active grab.
+        assert!(!should_forward_key_for_xwayland_grab(true, vt3));
+
+        // Raw VT switch keysym fallback also preserves VT switching during active grabs.
+        let raw_vt1 = resolve_vt_switch_keysym(
+            Keysym::new(keysyms::KEY_F1),
+            &[Keysym::new(keysyms::KEY_XF86Switch_VT_1)],
+        );
+        assert_eq!(raw_vt1, Some(1));
+        assert!(!should_forward_key_for_xwayland_grab(true, raw_vt1));
+
+        // Ordinary compositor bindings (e.g. `Super+Return`, `Alt+Tab`) forward directly to X11.
+        let non_vt = resolve_vt_switch_keysym(
+            Keysym::new(keysyms::KEY_Return),
+            &[Keysym::new(keysyms::KEY_Return)],
+        );
+        assert_eq!(non_vt, None);
+        assert!(should_forward_key_for_xwayland_grab(true, non_vt));
+        assert!(!should_forward_key_for_xwayland_grab(false, non_vt));
+    }
+
+    #[test]
+    fn super_l_matches_manual_lock_screen_keybinding() {
+        let cfg = GwmConfig::default();
+        assert_eq!(
+            match_keysym(&cfg, ModifierFlags::SUPER, Keysym::new(keysyms::KEY_l)),
+            Some(KeyAction::LockScreen)
+        );
     }
 }

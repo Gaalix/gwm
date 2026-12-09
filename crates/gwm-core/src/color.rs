@@ -369,10 +369,42 @@ impl SurfaceImageDescription {
         }
     }
 
-    /// Returns `true` when this surface carries High Dynamic Range content.
+    /// Returns `true` when this surface carries a High Dynamic Range transfer function
+    /// (`ST2084 PQ`, `HLG`, or `ExtLinear`).
+    ///
+    /// Note that some clients (notably Chromium on Wayland) compose even pure SDR fullscreen
+    /// content into an `ST2084 PQ` primary plane while advertising `max_cll <= reference_white_nits`
+    /// and `max_luminance_nits <= reference_white_nits`. Use [`Self::has_hdr_headroom`] to check
+    /// whether hardware HDR10 output mode should be engaged.
     #[must_use]
     pub const fn is_hdr(&self) -> bool {
         self.transfer_function.is_hdr()
+    }
+
+    /// Returns `true` when this surface uses an HDR transfer function **and** actually requires
+    /// luminance headroom above SDR reference white.
+    ///
+    /// Clients that omit both `max_cll` and `mastering.max_luminance_nits` (e.g. `mpv` or Vulkan
+    /// HDR apps without static metadata) are treated as real HDR. Clients that explicitly set
+    /// content/mastering peak luminance at or below `reference_white_nits` (e.g. Chromium's
+    /// `ComputePrimaryPlaneHDRMetadata` for `ContentColorUsage::kSRGB` where `peak == sdr_white`)
+    /// return `false` so `DP-1` stays in pure 10-bit SDR.
+    #[must_use]
+    pub const fn has_hdr_headroom(&self) -> bool {
+        if !self.is_hdr() {
+            return false;
+        }
+        let ref_white = if self.reference_white_nits > 0 {
+            self.reference_white_nits as u32
+        } else {
+            DEFAULT_HDR_SDR_WHITE_NITS as u32
+        };
+        match (self.mastering.max_cll, self.mastering.max_luminance_nits) {
+            (None, None) => true,
+            (Some(cll), Some(max_lum)) => cll > ref_white || max_lum > ref_white,
+            (Some(cll), None) => cll > ref_white,
+            (None, Some(max_lum)) => max_lum > ref_white,
+        }
     }
 
     /// Returns `true` when this surface is already encoded in native `BT.2020 + ST2084 PQ` and
@@ -629,5 +661,49 @@ mod tests {
             ChromaticityPrimaries::SRGB.classify_nearest(),
             ColorPrimaries::Srgb
         );
+    }
+
+    #[test]
+    fn has_hdr_headroom_distinguishes_real_hdr_from_chromium_sdr_in_pq() {
+        assert!(!SurfaceImageDescription::sdr_srgb().has_hdr_headroom());
+        assert!(SurfaceImageDescription::windows_scrgb().has_hdr_headroom());
+
+        // PQ without explicit light-level metadata (e.g. mpv/Vulkan) counts as real HDR.
+        let pq_no_meta = SurfaceImageDescription {
+            transfer_function: TransferFunction::St2084Pq,
+            primaries: ColorPrimaries::Bt2020,
+            primaries_xy: ChromaticityPrimaries::BT2020,
+            reference_white_nits: 203,
+            mastering: MasteringDisplayMetadata::default(),
+        };
+        assert!(pq_no_meta.is_hdr());
+        assert!(pq_no_meta.has_hdr_headroom());
+
+        // Chromium fullscreen SDR primary plane: ST2084 PQ with peak == sdr_white (203 nits).
+        let chromium_sdr_in_pq = SurfaceImageDescription {
+            mastering: MasteringDisplayMetadata {
+                primaries: Some(ChromaticityPrimaries::BT2020),
+                min_luminance_10k: Some(0),
+                max_luminance_nits: Some(203),
+                max_cll: Some(203),
+                max_fall: Some(203),
+            },
+            ..pq_no_meta
+        };
+        assert!(chromium_sdr_in_pq.is_hdr());
+        assert!(!chromium_sdr_in_pq.has_hdr_headroom());
+
+        // Chromium fullscreen HDR video: peak > sdr_white (e.g. 604 or 1000 nits).
+        let chromium_hdr_video = SurfaceImageDescription {
+            mastering: MasteringDisplayMetadata {
+                primaries: Some(ChromaticityPrimaries::BT2020),
+                min_luminance_10k: Some(0),
+                max_luminance_nits: Some(604),
+                max_cll: Some(604),
+                max_fall: Some(203),
+            },
+            ..pq_no_meta
+        };
+        assert!(chromium_hdr_video.has_hdr_headroom());
     }
 }

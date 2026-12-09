@@ -38,7 +38,7 @@ use smithay::reexports::wayland_server::{
 use smithay::wayland::compositor::{
     Cacheable, SurfaceData, TraversalAction, with_states, with_surface_tree_downward,
 };
-use tracing::{debug, trace};
+use tracing::{info, trace};
 
 use crate::state::CompositorState;
 
@@ -326,9 +326,14 @@ pub(crate) fn surface_image_description(surface: &WlSurface) -> Option<SurfaceIm
     with_states(surface, surface_image_description_from_states)
 }
 
-/// Walks `root` and all child `wl_subsurface` nodes downward, returning the first committed HDR
+/// Walks `root` and all child `wl_subsurface` nodes downward, returning the best committed HDR
 /// [`SurfaceImageDescription`] found (e.g. Chromium's fullscreen `YouTube` HDR video overlay
 /// subsurface, `mpv`/Ferrite's root video surface, or a Vulkan HDR swapchain).
+///
+/// Prioritizes any surface with [`SurfaceImageDescription::has_hdr_headroom`] over an SDR-in-PQ
+/// container (e.g. Chromium's fullscreen primary plane with `max_cll == reference_white_nits`) so
+/// a real HDR video subsurface always wins while SDR-in-PQ surfaces are still detected for GLES
+/// PQ->SDR decoding when `DP-1` stays in SDR.
 #[must_use]
 pub(crate) fn find_tree_hdr_description(root: &WlSurface) -> Option<SurfaceImageDescription> {
     let mut found: Option<SurfaceImageDescription> = None;
@@ -337,7 +342,7 @@ pub(crate) fn find_tree_hdr_description(root: &WlSurface) -> Option<SurfaceImage
         (),
         |_, _, &()| TraversalAction::DoChildren(()),
         |_, states, &()| {
-            if found.is_some() {
+            if found.is_some_and(|d| d.has_hdr_headroom()) {
                 return;
             }
             if let Some(desc) = states
@@ -346,6 +351,7 @@ pub(crate) fn find_tree_hdr_description(root: &WlSurface) -> Option<SurfaceImage
                 .current()
                 .description
                 && desc.is_hdr()
+                && (desc.has_hdr_headroom() || found.is_none())
             {
                 found = Some(desc);
             }
@@ -406,6 +412,29 @@ fn output_color_info_for(state: &CompositorState, output_id: OutputId) -> Output
     }
 }
 
+/// Resolves the preferred [`OutputColorInfo`] for a surface given `DP-1` HDR capability, `[hdr]`
+/// config, and whether the surface belongs to a fullscreen window on `DP-1`.
+///
+/// Fullscreen windows on HDR-capable `DP-1` advertise `HDR10` so Chromium computes `SupportsHDR()`
+/// from `wp_color_management_surface_feedback_v1::get_preferred()` and unlocks HDR streams;
+/// hardware HDR10 switching in `udev.rs` separately requires [`SurfaceImageDescription::has_hdr_headroom`]
+/// so SDR-in-PQ primary planes (`max_cll <= reference_white_nits`) never trigger HDR10 modesets.
+#[must_use]
+fn resolve_preferred_color_info(
+    dp1_hdr_capable: bool,
+    cfg: &HdrConfig,
+    surface_is_fullscreen_on_primary: bool,
+) -> OutputColorInfo {
+    if dp1_hdr_capable
+        && matches!(cfg.mode, HdrMode::Fullscreen)
+        && surface_is_fullscreen_on_primary
+    {
+        OutputColorInfo::hdr10_for_config(cfg)
+    } else {
+        OutputColorInfo::sdr_srgb()
+    }
+}
+
 fn preferred_color_info_for_surface(
     state: &CompositorState,
     surface: &WlSurface,
@@ -448,11 +477,11 @@ fn preferred_color_info_for_surface(
                 matched
             });
 
-    if surface_is_fullscreen_on_primary {
-        OutputColorInfo::hdr10_for_config(&state.config.hdr)
-    } else {
-        OutputColorInfo::sdr_srgb()
-    }
+    resolve_preferred_color_info(
+        state.dp1_hdr_capable,
+        &state.config.hdr,
+        surface_is_fullscreen_on_primary,
+    )
 }
 
 fn parse_named_tf(tf: wp_color_manager_v1::TransferFunction) -> Option<TransferFunction> {
@@ -565,7 +594,6 @@ impl Dispatch<WpColorManagerV1, ()> for CompositorState {
                         wp_color_manager_v1::Error::SurfaceExists,
                         "wl_surface already has a wp_color_management_surface_v1",
                     );
-                    data_init.init(id, None);
                     return;
                 }
                 data_init.init(id, Some(surface.downgrade()));
@@ -601,12 +629,11 @@ impl Dispatch<WpColorManagerV1, ()> for CompositorState {
                 );
                 desc_obj.ready(identity);
             }
-            wp_color_manager_v1::Request::CreateIccCreator { obj } => {
+            wp_color_manager_v1::Request::CreateIccCreator { .. } => {
                 resource.post_error(
                     wp_color_manager_v1::Error::UnsupportedFeature,
                     "icc_v2_v4 feature is not advertised",
                 );
-                data_init.init(obj, ());
             }
             _ => {}
         }
@@ -725,21 +752,30 @@ impl Dispatch<WpColorManagementSurfaceV1, Option<Weak<WlSurface>>> for Composito
                     return;
                 }
                 let desc = desc_data.description;
+                let mut changed = false;
                 with_states(&surface, |states| {
                     let mut guard = states.cached_state.get::<SurfaceColorCachedState>();
                     let pending = guard.pending();
                     if pending.description != Some(desc) {
                         pending.description = Some(desc);
                         pending.changed_on_commit = true;
+                        changed = true;
                     }
                 });
-                debug!(
-                    surface_id = %surface.id(),
-                    tf = ?desc.transfer_function,
-                    primaries = ?desc.primaries,
-                    hdr = desc.is_hdr(),
-                    "queued pending wp_color_management_v1 surface image description"
-                );
+                if changed {
+                    info!(
+                        surface_id = %surface.id(),
+                        tf = ?desc.transfer_function,
+                        primaries = ?desc.primaries,
+                        hdr = desc.is_hdr(),
+                        hdr_headroom = desc.has_hdr_headroom(),
+                        ref_white = desc.reference_white_nits,
+                        max_lum = ?desc.mastering.max_luminance_nits,
+                        max_cll = ?desc.mastering.max_cll,
+                        max_fall = ?desc.mastering.max_fall,
+                        "wp_color_management_v1 surface image description changed"
+                    );
+                }
             }
             wp_color_management_surface_v1::Request::UnsetImageDescription => {
                 let Some(surface) = data.as_ref().and_then(|w| w.upgrade().ok()) else {
@@ -749,13 +785,21 @@ impl Dispatch<WpColorManagementSurfaceV1, Option<Weak<WlSurface>>> for Composito
                     );
                     return;
                 };
+                let mut changed = false;
                 with_states(&surface, |states| {
                     let mut guard = states.cached_state.get::<SurfaceColorCachedState>();
                     let pending = guard.pending();
                     if pending.description.take().is_some() {
                         pending.changed_on_commit = true;
+                        changed = true;
                     }
                 });
+                if changed {
+                    info!(
+                        surface_id = %surface.id(),
+                        "wp_color_management_v1 surface image description unset"
+                    );
+                }
             }
             _ => {}
         }
@@ -792,15 +836,6 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, ColorFeedbackData> for Composi
                     resource.post_error(
                         wp_color_management_surface_feedback_v1::Error::Inert,
                         "wl_surface has been destroyed",
-                    );
-                    data_init.init(
-                        image_description,
-                        ImageDescriptionData {
-                            ready: false,
-                            allows_info: false,
-                            description: SurfaceImageDescription::sdr_srgb(),
-                            info_payload: None,
-                        },
                     );
                     return;
                 };
@@ -1014,15 +1049,6 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, ParametricCreatorData> for Comp
                         wp_image_description_creator_params_v1::Error::IncompleteSet,
                         "transfer function and primaries must both be set before create",
                     );
-                    data_init.init(
-                        image_description,
-                        ImageDescriptionData {
-                            ready: false,
-                            allows_info: false,
-                            description: SurfaceImageDescription::sdr_srgb(),
-                            info_payload: None,
-                        },
-                    );
                     return;
                 };
 
@@ -1033,15 +1059,6 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, ParametricCreatorData> for Comp
                     resource.post_error(
                         wp_image_description_creator_params_v1::Error::InvalidLuminance,
                         "max_lum must exceed min_lum for non-PQ transfer functions",
-                    );
-                    data_init.init(
-                        image_description,
-                        ImageDescriptionData {
-                            ready: false,
-                            allows_info: false,
-                            description: SurfaceImageDescription::sdr_srgb(),
-                            info_payload: None,
-                        },
                     );
                     return;
                 }
@@ -1177,5 +1194,34 @@ mod tests {
         assert_ne!(a, 0);
         assert_ne!(b, 0);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn preferred_color_info_unlocks_hdr10_for_fullscreen_primary_only() {
+        let cfg = HdrConfig::default();
+
+        // Fullscreen window on HDR-capable DP-1 advertises HDR10 preferred so Chromium enables
+        // HDR streams (actual hardware HDR10 switching is gated on `has_hdr_headroom()`).
+        let fullscreen_primary = resolve_preferred_color_info(true, &cfg, true);
+        assert!(fullscreen_primary.is_hdr10);
+        assert_eq!(fullscreen_primary, OutputColorInfo::hdr10_for_config(&cfg));
+
+        // Windowed surfaces, non-HDR outputs, and HdrMode::Off always stay SDR sRGB.
+        assert_eq!(
+            resolve_preferred_color_info(true, &cfg, false),
+            OutputColorInfo::sdr_srgb()
+        );
+        assert_eq!(
+            resolve_preferred_color_info(false, &cfg, true),
+            OutputColorInfo::sdr_srgb()
+        );
+        let off_cfg = HdrConfig {
+            mode: HdrMode::Off,
+            ..cfg
+        };
+        assert_eq!(
+            resolve_preferred_color_info(true, &off_cfg, true),
+            OutputColorInfo::sdr_srgb()
+        );
     }
 }

@@ -60,6 +60,68 @@ pub(crate) const fn hint_wants_tearing(hint: PresentationHint) -> bool {
     matches!(hint, PresentationHint::Async)
 }
 
+/// DRM driver capabilities required for real asynchronous (tearing) page flips.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AsyncPageFlipSupport {
+    /// `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` (`DriverCapability::AtomicASyncPageFlip`).
+    pub(crate) atomic_async: bool,
+    /// `DRM_CAP_ASYNC_PAGE_FLIP` (`DriverCapability::ASyncPageFlip`).
+    pub(crate) legacy_async: bool,
+}
+
+impl AsyncPageFlipSupport {
+    /// Returns `true` when the active DRM path (`is_legacy` vs atomic) supports async page flips.
+    #[must_use]
+    pub(crate) const fn supports_path(self, is_legacy: bool) -> bool {
+        if is_legacy {
+            self.legacy_async
+        } else {
+            self.atomic_async
+        }
+    }
+}
+
+/// Inputs deciding whether a single direct-scanout DRM frame may submit a real async page flip.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AsyncFlipEligibility {
+    pub(crate) async_tearing_requested: bool,
+    pub(crate) direct_scanout_active: bool,
+    pub(crate) has_overlays_or_cursor: bool,
+    pub(crate) hdr_transitioned: bool,
+    pub(crate) commit_pending: bool,
+    pub(crate) fallback_latched: bool,
+    pub(crate) is_legacy: bool,
+    pub(crate) has_primary_fb_id_prop: bool,
+    pub(crate) support: AsyncPageFlipSupport,
+}
+
+/// Pure gate deciding whether `backend/udev.rs` should attempt a real DRM async page flip
+/// (`DRM_MODE_PAGE_FLIP_ASYNC`) instead of a standard vsync `DrmCompositor::queue_frame`.
+#[must_use]
+pub(crate) const fn can_submit_async_flip(input: AsyncFlipEligibility) -> bool {
+    if !input.async_tearing_requested
+        || !input.direct_scanout_active
+        || input.has_overlays_or_cursor
+        || input.hdr_transitioned
+        || input.commit_pending
+        || input.fallback_latched
+    {
+        return false;
+    }
+    if !input.support.supports_path(input.is_legacy) {
+        return false;
+    }
+    input.is_legacy || input.has_primary_fb_id_prop
+}
+
+/// Classifies whether an async DRM flip error is transient (`EBUSY` / `EAGAIN`) or persistent
+/// (`EINVAL` / `EOPNOTSUPP`, which latches vsync fallback until tearing/fullscreen state resets).
+#[must_use]
+pub(crate) fn is_transient_async_flip_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+}
+
 /// Holds the registered `wp_tearing_control_manager_v1` Wayland global.
 pub(crate) struct TearingControlState {
     _global: GlobalId,
@@ -148,7 +210,6 @@ impl Dispatch<WpTearingControlManagerV1, ()> for CompositorState {
                     wp_tearing_control_manager_v1::Error::TearingControlExists,
                     "surface already has a wp_tearing_control_v1 object",
                 );
-                data_init.init(id, None);
                 return;
             }
 
@@ -218,5 +279,84 @@ mod tests {
         assert!(!hint_wants_tearing(default_state.hint));
         assert!(!hint_wants_tearing(PresentationHint::Vsync));
         assert!(hint_wants_tearing(PresentationHint::Async));
+    }
+
+    #[test]
+    fn async_flip_eligibility_requires_capability_direct_scanout_and_clean_plane_state() {
+        let atomic_ready = AsyncFlipEligibility {
+            async_tearing_requested: true,
+            direct_scanout_active: true,
+            has_overlays_or_cursor: false,
+            hdr_transitioned: false,
+            commit_pending: false,
+            fallback_latched: false,
+            is_legacy: false,
+            has_primary_fb_id_prop: true,
+            support: AsyncPageFlipSupport {
+                atomic_async: true,
+                legacy_async: false,
+            },
+        };
+        assert!(can_submit_async_flip(atomic_ready));
+
+        // Missing atomic capability falls back safely to vsync.
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            support: AsyncPageFlipSupport {
+                atomic_async: false,
+                legacy_async: true,
+            },
+            ..atomic_ready
+        }));
+
+        // Legacy DRM path uses `legacy_async` without needing atomic `FB_ID` property handle.
+        assert!(can_submit_async_flip(AsyncFlipEligibility {
+            is_legacy: true,
+            has_primary_fb_id_prop: false,
+            support: AsyncPageFlipSupport {
+                atomic_async: false,
+                legacy_async: true,
+            },
+            ..atomic_ready
+        }));
+
+        // Any blocking condition cleanly forces vsync fallback.
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            direct_scanout_active: false,
+            ..atomic_ready
+        }));
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            has_overlays_or_cursor: true,
+            ..atomic_ready
+        }));
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            hdr_transitioned: true,
+            ..atomic_ready
+        }));
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            commit_pending: true,
+            ..atomic_ready
+        }));
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            fallback_latched: true,
+            ..atomic_ready
+        }));
+        assert!(!can_submit_async_flip(AsyncFlipEligibility {
+            has_primary_fb_id_prop: false,
+            ..atomic_ready
+        }));
+
+        // Transient vs persistent ioctl error classification.
+        assert!(is_transient_async_flip_error(
+            &std::io::Error::from_raw_os_error(libc::EBUSY)
+        ));
+        assert!(is_transient_async_flip_error(
+            &std::io::Error::from_raw_os_error(libc::EAGAIN)
+        ));
+        assert!(!is_transient_async_flip_error(
+            &std::io::Error::from_raw_os_error(libc::EINVAL)
+        ));
+        assert!(!is_transient_async_flip_error(
+            &std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+        ));
     }
 }

@@ -461,6 +461,7 @@ impl DecorationRenderCache {
         maximized: bool,
         corner_radius: i32,
         hovered_button: Option<SsdButton>,
+        alpha: f32,
         scale: Scale<f64>,
     ) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
         if width <= 0 {
@@ -516,7 +517,7 @@ impl DecorationRenderCache {
             renderer,
             phys_loc.to_f64(),
             &entry.buffer,
-            Some(1.0),
+            Some(alpha),
             None,
             None,
             Kind::Unspecified,

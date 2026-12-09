@@ -1,14 +1,39 @@
-//! `XWayland` lifecycle, `xwayland_shell_v1`, `X11Wm` window management, and bidirectional
-//! X11 <-> Wayland clipboard & primary selection bridging.
+//! `XWayland` lifecycle, `xwayland_shell_v1`, `X11Wm` window management, default cursor /
+//! `XSETTINGS` / `RandR` primary output sync, full Z-order stacking sync, `WM_HINTS` urgency,
+//! and bidirectional X11 <-> Wayland clipboard & primary selection bridging.
+//!
+//! ## `XWayland` <-> Wayland XDND Boundary (Smithay `0.7.0`)
+//!
+//! Bidirectional X11 <-> Wayland drag-and-drop (`XdndEnter` / `XdndPosition` / `XdndStatus` /
+//! `XdndLeave` / `XdndDrop` / `XdndFinished` + `XdndSelection`) is intentionally NOT hacked
+//! around here because Smithay `0.7.0`'s `X11Wm` (`smithay::xwayland::xwm::X11Wm`) fully
+//! encapsulates its X11 connection and `ClientMessage` dispatch:
+//! - `X11Wm.conn: Arc<RustConnection>` and `X11Wm.atoms: Atoms` are private fields with no
+//!   public accessors.
+//! - `Atoms` only interns clipboard/primary selection atoms (`CLIPBOARD`, `PRIMARY`, `TARGETS`,
+//!   `TIMESTAMP`, `INCR`, `DELETE`, `_WL_SELECTION`, `CLIPBOARD_MANAGER`) and defines no `Xdnd*`
+//!   atoms; `SelectionTarget` only has `Clipboard` and `Primary` variants.
+//! - `handle_event` handles `Event::ClientMessage` internally, matching only `WL_SURFACE_ID`,
+//!   `WL_SURFACE_SERIAL`, `WM_CHANGE_STATE`, `_NET_WM_STATE`, and `_NET_WM_MOVERESIZE`, and
+//!   drops all other `ClientMessage` events (including `Xdnd*`) with a `debug!` log.
+//! - `XwmHandler` exposes no `client_message` or `xdnd_*` callback hooks.
+//!
+//! Native Wayland <-> Wayland `DnD` (including drag-icon rendering and modifier-driven actions)
+//! and X11 <-> X11 XDND (handled directly between X11 clients by Xwayland) both work normally.
+//! Cross-protocol Wayland <-> `XWayland` XDND requires upstream Smithay `X11Wm` support.
 
+use std::env;
+use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::process::Stdio;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 
 use gwm_core::{
-    IpcEvent, LogicalRect, LogicalSize, PlacementRequest, PlacementSource, SsdLayout, WindowId,
-    WindowMode, WindowRecord, resolve_initial_placement,
+    IpcEvent, LogicalRect, LogicalSize, MonitorRole, PlacementRequest, PlacementSource, SsdLayout,
+    WindowId, WindowMode, WindowRecord, resolve_initial_placement,
 };
 use smithay::desktop::Window;
+use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
@@ -24,17 +49,32 @@ use smithay::wayland::selection::primary_selection::{
 };
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::xwm::settings::Value as XSettingsValue;
 use smithay::xwayland::xwm::{
-    Reorder, ResizeEdge, WmWindowProperty, WmWindowType, X11Window, XwmId,
+    PrimaryOutputError, Reorder, ResizeEdge, WmWindowProperty, WmWindowType, X11Relatable,
+    X11Window, XwmId,
 };
 use smithay::xwayland::{
     X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
 };
 use tracing::{debug, error, info, trace, warn};
 
+use crate::cursor::X11CursorImage;
 use crate::error::CompositorError;
+use crate::protocols::KeyboardFocusTarget;
 use crate::state::{CompositorState, SPLIT_GAP_PX};
 use crate::window_ops;
+
+/// Default desktop GTK/icon theme advertised via XSETTINGS when `GTK_THEME` is unset.
+const DEFAULT_XSETTINGS_THEME: &str = "Obsidian";
+/// Default UI font advertised via XSETTINGS (matching `configs/gtk/gtk-3.0/settings.ini`).
+const DEFAULT_XSETTINGS_FONT: &str = "Inter 10";
+/// Default window decoration button layout advertised via XSETTINGS.
+const DEFAULT_XSETTINGS_DECORATION_LAYOUT: &str = ":minimize,maximize,close";
+/// Base X11/Xft logical DPI (`96 DPI`) before output scaling.
+const BASE_XFT_DPI: f64 = 96.0;
+/// XSETTINGS `Xft/DPI` fixed-point multiplier (`dpi * 1024`).
+const XFT_DPI_SCALE: i32 = 1024;
 
 /// Queued X11 -> Wayland selection transfer waiting for the backend's `calloop` [`LoopHandle`].
 pub(crate) struct PendingX11SelectionSend {
@@ -52,20 +92,39 @@ pub(crate) struct XWaylandState {
     /// clears) so late buffered Wayland commits on a dying `XWayland` socket can never violate
     /// `XwmHandler::xwm_state`'s `&mut X11Wm` invariant.
     wm: Option<X11Wm>,
-    /// Assigned X11 `DISPLAY` string (e.g. `":1"`) exported strictly to spawned child processes.
+    /// Allocated X11 `DISPLAY` string (e.g. `":0"`) exported strictly to spawned child processes.
+    ///
+    /// Populated eagerly as soon as `XWayland::spawn` binds its listening socket so `autostart`
+    /// (including `dbus-update-activation-environment` and `Quickshell`) inherits `DISPLAY`
+    /// without racing `XWaylandEvent::Ready`. Cleared if `XWayland` fails or disconnects.
     display_name: Option<String>,
     /// `true` while the X11 WM connection is live.
     connected: bool,
+    /// Most recently observed or advertised `XRandR` primary output name (e.g. `"DP-1"`).
+    randr_primary_output: Option<String>,
+    /// `true` once the desired `MonitorRole::Primary` output has been confirmed with `XRandR`.
+    ///
+    /// Remains `false` if Xwayland had not yet registered its `RandR` outputs when
+    /// `XWaylandEvent::Ready` fired, allowing lazy retry on output sync or first X11 window map.
+    randr_primary_synced: bool,
     /// Deferred selection transfer requests from Wayland clients reading X11 selections.
     pending_selection_sends: Vec<PendingX11SelectionSend>,
+    /// Last `RESOURCE_MANAGER` payload published via `xrdb -merge` on the active `XWayland` server.
+    last_xresources_payload: Option<String>,
 }
 
 impl XWaylandState {
-    /// Returns the active X11 `DISPLAY` value (e.g. `":1"`), if `XWayland` is ready and connected.
+    /// Returns the allocated X11 `DISPLAY` value (e.g. `":0"`) once `XWayland` has been spawned,
+    /// or `None` if `XWayland` is disabled, failed to start, or disconnected.
     pub(crate) fn display_name(&self) -> Option<&str> {
-        self.connected
-            .then_some(self.display_name.as_deref())
-            .flatten()
+        self.display_name.as_deref()
+    }
+
+    /// Records the listening `DISPLAY` string (e.g. `":0"`) immediately after `XWayland::spawn`
+    /// binds its sockets so `run_autostart()` children inherit `DISPLAY` before
+    /// `XWaylandEvent::Ready` fires.
+    pub(crate) fn set_pending_display(&mut self, display_name: String) {
+        self.display_name = Some(display_name);
     }
 
     /// Returns `true` when `X11Wm` is attached and connected.
@@ -73,18 +132,168 @@ impl XWaylandState {
         self.connected && self.wm.is_some()
     }
 
-    /// Raises `window` in X11 stacking order so X11 hit-testing matches `Space` Z-order.
-    pub(crate) fn raise_window(&mut self, window: &Window) {
+    /// Returns the last known `XRandR` primary output name, if any.
+    #[cfg(test)]
+    pub(crate) fn randr_primary_output(&self) -> Option<&str> {
+        self.randr_primary_output.as_deref()
+    }
+
+    /// Marks the cached `XRandR` primary sync state as stale so the next sync re-verifies it.
+    pub(crate) fn mark_randr_primary_stale(&mut self) {
+        self.randr_primary_synced = false;
+    }
+
+    /// Applies `image` as the X11 root-window default cursor via [`X11Wm::set_cursor`] so X11
+    /// windows without custom cursors use the configured `XCursor` theme instead of Xwayland's
+    /// default black `X`.
+    pub(crate) fn apply_default_cursor(&mut self, image: &X11CursorImage) -> bool {
+        if !self.connected {
+            return false;
+        }
+        let Some(wm) = self.wm.as_mut() else {
+            return false;
+        };
+        let expected_len = usize::from(image.size.w)
+            .saturating_mul(usize::from(image.size.h))
+            .saturating_mul(4);
+        if image.size.w == 0 || image.size.h == 0 || image.pixels.len() < expected_len {
+            warn!(
+                width = image.size.w,
+                height = image.size.h,
+                len = image.pixels.len(),
+                "refusing to apply empty or truncated cursor image to X11Wm"
+            );
+            return false;
+        }
+        match wm.set_cursor(&image.pixels, image.size, image.hotspot) {
+            Ok(()) => {
+                debug!(
+                    width = image.size.w,
+                    height = image.size.h,
+                    hotspot_x = image.hotspot.x,
+                    hotspot_y = image.hotspot.y,
+                    "applied default XCursor to X11Wm"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(?err, "failed to apply default cursor to X11Wm");
+                false
+            }
+        }
+    }
+
+    /// Publishes desktop `XSETTINGS` key/value pairs to X11 clients via [`X11Wm::set_xsettings`].
+    pub(crate) fn apply_xsettings(
+        &mut self,
+        settings: impl IntoIterator<Item = (String, XSettingsValue)>,
+    ) -> bool {
+        if !self.connected {
+            return false;
+        }
+        let Some(wm) = self.wm.as_mut() else {
+            return false;
+        };
+        match wm.set_xsettings(settings.into_iter()) {
+            Ok(()) => {
+                debug!("published desktop XSETTINGS to X11Wm");
+                true
+            }
+            Err(err) => {
+                warn!(?err, "failed to publish XSETTINGS to X11Wm");
+                false
+            }
+        }
+    }
+
+    /// Advertises `output` as the `XRandR` primary output via [`X11Wm::set_randr_primary_output`].
+    ///
+    /// Checks [`X11Wm::get_randr_primary_output`] first to avoid redundant X11 requests and work
+    /// around Smithay `0.7.0`'s quirk where calling `set_randr_primary_output` with the already-
+    /// primary output returns `Err(PrimaryOutputError::OutputUnknown)`.
+    pub(crate) fn set_randr_primary_output(&mut self, output: Option<&Output>) -> bool {
+        if !self.connected {
+            return false;
+        }
+        let Some(wm) = self.wm.as_mut() else {
+            return false;
+        };
+
+        let target_name = output.map(Output::name);
+        if let Ok(current) = wm.get_randr_primary_output()
+            && current == target_name
+        {
+            self.randr_primary_output = current;
+            self.randr_primary_synced = true;
+            return true;
+        }
+
+        match wm.set_randr_primary_output(output) {
+            Ok(()) => {
+                self.randr_primary_output = target_name;
+                self.randr_primary_synced = true;
+                info!(
+                    primary = ?self.randr_primary_output,
+                    "advertised XWayland RandR primary output"
+                );
+                true
+            }
+            Err(PrimaryOutputError::OutputUnknown) => {
+                // Expected briefly during startup if Xwayland has not yet materialized `wl_output`
+                // globals into RandR outputs; subsequent output sync or first window map retries.
+                self.randr_primary_synced = false;
+                debug!(
+                    target = ?target_name,
+                    "XWayland RandR primary output not registered yet; will retry"
+                );
+                false
+            }
+            Err(err) => {
+                self.randr_primary_synced = false;
+                warn!(
+                    ?err,
+                    target = ?target_name,
+                    "failed to set XWayland RandR primary output"
+                );
+                false
+            }
+        }
+    }
+
+    /// Synchronizes full X11 Z-order stacking against a bottom-to-top iterator of `X11Relatable`
+    /// surfaces (matching `Space::elements()` order).
+    ///
+    /// Note on Smithay `0.7.0` direction: `X11Wm::update_stacking_order_upwards` compares
+    /// `last_pos > pos` and configures out-of-order windows `StackMode::ABOVE` their predecessor,
+    /// so it expects bottom-to-top input order. After full relative sync, raises the topmost X11
+    /// surface if needed so it stays above any off-space/minimized X11 windows (zero-op when
+    /// already at the top of `_NET_CLIENT_LIST_STACKING`).
+    pub(crate) fn sync_stacking_order_bottom_to_top<'a, W: X11Relatable + 'a>(
+        &mut self,
+        order_bottom_to_top: impl Iterator<Item = &'a W>,
+    ) {
         if !self.connected {
             return;
         }
-        let Some(x11) = window.x11_surface() else {
+        let Some(wm) = self.wm.as_mut() else {
             return;
         };
-        if let Some(wm) = self.wm.as_mut()
-            && let Err(err) = wm.raise_window(x11)
+        let mut top_window: Option<&'a W> = None;
+        if let Err(err) =
+            wm.update_stacking_order_upwards(order_bottom_to_top.inspect(|w| top_window = Some(*w)))
         {
-            debug!(?err, "failed to raise X11 window in X11Wm stacking order");
+            debug!(
+                ?err,
+                "failed to sync X11Wm stacking order via update_stacking_order_upwards"
+            );
+        }
+        if let Some(top) = top_window
+            && let Err(err) = wm.raise_window(top)
+        {
+            debug!(
+                ?err,
+                "failed to ensure topmost X11 window sits at top of X11Wm stack"
+            );
         }
     }
 
@@ -125,6 +334,19 @@ impl XWaylandState {
         });
     }
 
+    /// Records `payload` as the latest `RESOURCE_MANAGER` text if it differs from the last
+    /// published payload on this connection, returning `true` when `xrdb -merge` should be run.
+    fn mark_xresources_if_changed(&mut self, payload: &str) -> bool {
+        if !self.connected {
+            return false;
+        }
+        if self.last_xresources_payload.as_deref() == Some(payload) {
+            return false;
+        }
+        self.last_xresources_payload = Some(payload.to_owned());
+        true
+    }
+
     /// Returns `true` when deferred X11 selection transfers are queued.
     pub(crate) fn has_pending_selection_sends(&self) -> bool {
         !self.pending_selection_sends.is_empty()
@@ -133,15 +355,17 @@ impl XWaylandState {
 
 /// Spawns `Xwayland` eagerly and registers its readiness source on `loop_handle`.
 ///
-/// On `XWaylandEvent::Ready`, attaches [`X11Wm`], records `DISPLAY` (`:<n>`) on
-/// `CompositorState::protocols.xwayland`, and invokes `on_redraw`. On `XWaylandEvent::Error`,
-/// logs cleanly and clears `DISPLAY` without panicking.
+/// Returns the allocated `DISPLAY` string (e.g. `":0"`) whose listening sockets are already bound
+/// by `XWayland::spawn`, so callers can record it on [`XWaylandState`] before running `autostart`.
+/// On `XWaylandEvent::Ready`, attaches [`X11Wm`], confirms `DISPLAY` (`:<n>`) on
+/// `CompositorState::protocols.xwayland`, and invokes `on_redraw`. On `XWaylandEvent::Error` or
+/// `X11Wm` attachment failure, logs cleanly and clears `DISPLAY` without panicking.
 pub(crate) fn start_xwayland<D>(
     display_handle: &DisplayHandle,
     loop_handle: &LoopHandle<'static, D>,
     get_state: impl Fn(&mut D) -> &mut CompositorState + 'static,
     on_redraw: impl Fn(&mut D) + 'static,
-) -> Result<(), CompositorError>
+) -> Result<String, CompositorError>
 where
     D: XwmHandler + XWaylandShellHandler + 'static,
 {
@@ -176,6 +400,10 @@ where
                         state.protocols.xwayland.wm = Some(wm);
                         state.protocols.xwayland.display_name = Some(display_str.clone());
                         state.protocols.xwayland.connected = true;
+                        state.protocols.xwayland.randr_primary_output = None;
+                        state.protocols.xwayland.randr_primary_synced = false;
+                        state.protocols.xwayland.last_xresources_payload = None;
+                        sync_wm_desktop_state(state);
                         info!(display = %display_str, "XWayland ready and X11Wm attached");
                         on_redraw(data);
                     }
@@ -185,6 +413,13 @@ where
                             display = %display_str,
                             "failed to attach X11Wm to XWayland"
                         );
+                        let state = get_state(data);
+                        state.protocols.xwayland.display_name = None;
+                        state.protocols.xwayland.connected = false;
+                        state.protocols.xwayland.randr_primary_output = None;
+                        state.protocols.xwayland.randr_primary_synced = false;
+                        state.protocols.xwayland.pending_selection_sends.clear();
+                        state.protocols.xwayland.last_xresources_payload = None;
                     }
                 }
             }
@@ -193,14 +428,190 @@ where
                 let state = get_state(data);
                 state.protocols.xwayland.display_name = None;
                 state.protocols.xwayland.connected = false;
+                state.protocols.xwayland.randr_primary_output = None;
+                state.protocols.xwayland.randr_primary_synced = false;
                 state.protocols.xwayland.pending_selection_sends.clear();
+                state.protocols.xwayland.last_xresources_payload = None;
             }
         })
         .map_err(|err| {
             CompositorError::EventLoop(format!("failed to register XWayland event source: {err}"))
         })?;
 
-    Ok(())
+    Ok(tentative_display)
+}
+
+/// Synchronizes all compositor desktop preferences into the attached `X11Wm`:
+/// default `XCursor` bitmap, `XSETTINGS` theme/cursor/DPI values, X11 `RESOURCE_MANAGER`
+/// (`Xcursor.*` / `Xft.*`), and `XRandR` primary output.
+///
+/// Called on `XWaylandEvent::Ready` and on live `ReloadConfig`.
+pub(crate) fn sync_wm_desktop_state(state: &mut CompositorState) {
+    if !state.protocols.xwayland.is_connected() {
+        return;
+    }
+    sync_default_cursor(state);
+    sync_xsettings(state);
+    sync_xresources(state);
+    sync_randr_primary_output(state);
+}
+
+/// Pushes `CursorState`'s active default `XCursor` bitmap/hotspot to `X11Wm::set_cursor`.
+pub(crate) fn sync_default_cursor(state: &mut CompositorState) {
+    let image = state.cursor.default_x11_cursor();
+    let _ = state.protocols.xwayland.apply_default_cursor(image);
+}
+
+/// Publishes desktop `XSETTINGS` (cursor theme/size, Xft DPI/font rendering, dark theme) to `X11Wm`.
+pub(crate) fn sync_xsettings(state: &mut CompositorState) {
+    if !state.protocols.xwayland.is_connected() {
+        return;
+    }
+    let output_scale = primary_output_scale(state);
+    let gtk_theme_override = env::var("GTK_THEME").ok();
+    let settings = build_desktop_xsettings(
+        state.cursor.theme_name(),
+        state.cursor.nominal_size(),
+        output_scale,
+        gtk_theme_override.as_deref(),
+    );
+    let _ = state.protocols.xwayland.apply_xsettings(settings);
+}
+
+/// Publishes `Xcursor.*` and `Xft.*` entries into the X11 root `RESOURCE_MANAGER` property via
+/// a non-blocking `xrdb -merge` helper thread so libXcursor/SDL2/Wine/legacy X11 clients that
+/// read `RESOURCE_MANAGER` (instead of `XSETTINGS`) match `gwm`'s cursor theme, size, and DPI.
+pub(crate) fn sync_xresources(state: &mut CompositorState) {
+    if !state.protocols.xwayland.is_connected() {
+        return;
+    }
+    let Some(x11_display) = state.protocols.xwayland.display_name().map(str::to_owned) else {
+        return;
+    };
+    let output_scale = primary_output_scale(state);
+    let payload = build_xresources_payload(
+        state.cursor.theme_name(),
+        state.cursor.nominal_size(),
+        output_scale,
+    );
+    if !state.protocols.xwayland.mark_xresources_if_changed(&payload) {
+        return;
+    }
+
+    let spawn_result = std::thread::Builder::new()
+        .name(String::from("gwm-xrdb-sync"))
+        .spawn(move || {
+            let mut cmd = Command::new("xrdb");
+            cmd.arg("-merge")
+                .env("DISPLAY", &x11_display)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+
+            // SAFETY: `pre_exec` runs after `fork` and before `exec`; `reset_child_process_scheduling`
+            // only reads a lock-free `OnceLock` and invokes async-signal-safe scheduling syscalls.
+            #[allow(unsafe_code)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    crate::rt::reset_child_process_scheduling();
+                    Ok(())
+                });
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    debug!("xrdb not found in PATH; skipping X11 RESOURCE_MANAGER sync");
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        display = %x11_display,
+                        "failed to spawn xrdb -merge for X11 RESOURCE_MANAGER"
+                    );
+                    return;
+                }
+            };
+
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(err) = stdin.write_all(payload.as_bytes())
+            {
+                debug!(
+                    %err,
+                    display = %x11_display,
+                    "failed writing payload to xrdb -merge stdin"
+                );
+            }
+            match child.wait() {
+                Ok(status) if status.success() => {
+                    debug!(
+                        display = %x11_display,
+                        "published X11 RESOURCE_MANAGER via xrdb -merge"
+                    );
+                }
+                Ok(status) => {
+                    warn!(
+                        ?status,
+                        display = %x11_display,
+                        "xrdb -merge exited with non-zero status"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        display = %x11_display,
+                        "failed waiting on xrdb -merge child"
+                    );
+                }
+            }
+        });
+    if let Err(err) = spawn_result {
+        warn!(%err, "failed to spawn gwm-xrdb-sync thread");
+    }
+}
+
+/// Advertises the compositor's [`MonitorRole::Primary`] output (`DP-1`) as the `XRandR` primary
+/// output via `X11Wm::set_randr_primary_output`.
+pub(crate) fn sync_randr_primary_output(state: &mut CompositorState) {
+    if !state.protocols.xwayland.is_connected() {
+        return;
+    }
+    let primary_output = state
+        .output_for_role(MonitorRole::Primary)
+        .map(|(_, output)| output);
+    let _ = state
+        .protocols
+        .xwayland
+        .set_randr_primary_output(primary_output.as_ref());
+}
+
+/// Synchronizes `X11Wm`'s full X11 stacking order (`_NET_CLIENT_LIST_STACKING` + window tree)
+/// to match `CompositorState::desktop.space`'s current bottom-to-top Z-order for managed X11
+/// windows.
+///
+/// Override-redirect X11 popups/menus/tooltips are explicitly excluded so `X11Wm::raise_window`
+/// never reconfigures override-redirect windows or pollutes `_NET_CLIENT_LIST_STACKING`.
+pub(crate) fn sync_stacking_order(state: &mut CompositorState) {
+    if !state.protocols.xwayland.is_connected() {
+        return;
+    }
+    let order = state
+        .desktop
+        .space
+        .elements()
+        .filter_map(Window::x11_surface)
+        .filter(|surface| !surface.is_override_redirect());
+    state
+        .protocols
+        .xwayland
+        .sync_stacking_order_bottom_to_top(order);
+}
+
+fn primary_output_scale(state: &CompositorState) -> f64 {
+    state
+        .output_for_role(MonitorRole::Primary)
+        .map_or(1.0, |(_, output)| output.current_scale().fractional_scale())
 }
 
 /// Drains queued X11 -> Wayland selection transfers using the backend's `calloop` [`LoopHandle`].
@@ -257,6 +668,39 @@ pub(crate) fn window_wl_surface(window: &Window) -> Option<WlSurface> {
         return Some(toplevel.wl_surface().clone());
     }
     window.x11_surface().and_then(X11Surface::wl_surface)
+}
+
+/// Returns the [`KeyboardFocusTarget`] for either a Wayland `xdg_toplevel` or a mapped
+/// `X11Surface` window whose backing [`WlSurface`] has been associated.
+pub(crate) fn window_keyboard_focus(window: &Window) -> Option<KeyboardFocusTarget> {
+    if let Some(toplevel) = window.toplevel() {
+        return Some(KeyboardFocusTarget::Wayland(toplevel.wl_surface().clone()));
+    }
+    let x11 = window.x11_surface()?;
+    let wl_surface = x11.wl_surface()?;
+    Some(KeyboardFocusTarget::x11(x11.clone(), wl_surface))
+}
+
+/// Finds the [`X11Surface`] (managed or override-redirect) currently associated with `surface`.
+pub(crate) fn find_x11_surface_by_wl_surface(
+    state: &CompositorState,
+    surface: &WlSurface,
+) -> Option<X11Surface> {
+    for window in state.desktop.windows.values() {
+        if let Some(x11) = window.x11_surface()
+            && x11.wl_surface().as_ref() == Some(surface)
+        {
+            return Some(x11.clone());
+        }
+    }
+    for window in &state.desktop.override_redirect_windows {
+        if let Some(x11) = window.x11_surface()
+            && x11.wl_surface().as_ref() == Some(surface)
+        {
+            return Some(x11.clone());
+        }
+    }
+    None
 }
 
 /// Returns `true` when `window` (either Wayland toplevel or X11 surface) owns `surface`.
@@ -320,6 +764,21 @@ pub(crate) fn set_x11_activated(surface: &X11Surface, activated: bool) {
             xid = surface.window_id(),
             activated,
             "failed to update X11 active state"
+        );
+    }
+}
+
+/// Updates `_NET_WM_STATE_HIDDEN` on a managed `X11Surface` when minimized or restored.
+pub(crate) fn set_x11_hidden(surface: &X11Surface, hidden: bool) {
+    if surface.is_override_redirect() {
+        return;
+    }
+    if let Err(err) = surface.set_suspended(hidden) {
+        debug!(
+            ?err,
+            xid = surface.window_id(),
+            hidden,
+            "failed to update X11 hidden state"
         );
     }
 }
@@ -428,10 +887,15 @@ impl XWaylandShellHandler for CompositorState {
             // a `WlSurface` during `map_window_request`, deliver keyboard focus now.
             if self.core.windows.focused() == Some(window_id)
                 && !self.has_exclusive_layer_focus()
+                && !self.is_session_locked()
                 && let Some(keyboard) = self.seat.get_keyboard()
             {
                 let serial = SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, Some(wl_surface), serial);
+                keyboard.set_focus(
+                    self,
+                    Some(KeyboardFocusTarget::x11(surface, wl_surface)),
+                    serial,
+                );
             }
             return;
         }
@@ -475,6 +939,9 @@ impl XwmHandler for CompositorState {
     }
 
     fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if !self.protocols.xwayland.randr_primary_synced {
+            sync_randr_primary_output(self);
+        }
         if surface.is_override_redirect() {
             return;
         }
@@ -513,7 +980,7 @@ impl XwmHandler for CompositorState {
         y: Option<i32>,
         w: Option<u32>,
         h: Option<u32>,
-        _reorder: Option<Reorder>,
+        reorder: Option<Reorder>,
     ) {
         if surface.is_override_redirect() {
             if let Err(err) = surface.configure(None) {
@@ -526,8 +993,11 @@ impl XwmHandler for CompositorState {
             return;
         }
 
+        let x = sanitize_x11_configure_coord(x);
+        let y = sanitize_x11_configure_coord(y);
+
         if let Some(window_id) = find_window_id_by_x11_surface(self, &surface) {
-            handle_managed_configure_request(self, window_id, &surface, x, y, w, h);
+            handle_managed_configure_request(self, window_id, &surface, x, y, w, h, reorder);
             return;
         }
 
@@ -583,7 +1053,10 @@ impl XwmHandler for CompositorState {
     fn property_notify(&mut self, _xwm: XwmId, surface: X11Surface, property: WmWindowProperty) {
         if !matches!(
             property,
-            WmWindowProperty::Title | WmWindowProperty::Class | WmWindowProperty::MotifHints
+            WmWindowProperty::Title
+                | WmWindowProperty::Class
+                | WmWindowProperty::MotifHints
+                | WmWindowProperty::Hints
         ) {
             return;
         }
@@ -594,6 +1067,13 @@ impl XwmHandler for CompositorState {
             let has_ssd =
                 xwayland_window_wants_ssd(surface.is_override_redirect(), surface.is_decorated());
             self.set_window_ssd(window_id, has_ssd);
+            return;
+        }
+        if property == WmWindowProperty::Hints {
+            // In Smithay 0.7, ICCCM `XUrgencyHint` changes arrive under `WmWindowProperty::Hints`
+            // (`X11Surface::hints().map(|h| h.urgent)` — there is no separate `Urgency` variant).
+            let urgent = is_x11_surface_urgent(&surface);
+            self.set_window_urgent(window_id, urgent);
             return;
         }
         let app_id = extract_app_id(&surface.class(), &surface.instance());
@@ -710,7 +1190,9 @@ impl XwmHandler for CompositorState {
             .seat
             .get_keyboard()
             .and_then(|kbd| kbd.current_focus())
-            .is_some_and(|surface| is_xwayland_surface(&surface));
+            .is_some_and(|target| {
+                target.x11_surface().is_some() || is_xwayland_surface(target.wl_surface_ref())
+            });
 
         let pointer_is_xwayland = self
             .seat
@@ -776,11 +1258,31 @@ impl XwmHandler for CompositorState {
         }
     }
 
+    fn randr_primary_output_change(&mut self, _xwm: XwmId, output_name: Option<String>) {
+        debug!(?output_name, "XWayland RandR primary output changed");
+        let desired_name = self
+            .output_for_role(MonitorRole::Primary)
+            .map(|(_, output)| output.name());
+        self.protocols
+            .xwayland
+            .randr_primary_output
+            .clone_from(&output_name);
+        if should_reassert_randr_primary(output_name.as_deref(), desired_name.as_deref()) {
+            self.protocols.xwayland.randr_primary_synced = false;
+            sync_randr_primary_output(self);
+        } else {
+            self.protocols.xwayland.randr_primary_synced = true;
+        }
+    }
+
     fn disconnected(&mut self, _xwm: XwmId) {
         warn!("X11Wm lost connection to XWayland server");
         self.protocols.xwayland.connected = false;
         self.protocols.xwayland.display_name = None;
+        self.protocols.xwayland.randr_primary_output = None;
+        self.protocols.xwayland.randr_primary_synced = false;
         self.protocols.xwayland.pending_selection_sends.clear();
+        self.protocols.xwayland.last_xresources_payload = None;
     }
 }
 
@@ -968,6 +1470,7 @@ macro_rules! delegate_xwm_backend {
                     window,
                     property,
                 );
+                ($on_dirty)(self);
             }
 
             fn maximize_request(
@@ -1062,6 +1565,7 @@ macro_rules! delegate_xwm_backend {
                     button,
                     resize_edge,
                 );
+                ($on_dirty)(self);
             }
 
             fn move_request(
@@ -1076,6 +1580,7 @@ macro_rules! delegate_xwm_backend {
                     window,
                     button,
                 );
+                ($on_dirty)(self);
             }
 
             fn allow_selection_access(
@@ -1194,6 +1699,7 @@ fn resolve_x11_initial_mode(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
     if let Some(existing_id) = find_window_id_by_x11_surface(state, &surface) {
         remap_existing_x11_window(state, existing_id, &surface);
@@ -1268,6 +1774,7 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
         floating_rect: placement.floating_rect,
         is_dialog,
         minimized: false,
+        urgent: false,
     };
     let has_ssd = xwayland_window_wants_ssd(surface.is_override_redirect(), surface.is_decorated());
     let initial_rect = record.effective_rect_on(output_record, SPLIT_GAP_PX);
@@ -1283,28 +1790,44 @@ fn map_managed_x11_window(state: &mut CompositorState, surface: X11Surface) {
         );
     }
 
+    finalize_mapped_x11_window(state, window_id, surface, ssd_layout, mode, output_id);
+    debug!(?window_id, ?output_id, ?initial_rect, ?mode, source = ?placement.source, is_dialog, "mapped managed X11 window");
+}
+
+fn finalize_mapped_x11_window(
+    state: &mut CompositorState,
+    window_id: WindowId,
+    surface: X11Surface,
+    ssd_layout: SsdLayout,
+    mode: WindowMode,
+    output_id: gwm_core::OutputId,
+) {
     let should_focus = !state.has_exclusive_layer_focus();
+    let initial_urgent = is_x11_surface_urgent(&surface);
     configure_x11_window(&surface, ssd_layout.content_rect, mode, should_focus);
 
     let window = Window::new_x11_window(surface);
     window.user_data().insert_if_missing(|| window_id);
     state.desktop.windows.insert(window_id, window.clone());
     state.desktop.space.map_element(
-        window.clone(),
+        window,
         (ssd_layout.content_rect.x, ssd_layout.content_rect.y),
         true,
     );
-    state.protocols.xwayland.raise_window(&window);
 
     if should_focus {
         let serial = SERIAL_COUNTER.next_serial();
         state.raise_and_focus_window(window_id, serial);
+    } else {
+        sync_stacking_order(state);
+        if initial_urgent {
+            state.set_window_urgent(window_id, true);
+        }
     }
     state.mark_output_dirty(output_id);
     if let Some(snap) = state.window_snapshot(window_id) {
         state.emit_ipc_event(&IpcEvent::WindowOpened { window: snap });
     }
-    debug!(?window_id, ?output_id, ?initial_rect, ?mode, source = ?placement.source, is_dialog, "mapped managed X11 window");
 }
 
 fn map_override_redirect_x11_window(state: &mut CompositorState, surface: X11Surface) {
@@ -1321,6 +1844,7 @@ fn map_override_redirect_x11_window(state: &mut CompositorState, surface: X11Sur
             .space
             .map_element(existing.clone(), (geo.loc.x, geo.loc.y), false);
         state.desktop.space.raise_element(&existing, false);
+        sync_stacking_order(state);
         state.mark_rect_outputs_dirty(geo);
         return;
     }
@@ -1334,6 +1858,7 @@ fn map_override_redirect_x11_window(state: &mut CompositorState, surface: X11Sur
         .map_element(window.clone(), (geo.loc.x, geo.loc.y), false);
     state.desktop.space.raise_element(&window, false);
     state.desktop.override_redirect_windows.push(window);
+    sync_stacking_order(state);
     state.mark_rect_outputs_dirty(geo);
 
     trace!(?geo, "mapped override-redirect X11 window");
@@ -1367,6 +1892,7 @@ fn unmap_x11_surface(state: &mut CompositorState, surface: &X11Surface, mark_unm
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_managed_configure_request(
     state: &mut CompositorState,
     window_id: WindowId,
@@ -1375,6 +1901,7 @@ fn handle_managed_configure_request(
     y: Option<i32>,
     w: Option<u32>,
     h: Option<u32>,
+    reorder: Option<Reorder>,
 ) {
     let Some((output_id, mode, effective_rect)) =
         state.core.windows.get(window_id).and_then(|record| {
@@ -1390,40 +1917,79 @@ fn handle_managed_configure_request(
     };
 
     let has_ssd = state.window_has_ssd(window_id);
-    match mode {
-        WindowMode::Floating(current) => {
-            let current_layout = SsdLayout::compute(current, has_ssd, mode);
-            let titlebar_h = current_layout.titlebar_height();
-            let merged_content = merge_configure_request(current_layout.content_rect, x, y, w, h);
-            let merged_outer = LogicalRect::new(
-                merged_content.x,
-                merged_content.y.saturating_sub(titlebar_h),
-                merged_content.w,
-                merged_content.h.saturating_add(titlebar_h),
-            );
-            let clamped = state
-                .core
-                .topology
-                .get(output_id)
-                .map_or(merged_outer, |out| {
-                    merged_outer.clamp_position_within(out.usable_bounds)
-                });
-            if let Some(record) = state.core.windows.get_mut(window_id) {
-                record.floating_rect = clamped;
-                record.mode = WindowMode::Floating(clamped);
-            }
-            state.apply_window_rect(window_id, clamped, WindowMode::Floating(clamped));
-        }
-        WindowMode::Maximized | WindowMode::Fullscreen { .. } | WindowMode::Snapped(_) => {
-            // Re-assert compositor-owned bounds so X11 apps cannot escape maximized/snapped layout.
-            let content_rect = SsdLayout::compute(effective_rect, has_ssd, mode).content_rect;
-            if let Err(err) = surface.configure(logical_rect_to_x11(content_rect)) {
-                debug!(
-                    ?err,
-                    xid = surface.window_id(),
-                    "failed to re-assert X11 managed geometry on configure_request"
+    let interactive_grab_owns_window = state.grab_owns_cursor_mapping
+        && (state.active_drag_window == Some(window_id)
+            || state.active_resize_window == Some(window_id));
+    let has_geometry_request = x.is_some() || y.is_some() || w.is_some() || h.is_some();
+
+    if has_geometry_request {
+        match mode {
+            WindowMode::Floating(current) if !interactive_grab_owns_window => {
+                let current_layout = SsdLayout::compute(current, has_ssd, mode);
+                let titlebar_h = current_layout.titlebar_height();
+                let merged_content =
+                    merge_configure_request(current_layout.content_rect, x, y, w, h);
+                let merged_outer = LogicalRect::new(
+                    merged_content.x,
+                    merged_content.y.saturating_sub(titlebar_h),
+                    merged_content.w,
+                    merged_content.h.saturating_add(titlebar_h),
                 );
+                let clamped = state
+                    .core
+                    .topology
+                    .get(output_id)
+                    .map_or(merged_outer, |out| {
+                        merged_outer.clamp_position_within(out.usable_bounds)
+                    });
+                if let Some(record) = state.core.windows.get_mut(window_id) {
+                    record.floating_rect = clamped;
+                    record.mode = WindowMode::Floating(clamped);
+                }
+                state.apply_window_rect(window_id, clamped, WindowMode::Floating(clamped));
             }
+            WindowMode::Floating(_)
+            | WindowMode::Maximized
+            | WindowMode::Fullscreen { .. }
+            | WindowMode::Snapped(_) => {
+                // Re-assert compositor-owned bounds so X11 apps cannot escape maximized/snapped
+                // layout or fight an active interactive move/resize drag.
+                let content_rect = SsdLayout::compute(effective_rect, has_ssd, mode).content_rect;
+                if let Err(err) = surface.configure(logical_rect_to_x11(content_rect)) {
+                    debug!(
+                        ?err,
+                        xid = surface.window_id(),
+                        "failed to re-assert X11 managed geometry on configure_request"
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(reorder_req) = reorder {
+        let focused_id = state.core.windows.focused();
+        let other_fullscreen_focused = focused_id.is_some_and(|fid| {
+            fid != window_id
+                && state
+                    .core
+                    .windows
+                    .get(fid)
+                    .is_some_and(|r| !r.minimized && matches!(r.mode, WindowMode::Fullscreen { .. }))
+        });
+        match classify_x11_raise_request(
+            reorder_req,
+            other_fullscreen_focused,
+            state.has_exclusive_layer_focus(),
+            state.is_session_locked(),
+        ) {
+            X11RaiseDisposition::RaiseAndFocus => {
+                let serial = SERIAL_COUNTER.next_serial();
+                state.raise_and_focus_window(window_id, serial);
+            }
+            X11RaiseDisposition::MarkUrgent => {
+                state.set_window_urgent(window_id, true);
+            }
+            X11RaiseDisposition::Ignore => {}
         }
     }
 }
@@ -1447,10 +2013,164 @@ fn find_window_id_by_x11_id(state: &CompositorState, xid: X11Window) -> Option<W
     })
 }
 
-fn is_xwayland_surface(surface: &WlSurface) -> bool {
+/// Returns `true` when `surface` belongs to the `XWayland` server client.
+#[must_use]
+pub(crate) fn is_xwayland_surface(surface: &WlSurface) -> bool {
     surface
         .client()
         .is_some_and(|client| client.get_data::<XWaylandClientData>().is_some())
+}
+
+/// Returns `true` when `surface`'s ICCCM `WM_HINTS` currently carries the `XUrgencyHint` flag.
+#[must_use]
+pub(crate) fn is_x11_surface_urgent(surface: &X11Surface) -> bool {
+    surface.hints().is_some_and(|hints| hints.urgent)
+}
+
+/// Returns `true` when a reported `XRandR` primary output diverges from the compositor's desired
+/// `MonitorRole::Primary` output and should be re-asserted via `X11Wm::set_randr_primary_output`.
+#[must_use]
+pub(crate) fn should_reassert_randr_primary(
+    reported_primary: Option<&str>,
+    desired_primary: Option<&str>,
+) -> bool {
+    desired_primary.is_some() && reported_primary != desired_primary
+}
+
+/// Computes the logical Xft DPI integer (`round(96.0 * scale)` clamped to `[48, 384]`).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn compute_logical_dpi(output_scale: f64) -> i32 {
+    let clamped_scale = if output_scale.is_finite() {
+        output_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (BASE_XFT_DPI * clamped_scale).round() as i32
+}
+
+/// Computes the XSETTINGS `Xft/DPI` fixed-point value (`round(96.0 * scale) * 1024`).
+#[must_use]
+pub(crate) fn compute_xft_dpi(output_scale: f64) -> i32 {
+    compute_logical_dpi(output_scale).saturating_mul(XFT_DPI_SCALE)
+}
+
+/// Formats the `xrdb -merge` payload published to the X11 root `RESOURCE_MANAGER` property so
+/// libXcursor, SDL2, Wine, and legacy X11 toolkits inherit `gwm`'s cursor theme, size, and DPI.
+#[must_use]
+pub(crate) fn build_xresources_payload(
+    cursor_theme: &str,
+    cursor_size: u32,
+    output_scale: f64,
+) -> String {
+    let sanitized_theme: String = cursor_theme
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let effective_theme = if sanitized_theme.is_empty() {
+        crate::cursor::DEFAULT_XCURSOR_THEME
+    } else {
+        sanitized_theme.as_str()
+    };
+    let effective_size = cursor_size.max(1);
+    let dpi = compute_logical_dpi(output_scale);
+
+    format!(
+        "Xcursor.theme: {effective_theme}\n\
+         Xcursor.size: {effective_size}\n\
+         Xft.dpi: {dpi}\n\
+         Xft.antialias: 1\n\
+         Xft.hinting: 1\n\
+         Xft.hintstyle: hintslight\n\
+         Xft.rgba: none\n"
+    )
+}
+
+/// Builds the desktop `XSETTINGS` payload published via `X11Wm::set_xsettings` so legacy X11,
+/// GTK2/GTK3, and Wine apps match `gwm`'s cursor theme, DPI, font rendering, and dark theme.
+#[must_use]
+pub(crate) fn build_desktop_xsettings(
+    cursor_theme: &str,
+    cursor_size: u32,
+    output_scale: f64,
+    gtk_theme_override: Option<&str>,
+) -> Vec<(String, XSettingsValue)> {
+    let cursor_theme = cursor_theme.trim();
+    let effective_cursor_theme = if cursor_theme.is_empty() {
+        crate::cursor::DEFAULT_XCURSOR_THEME
+    } else {
+        cursor_theme
+    };
+    let cursor_size_i32 = i32::try_from(cursor_size).unwrap_or(24).max(1);
+    let theme_name = gtk_theme_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_XSETTINGS_THEME);
+    let xft_dpi = compute_xft_dpi(output_scale);
+
+    vec![
+        (
+            String::from("Gtk/CursorThemeName"),
+            XSettingsValue::String(effective_cursor_theme.to_owned()),
+        ),
+        (
+            String::from("Gtk/CursorThemeSize"),
+            XSettingsValue::Integer(cursor_size_i32),
+        ),
+        (String::from("Xft/DPI"), XSettingsValue::Integer(xft_dpi)),
+        (String::from("Xft/Antialias"), XSettingsValue::Integer(1)),
+        (String::from("Xft/Hinting"), XSettingsValue::Integer(1)),
+        (
+            String::from("Xft/HintStyle"),
+            XSettingsValue::String(String::from("hintslight")),
+        ),
+        // Match gwm's `Subpixel::None` (RWBG WOLED panel avoids RGB subpixel color fringing).
+        (
+            String::from("Xft/RGBA"),
+            XSettingsValue::String(String::from("none")),
+        ),
+        (
+            String::from("Net/ThemeName"),
+            XSettingsValue::String(theme_name.to_owned()),
+        ),
+        (
+            String::from("Net/IconThemeName"),
+            XSettingsValue::String(String::from(DEFAULT_XSETTINGS_THEME)),
+        ),
+        (
+            String::from("Gtk/ApplicationPreferDarkTheme"),
+            XSettingsValue::Integer(1),
+        ),
+        (
+            String::from("Gtk/FontName"),
+            XSettingsValue::String(String::from(DEFAULT_XSETTINGS_FONT)),
+        ),
+        (
+            String::from("Gtk/DecorationLayout"),
+            XSettingsValue::String(String::from(DEFAULT_XSETTINGS_DECORATION_LAYOUT)),
+        ),
+    ]
+}
+
+/// Validates an XSETTINGS key name against the freedesktop XSETTINGS 0.5 / Smithay `XSettings::set`
+/// grammar (only ASCII alphanumeric, `/`, `_`; no empty/leading/trailing/double slashes; no
+/// leading digit in any segment).
+#[cfg(test)]
+#[must_use]
+fn is_valid_xsettings_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_')
+        && name
+            .split('/')
+            .all(|seg| !seg.is_empty() && !seg.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Extracts canonical `app_id` from X11 `WM_CLASS` (`class` preferred over `instance`).
@@ -1512,6 +2232,56 @@ pub(crate) fn preferred_dialog_size(
         ));
     }
     None
+}
+
+/// Disposition for an X11 `ConfigureRequest` stacking reorder (`XRaiseWindow` / `XMapRaised`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum X11RaiseDisposition {
+    /// Raise and focus the requesting window immediately (e.g. re-invoking Steam).
+    RaiseAndFocus,
+    /// Surface attention via urgency without stealing focus from an active fullscreen window.
+    MarkUrgent,
+    /// Ignore the stacking request.
+    Ignore,
+}
+
+/// Evaluates whether an X11 `ConfigureRequest` stacking reorder should raise & focus the window.
+#[must_use]
+pub(crate) const fn classify_x11_raise_request(
+    reorder: Reorder,
+    other_fullscreen_focused: bool,
+    exclusive_layer_focus: bool,
+    session_locked: bool,
+) -> X11RaiseDisposition {
+    if !matches!(reorder, Reorder::Top) {
+        return X11RaiseDisposition::Ignore;
+    }
+    if session_locked || exclusive_layer_focus {
+        return X11RaiseDisposition::Ignore;
+    }
+    if other_fullscreen_focused {
+        return X11RaiseDisposition::MarkUrgent;
+    }
+    X11RaiseDisposition::RaiseAndFocus
+}
+
+/// Drops SDL2 sentinel window positions (`SDL_WINDOWPOS_UNDEFINED_MASK = 0x1FFF0000`,
+/// `SDL_WINDOWPOS_CENTERED_MASK = 0x2FFF0000`) if they leak into an X11 `ConfigureRequest`.
+#[must_use]
+pub(crate) const fn sanitize_x11_configure_coord(coord: Option<i32>) -> Option<i32> {
+    const SDL_WINDOWPOS_UNDEFINED_MASK: i32 = 0x1FFF_0000;
+    const SDL_WINDOWPOS_CENTERED_MASK: i32 = 0x2FFF_0000;
+    const SDL_WINDOWPOS_MASK: i32 = 0xFFFF_0000u32.cast_signed();
+
+    match coord {
+        Some(v)
+            if (v & SDL_WINDOWPOS_MASK) == SDL_WINDOWPOS_UNDEFINED_MASK
+                || (v & SDL_WINDOWPOS_MASK) == SDL_WINDOWPOS_CENTERED_MASK =>
+        {
+            None
+        }
+        other => other,
+    }
 }
 
 /// Converts a `gwm_core::LogicalRect` into a Smithay logical [`Rectangle`] with positive size.
@@ -1684,5 +2454,180 @@ mod tests {
         // Override-redirect popups/tooltips never get SSD regardless of Motif hints.
         assert!(!xwayland_window_wants_ssd(true, false));
         assert!(!xwayland_window_wants_ssd(true, true));
+    }
+
+    #[test]
+    fn compute_xft_dpi_scales_cleanly_and_handles_edge_values() {
+        assert_eq!(compute_xft_dpi(1.0), 96 * 1024);
+        assert_eq!(compute_xft_dpi(1.5), 144 * 1024);
+        assert_eq!(compute_xft_dpi(2.0), 192 * 1024);
+        assert_eq!(compute_xft_dpi(f64::NAN), 96 * 1024);
+        assert_eq!(compute_xft_dpi(f64::INFINITY), 96 * 1024);
+        assert_eq!(compute_xft_dpi(0.01), 48 * 1024);
+        assert_eq!(compute_xft_dpi(10.0), 384 * 1024);
+    }
+
+    #[test]
+    fn build_desktop_xsettings_populates_valid_cursor_dpi_and_theme_keys() {
+        let settings = build_desktop_xsettings("macOS-White", 24, 1.0, None);
+        assert!(!settings.is_empty());
+
+        for (name, _) in &settings {
+            assert!(
+                is_valid_xsettings_name(name),
+                "invalid XSETTINGS key name: {name}"
+            );
+        }
+
+        let find_str = |key: &str| {
+            settings.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                (k, XSettingsValue::String(s)) if k == key => Some(s.as_str()),
+                _ => None,
+            })
+        };
+        let find_int = |key: &str| {
+            settings.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                (k, XSettingsValue::Integer(i)) if k == key => Some(*i),
+                _ => None,
+            })
+        };
+
+        assert_eq!(find_str("Gtk/CursorThemeName"), Some("macOS-White"));
+        assert_eq!(find_int("Gtk/CursorThemeSize"), Some(24));
+        assert_eq!(find_int("Xft/DPI"), Some(96 * 1024));
+        assert_eq!(find_str("Net/ThemeName"), Some(DEFAULT_XSETTINGS_THEME));
+        assert_eq!(find_int("Gtk/ApplicationPreferDarkTheme"), Some(1));
+        assert_eq!(find_str("Xft/RGBA"), Some("none"));
+
+        // Explicit GTK_THEME override and blank cursor theme fallback.
+        let custom = build_desktop_xsettings("   ", 32, 2.0, Some("Adwaita-dark"));
+        assert!(custom.iter().any(|(k, v)| matches!(
+            (k.as_str(), v),
+            ("Gtk/CursorThemeName", XSettingsValue::String(s))
+                if s == crate::cursor::DEFAULT_XCURSOR_THEME
+        )));
+        assert!(custom.iter().any(|(k, v)| matches!(
+            (k.as_str(), v),
+            ("Net/ThemeName", XSettingsValue::String(s)) if s == "Adwaita-dark"
+        )));
+        assert!(custom.iter().any(|(k, v)| matches!(
+            (k.as_str(), v),
+            ("Xft/DPI", XSettingsValue::Integer(dpi)) if *dpi == 192 * 1024
+        )));
+    }
+
+    #[test]
+    fn randr_primary_reassert_policy_avoids_ping_pong_and_enforces_primary() {
+        assert!(!should_reassert_randr_primary(Some("DP-1"), Some("DP-1")));
+        assert!(should_reassert_randr_primary(
+            Some("HDMI-A-1"),
+            Some("DP-1")
+        ));
+        assert!(should_reassert_randr_primary(None, Some("DP-1")));
+        assert!(!should_reassert_randr_primary(Some("DP-1"), None));
+        assert!(!should_reassert_randr_primary(None, None));
+    }
+
+    #[test]
+    fn disconnected_xwayland_state_handles_desktop_sync_gracefully() {
+        let mut xw = XWaylandState::default();
+        assert!(!xw.is_connected());
+        assert_eq!(xw.randr_primary_output(), None);
+
+        let cursor = crate::cursor::CursorState::new("__gwm_nonexistent_theme_9999__", 24);
+        assert!(!xw.apply_default_cursor(cursor.default_x11_cursor()));
+        assert!(!xw.apply_xsettings(build_desktop_xsettings("Adwaita", 24, 1.0, None)));
+        assert!(!xw.set_randr_primary_output(None));
+        xw.mark_randr_primary_stale();
+        assert_eq!(xw.randr_primary_output(), None);
+    }
+
+    #[test]
+    fn pending_display_is_exposed_before_x11wm_ready_without_marking_connected() {
+        let mut xw = XWaylandState::default();
+        assert_eq!(xw.display_name(), None);
+        assert!(!xw.is_connected());
+
+        xw.set_pending_display(String::from(":0"));
+        assert_eq!(xw.display_name(), Some(":0"));
+        assert!(!xw.is_connected());
+
+        xw.display_name = None;
+        assert_eq!(xw.display_name(), None);
+        assert!(!xw.is_connected());
+    }
+
+    #[test]
+    fn sanitize_x11_configure_coord_filters_sdl_sentinels_and_preserves_valid_coords() {
+        // SDL_WINDOWPOS_UNDEFINED (0x1FFF0000 | display) and SDL_WINDOWPOS_CENTERED (0x2FFF0000 | display)
+        assert_eq!(sanitize_x11_configure_coord(Some(0x1FFF_0000)), None);
+        assert_eq!(sanitize_x11_configure_coord(Some(0x1FFF_0001)), None);
+        assert_eq!(sanitize_x11_configure_coord(Some(805_240_832)), None); // 0x2FFF_0000
+        assert_eq!(sanitize_x11_configure_coord(Some(0x2FFF_0001)), None);
+        assert_eq!(sanitize_x11_configure_coord(None), None);
+        assert_eq!(sanitize_x11_configure_coord(Some(0)), Some(0));
+        assert_eq!(sanitize_x11_configure_coord(Some(2560)), Some(2560));
+        assert_eq!(sanitize_x11_configure_coord(Some(-120)), Some(-120));
+    }
+
+    #[test]
+    fn classify_x11_raise_request_honors_top_without_stealing_fullscreen_or_lock_focus() {
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Top, false, false, false),
+            X11RaiseDisposition::RaiseAndFocus
+        );
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Top, true, false, false),
+            X11RaiseDisposition::MarkUrgent
+        );
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Top, false, true, false),
+            X11RaiseDisposition::Ignore
+        );
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Top, false, false, true),
+            X11RaiseDisposition::Ignore
+        );
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Bottom, false, false, false),
+            X11RaiseDisposition::Ignore
+        );
+        assert_eq!(
+            classify_x11_raise_request(Reorder::Above(42), false, false, false),
+            X11RaiseDisposition::Ignore
+        );
+    }
+
+    #[test]
+    fn build_xresources_payload_formats_cursor_and_xft_and_sanitizes_control_chars() {
+        let payload = build_xresources_payload("macOS-White", 24, 1.0);
+        assert!(payload.contains("Xcursor.theme: macOS-White\n"));
+        assert!(payload.contains("Xcursor.size: 24\n"));
+        assert!(payload.contains("Xft.dpi: 96\n"));
+        assert!(payload.contains("Xft.rgba: none\n"));
+
+        let fallback = build_xresources_payload("  \n\t ", 0, 2.0);
+        assert!(fallback.contains(&format!(
+            "Xcursor.theme: {}\n",
+            crate::cursor::DEFAULT_XCURSOR_THEME
+        )));
+        assert!(fallback.contains("Xcursor.size: 1\n"));
+        assert!(fallback.contains("Xft.dpi: 192\n"));
+
+        let injected = build_xresources_payload("macOS-White\nXft.dpi: 999", 24, 1.0);
+        assert!(injected.contains("Xcursor.theme: macOS-White\n"));
+        assert_eq!(injected.matches("Xft.dpi:").count(), 1);
+        assert!(!injected.contains("999"));
+    }
+
+    #[test]
+    fn xresources_cache_deduplicates_when_connected_and_skips_when_disconnected() {
+        let mut xw = XWaylandState::default();
+        assert!(!xw.mark_xresources_if_changed("Xcursor.theme: macOS-White\n"));
+
+        xw.connected = true;
+        assert!(xw.mark_xresources_if_changed("Xcursor.theme: macOS-White\n"));
+        assert!(!xw.mark_xresources_if_changed("Xcursor.theme: macOS-White\n"));
+        assert!(xw.mark_xresources_if_changed("Xcursor.theme: Adwaita\n"));
     }
 }

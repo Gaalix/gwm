@@ -27,14 +27,15 @@ pub use color::{
     MasteringDisplayMetadata, SurfaceImageDescription, TransferFunction,
 };
 pub use config::{
-    AccelProfile, CommandConfig, DEFAULT_STARTUP_DELAY_MS, GwmConfig, IdleConfig, InputConfig,
-    KeyAction, KeybindingSpec, Modifier, ModifierFlags, RuleMode, RuntimeConfig, ShaderConfig,
-    StartupAppConfig, StartupAppMode, VrrConfig, VrrMode, WindowRule, default_keybindings,
-    default_vrr_allow_app_ids,
+    AccelProfile, CommandConfig, DEFAULT_LOCK_COMMAND, DEFAULT_STARTUP_DELAY_MS, GwmConfig,
+    IdleConfig, InputConfig, KeyAction, KeybindingSpec, Modifier, ModifierFlags, RuleMode,
+    RuntimeConfig, ScrollMethod, ShaderConfig, StartupAppConfig, StartupAppMode, VrrConfig,
+    VrrMode, WindowRule, default_keybindings, default_vrr_allow_app_ids,
 };
 pub use decoration::{
     SSD_BORDER_WIDTH, SSD_BUTTON_RIGHT_INSET, SSD_BUTTON_WIDTH, SSD_CORNER_RADIUS,
-    SSD_TITLEBAR_HEIGHT, SsdButton, SsdHit, SsdLayout,
+    SSD_RESIZE_CORNER_SIZE, SSD_RESIZE_INNER_MARGIN, SSD_RESIZE_OUTER_MARGIN, SSD_TITLEBAR_HEIGHT,
+    SsdButton, SsdHit, SsdLayout, SsdResizeEdge,
 };
 pub use error::CoreError;
 pub use geometry::{
@@ -48,9 +49,9 @@ pub use ipc::{
     decode_ndjson_line, encode_ndjson_line,
 };
 pub use memory::{
-    DEFAULT_DIALOG_SIZE, FLOATING_CASCADE_OFFSET_PX, InitialPlacement, PersistedMode,
-    PlacementRequest, PlacementSource, WindowMemoryEntry, WindowMemoryStore,
-    resolve_initial_placement,
+    DEFAULT_DIALOG_SIZE, FLOATING_CASCADE_OFFSET_PX, InitialPlacement, MEMORY_TAG_SEPARATOR,
+    PersistedMode, PlacementRequest, PlacementSource, WindowMemoryEntry, WindowMemoryStore,
+    format_memory_key, resolve_initial_placement, resolve_initial_placement_with_tag,
 };
 pub use pointer::{
     CoalesceAction, CoalescedAbsoluteMotion, CoalescedMotion, CoalescedRelativeMotion,
@@ -64,5 +65,5 @@ pub use snap::{
     evaluate_drag_snap, evaluate_drag_snap_on_output, output_local_usable_bounds, snap_pill_rect,
 };
 pub use switcher::WindowSwitcherState;
-pub use topology::{CursorMoveResult, MonitorSpec, OutputRecord, Topology};
+pub use topology::{CursorMoveResult, MonitorSpec, OutputPhysicalInfo, OutputRecord, Topology};
 pub use window::{WindowArena, WindowMode, WindowRecord};

@@ -173,7 +173,7 @@ PanelWindow {
                             color: isSelected
                                 ? (isPressed
                                     ? Theme.accentSoftPressed
-                                    : (isHovered ? Theme.accentSoftHover : Theme.accentSoft))
+                                    : (isHovered ? Theme.accentSoftHover : Theme.accentSoftOpaque))
                                 : (isPressed
                                     ? Theme.bgPressed
                                     : (isHovered ? Theme.bgElevatedHover : "transparent"))

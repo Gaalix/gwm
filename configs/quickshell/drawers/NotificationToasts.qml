@@ -9,12 +9,25 @@ import "../components"
 PanelWindow {
     id: root
 
+    property bool keepMapped: false
     property var contextToastId: null
     property var entryCache: ({})
     property int syncTick: 0
 
-    visible: (toastModel.count > 0 || NotificationService.activeToasts.length > 0) && Quickshell.screens.length > 0
+    readonly property bool hasToasts: toastModel.count > 0 || NotificationService.activeToasts.length > 0
+    readonly property bool hasInteractiveToasts: NotificationService.activeToasts.length > 0
+
+    // Keep HDMI-A-1 toast surface persistently mapped (empty click-through mask when idle)
+    // to eliminate NVIDIA EGL/QtWayland sync_file FD leaks across high-churn toast cycles.
+    visible: (root.keepMapped || root.hasToasts) && Quickshell.screens.length > 0
     color: "transparent"
+
+    mask: Region {
+        x: 0
+        y: 0
+        width: root.hasInteractiveToasts ? root.width : 0
+        height: root.hasInteractiveToasts ? root.height : 0
+    }
 
     anchors {
         top: true
@@ -169,6 +182,7 @@ PanelWindow {
 
     Column {
         id: toastColumn
+        visible: root.hasToasts
         width: parent.width
         spacing: Theme.spacingSm
 

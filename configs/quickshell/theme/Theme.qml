@@ -20,7 +20,9 @@ Singleton {
     readonly property color bgHoverTransparent: Qt.rgba(1.0, 1.0, 1.0, 0.0)
     readonly property color bgHover: Qt.rgba(1.0, 1.0, 1.0, 0.085)
     readonly property color bgActive: Qt.rgba(1.0, 1.0, 1.0, 0.13)
-    readonly property color bgPressed: Qt.rgba(1.0, 1.0, 1.0, 0.13)
+    // Opaque obsidian pressed tone so ColorAnimation with bgSurfaceHover/bgElevatedHover/accentSoft*
+    // never interpolates non-premultiplied RGBA through bright gray.
+    readonly property color bgPressed: "#282834"
     readonly property color bgScrim: Qt.rgba(0.0, 0.0, 0.0, 0.56)
 
     // Whisper-quiet translucent hairlines (avoid harsh bright boxes)
@@ -131,6 +133,10 @@ Singleton {
         "prev": '<polygon points="19 20 9 12 19 4 19 20" fill="currentColor" stroke="none"/><line x1="5" y1="5" x2="5" y2="19"/>',
         "next": '<polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"/><line x1="19" y1="5" x2="19" y2="19"/>',
         "music": '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+        "shuffle": '<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>',
+        "repeat": '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+        "repeat-one": '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M11 10h1v4"/>',
+        "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
 
         // Audio / PipeWire
         "volume-high": '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',

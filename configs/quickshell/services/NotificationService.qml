@@ -318,6 +318,24 @@ Singleton {
         }
     }
 
+    function dismissApp(appName) {
+        if (!appName)
+            return;
+        const key = String(appName).trim().toLowerCase();
+        if (key.length === 0)
+            return;
+        const removed = history.filter(h => (h.appName || "System").trim().toLowerCase() === key);
+        activeToasts = activeToasts.filter(t => (t.appName || "System").trim().toLowerCase() !== key);
+        history = history.filter(h => (h.appName || "System").trim().toLowerCase() !== key);
+        _prunePausedToasts();
+        for (let i = 0; i < removed.length; i++) {
+            const n = removed[i].notification;
+            if (n && typeof n.dismiss === "function") {
+                n.dismiss();
+            }
+        }
+    }
+
     function clearAll() {
         const snapshot = history.slice();
         _pausedToasts = ({});

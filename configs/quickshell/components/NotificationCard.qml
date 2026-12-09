@@ -12,11 +12,13 @@ Rectangle {
 
     // Notification entry object from NotificationService (history / activeToasts item).
     property var entry: null
-    // True for floating toasts (border + elevated fill + context strip); false for drawer rows.
+    // True for floating toasts (bgElevated + left urgency accent); false for drawer cards (bgInteractive).
     property bool isToast: false
-    // Optional bottom hairline divider when stacked inside NotificationDrawer.
+    // Optional bottom hairline divider (unused for boxed cards, preserved for compatibility).
     property bool showDivider: false
-    // Controls inline Mute / Dismiss context strip (used in toast mode).
+    // Hide repeated [icon] AppName header when rendered inside an expanded app group in NotificationDrawer.
+    property bool hideAppHeader: false
+    // Controls inline Mute / Dismiss context strip (toggled via right-click).
     property bool contextStripOpen: false
     // When true, right-clicking toggles contextStripOpen locally; set false if parent coordinates exclusivity.
     property bool manageContextStrip: true
@@ -24,14 +26,22 @@ Rectangle {
     property bool interactive: true
 
     readonly property bool isCritical: !!entry && entry.urgency === NotificationUrgency.Critical
-    readonly property bool hovered: cardHover.hovered || dismissBtn.hovered
+    readonly property bool hovered: cardHover.hovered || dismissBtn.hovered || dismissBtnCompact.hovered
     readonly property string resolvedIconSrc: resolveNotifIcon(entry)
     readonly property string appNameText: (entry && entry.appName && entry.appName.length > 0)
         ? entry.appName
         : (isToast ? "Notification" : "System")
-    readonly property string summaryText: (entry && entry.summary) ? entry.summary : ""
-    readonly property string bodyText: (entry && entry.body) ? entry.body : ""
-    readonly property string imageSrc: (entry && entry.image) ? entry.image : ""
+    readonly property string summaryText: (entry && entry.summary) ? entry.summary.trim() : ""
+    readonly property string bodyText: (entry && entry.body) ? entry.body.trim() : ""
+    readonly property bool duplicateSummary: summaryText.length > 0
+        && summaryText.toLowerCase() === appNameText.trim().toLowerCase()
+    readonly property string primaryBodyLine: (duplicateSummary && bodyText.length > 0)
+        ? bodyText
+        : (summaryText.length > 0 ? summaryText : bodyText)
+    readonly property string secondaryBodyLine: (duplicateSummary || summaryText.length === 0)
+        ? ""
+        : bodyText
+    readonly property string imageSrc: (entry && entry.image) ? Theme.normalizeIconUrl(entry.image) : ""
     readonly property var actionList: (entry && entry.actions) ? entry.actions : []
     readonly property string relativeTime: entry
         ? NotificationService.formatRelativeTime(entry.timestamp, NotificationService.timeTick)
@@ -47,20 +57,15 @@ Rectangle {
     function resolveNotifIcon(item) {
         if (!item)
             return "";
-        const raw = item.appIcon || "";
-        if (raw.length > 0) {
-            if (raw.startsWith("file://") || raw.startsWith("image://") || raw.startsWith("/"))
-                return raw;
-            const resolved = Quickshell.iconPath(raw, true);
-            if (resolved && resolved.length > 0)
-                return resolved;
-        }
+        const resolved = Theme.resolveIconSource(item.appIcon || "");
+        if (resolved.length > 0)
+            return resolved;
         return Theme.resolveAppIcon(item.desktopEntry || item.appName || "", "");
     }
 
-    implicitWidth: 324
-    implicitHeight: Math.ceil(cardInner.implicitHeight) + Theme.spacingMd * 2
-    radius: Theme.radiusSm
+    implicitWidth: 328
+    implicitHeight: Math.ceil(cardInner.implicitHeight) + (isToast ? Theme.spacingMd * 2 : (Theme.spacingSm + 2) * 2)
+    radius: isToast ? Theme.radiusMd : Theme.radiusSm
 
     color: {
         if (isToast) {
@@ -70,11 +75,13 @@ Rectangle {
         }
         if (cardClickArea.containsPress)
             return Theme.bgInteractivePressed;
-        return hovered ? Theme.bgElevatedHover : "transparent";
+        return hovered ? Theme.bgInteractiveHover : Theme.bgInteractive;
     }
 
-    border.width: isToast ? Theme.borderWidth : 0
-    border.color: isCritical ? Theme.danger : Theme.borderDefault
+    border.width: Theme.borderWidth
+    border.color: isCritical
+        ? Theme.danger
+        : (isToast ? Theme.borderDefault : Theme.borderSubtle)
 
     Behavior on color {
         ColorAnimation { duration: Theme.animFast }
@@ -103,16 +110,16 @@ Rectangle {
         id: cardClickArea
         anchors.fill: parent
         enabled: root.interactive
-        acceptedButtons: root.isToast ? (Qt.LeftButton | Qt.RightButton) : Qt.LeftButton
-        cursorShape: root.interactive && root.isToast ? Qt.PointingHandCursor : Qt.ArrowCursor
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        cursorShape: root.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
 
         onClicked: mouse => {
             if (mouse.button === Qt.RightButton) {
-                if (root.isToast && root.manageContextStrip)
+                if (root.manageContextStrip)
                     root.contextStripOpen = !root.contextStripOpen;
                 root.rightClicked();
             } else {
-                if (root.isToast && root.contextStripOpen && root.manageContextStrip) {
+                if (root.contextStripOpen && root.manageContextStrip) {
                     root.contextStripOpen = false;
                 } else {
                     root.clicked();
@@ -124,11 +131,15 @@ Rectangle {
     ColumnLayout {
         id: cardInner
         anchors.fill: parent
-        anchors.margins: Theme.spacingMd
+        anchors.leftMargin: (root.isToast || root.isCritical) ? (Theme.spacingMd + 2) : Theme.spacingMd
+        anchors.rightMargin: Theme.spacingMd
+        anchors.topMargin: root.isToast ? Theme.spacingMd : (Theme.spacingSm + 2)
+        anchors.bottomMargin: root.isToast ? Theme.spacingMd : (Theme.spacingSm + 2)
         spacing: Theme.spacingXs + 2
 
-        // Header: App Icon + App Name + Live Relative Timestamp + >=24x24 Dismiss IconButton
+        // Mode A: Full header ([16px App Icon] + App Name + flush-right timestamp <-> close swap)
         RowLayout {
+            visible: !root.hideAppHeader
             Layout.fillWidth: true
             spacing: Theme.spacingSm - 1
 
@@ -171,25 +182,43 @@ Rectangle {
                 elide: Text.ElideRight
             }
 
-            Text {
-                visible: root.relativeTime.length > 0
-                text: root.relativeTime
-                color: Theme.textMuted
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.fontSizeXs
-            }
+            // Flush-right swap slot: timestamp sits cleanly on the right edge and swaps to close on hover
+            Item {
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: Math.max(24, timeLabelHeader.implicitWidth)
+                implicitHeight: 24
 
-            IconButton {
-                id: dismissBtn
-                iconName: "close"
-                size: 24
-                iconSize: 12
-                elevated: true
-                opacity: root.hovered ? 1.0 : 0.0
-                onClicked: root.dismissClicked()
+                Text {
+                    id: timeLabelHeader
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.relativeTime.length > 0
+                    opacity: root.hovered ? 0.0 : 1.0
+                    text: root.relativeTime
+                    color: Theme.textMuted
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fontSizeXs
 
-                Behavior on opacity {
-                    NumberAnimation { duration: Theme.animFast }
+                    Behavior on opacity {
+                        NumberAnimation { duration: Theme.animFast }
+                    }
+                }
+
+                IconButton {
+                    id: dismissBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconName: "close"
+                    size: 24
+                    iconSize: 12
+                    elevated: true
+                    enabled: root.hovered && !root.hideAppHeader
+                    opacity: root.hovered ? 1.0 : 0.0
+                    onClicked: root.dismissClicked()
+
+                    Behavior on opacity {
+                        NumberAnimation { duration: Theme.animFast }
+                    }
                 }
             }
         }
@@ -201,25 +230,85 @@ Rectangle {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: 3
 
+                // Mode B (inside expanded app group): Primary title + inline flush-right timestamp <-> close swap
+                RowLayout {
+                    visible: root.hideAppHeader
+                    Layout.fillWidth: true
+                    spacing: Theme.spacingSm
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: root.primaryBodyLine.length > 0
+                        text: root.primaryBodyLine
+                        color: Theme.textPrimary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        font.weight: root.duplicateSummary ? Font.Medium : Font.DemiBold
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                    }
+
+                    Item {
+                        Layout.alignment: Qt.AlignTop
+                        implicitWidth: Math.max(24, timeLabelCompact.implicitWidth)
+                        implicitHeight: 24
+
+                        Text {
+                            id: timeLabelCompact
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: root.relativeTime.length > 0
+                            opacity: root.hovered ? 0.0 : 1.0
+                            text: root.relativeTime
+                            color: Theme.textMuted
+                            font.family: Theme.fontMono
+                            font.pixelSize: Theme.fontSizeXs
+
+                            Behavior on opacity {
+                                NumberAnimation { duration: Theme.animFast }
+                            }
+                        }
+
+                        IconButton {
+                            id: dismissBtnCompact
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconName: "close"
+                            size: 24
+                            iconSize: 12
+                            elevated: true
+                            enabled: root.hovered && root.hideAppHeader
+                            opacity: root.hovered ? 1.0 : 0.0
+                            onClicked: root.dismissClicked()
+
+                            Behavior on opacity {
+                                NumberAnimation { duration: Theme.animFast }
+                            }
+                        }
+                    }
+                }
+
+                // Mode A primary line (deduplicated so appName is never repeated as bold summary)
                 Text {
                     Layout.fillWidth: true
-                    visible: root.summaryText.length > 0
-                    text: root.summaryText
+                    visible: !root.hideAppHeader && root.primaryBodyLine.length > 0
+                    text: root.primaryBodyLine
                     color: Theme.textPrimary
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSizeSm
-                    font.weight: Font.DemiBold
+                    font.weight: root.duplicateSummary ? Font.Medium : Font.DemiBold
                     wrapMode: Text.WordWrap
-                    maximumLineCount: 2
+                    maximumLineCount: root.duplicateSummary ? 3 : 2
                     elide: Text.ElideRight
                 }
 
                 Text {
                     Layout.fillWidth: true
-                    visible: root.bodyText.length > 0
-                    text: root.bodyText
+                    visible: root.secondaryBodyLine.length > 0
+                    text: root.secondaryBodyLine
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSizeXs
@@ -231,10 +320,11 @@ Rectangle {
 
             ClippingRectangle {
                 visible: root.imageSrc.length > 0
+                Layout.alignment: Qt.AlignTop
                 implicitWidth: 44
                 implicitHeight: 44
                 radius: Theme.radiusXs
-                color: Theme.bgInteractive
+                color: Theme.bgElevated
 
                 Image {
                     anchors.fill: parent
@@ -245,10 +335,11 @@ Rectangle {
             }
         }
 
-        // Action Buttons (>=26px height, hover + pressed states)
+        // Action Buttons (>=26px height, distinct surface + hairline border, hover + pressed states)
         Flow {
-            visible: !(root.isToast && root.contextStripOpen) && root.actionList.length > 0
+            visible: !root.contextStripOpen && root.actionList.length > 0
             Layout.fillWidth: true
+            Layout.topMargin: 2
             spacing: Theme.spacingXs + 2
 
             Repeater {
@@ -263,7 +354,11 @@ Rectangle {
                     radius: Theme.radiusXs
                     color: actArea.containsPress
                         ? Theme.accentSoftPressed
-                        : (actArea.containsMouse ? Theme.accentSoftHover : Theme.bgInteractive)
+                        : (actArea.containsMouse ? Theme.accentSoftHover : (root.isToast ? Theme.bgInteractive : Theme.bgElevatedHover))
+                    border.width: Theme.borderWidth
+                    border.color: (actArea.containsMouse || actArea.containsPress)
+                        ? Theme.accentMuted
+                        : Theme.borderDefault
 
                     Behavior on color {
                         ColorAnimation { duration: Theme.animFast }
@@ -293,9 +388,9 @@ Rectangle {
             }
         }
 
-        // Right-Click Inline Mute / Dismiss Strip (Toast Mode)
+        // Right-Click Inline Mute / Dismiss Strip (works on both Toasts and Drawer Cards)
         RowLayout {
-            visible: root.isToast && root.contextStripOpen
+            visible: root.contextStripOpen
             Layout.fillWidth: true
             Layout.topMargin: 2
             spacing: Theme.spacingXs + 2
@@ -307,7 +402,9 @@ Rectangle {
                 radius: Theme.radiusXs
                 color: muteAppArea.containsPress
                     ? Theme.warningSoftPressed
-                    : (muteAppArea.containsMouse ? Theme.warningSoftHover : Theme.bgInteractive)
+                    : (muteAppArea.containsMouse ? Theme.warningSoftHover : Theme.bgElevatedHover)
+                border.width: Theme.borderWidth
+                border.color: Theme.borderSubtle
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
@@ -365,7 +462,9 @@ Rectangle {
                 radius: Theme.radiusXs
                 color: dismissCtxArea.containsPress
                     ? Theme.dangerSoftPressed
-                    : (dismissCtxArea.containsMouse ? Theme.dangerSoftHover : Theme.bgInteractive)
+                    : (dismissCtxArea.containsMouse ? Theme.dangerSoftHover : Theme.bgElevatedHover)
+                border.width: Theme.borderWidth
+                border.color: Theme.borderSubtle
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast }
@@ -396,17 +495,5 @@ Rectangle {
                 }
             }
         }
-    }
-
-    // Optional subtle bottom divider for stacked drawer rows
-    Rectangle {
-        visible: root.showDivider && !root.isToast
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.leftMargin: Theme.spacingSm
-        anchors.rightMargin: Theme.spacingSm
-        anchors.bottom: parent.bottom
-        height: 1
-        color: Theme.divider
     }
 }

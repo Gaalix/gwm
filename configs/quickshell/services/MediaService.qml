@@ -66,6 +66,12 @@ Singleton {
     readonly property bool canGoNext: activePlayer ? !!activePlayer.canGoNext : false
     readonly property bool canGoPrevious: activePlayer ? !!activePlayer.canGoPrevious : false
     readonly property bool canSeek: activePlayer ? !!activePlayer.canSeek : false
+    readonly property bool shuffleSupported: activePlayer ? !!activePlayer.shuffleSupported : false
+    readonly property bool shuffle: (activePlayer && shuffleSupported) ? !!activePlayer.shuffle : false
+    readonly property bool loopSupported: activePlayer ? !!activePlayer.loopSupported : false
+    readonly property int loopState: (activePlayer && loopSupported && activePlayer.loopState !== undefined)
+        ? activePlayer.loopState
+        : MprisLoopState.None
 
     onActivePlayerChanged: {
         syncPosition();
@@ -139,6 +145,23 @@ Singleton {
     function previous() {
         if (activePlayer && canGoPrevious)
             activePlayer.previous();
+    }
+
+    function toggleShuffle() {
+        if (activePlayer && shuffleSupported)
+            activePlayer.shuffle = !activePlayer.shuffle;
+    }
+
+    function cycleLoopState() {
+        if (!activePlayer || !loopSupported)
+            return;
+        if (loopState === MprisLoopState.None) {
+            activePlayer.loopState = MprisLoopState.Playlist;
+        } else if (loopState === MprisLoopState.Playlist) {
+            activePlayer.loopState = MprisLoopState.Track;
+        } else {
+            activePlayer.loopState = MprisLoopState.None;
+        }
     }
 
     function seekTo(seconds) {

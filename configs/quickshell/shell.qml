@@ -66,6 +66,13 @@ ShellRoot {
         return screens.length > 1 ? screens[1] : screens[0];
     }
 
+    // Only keep secondary-output (HDMI-A-1) surfaces persistently mapped when HDMI-A-1 is
+    // distinct from DP-1; on single-monitor DP-1 fallback, unmap hidden layers so DP-1
+    // primary-plane direct scanout (has_blocking_layers in gwm) is never blocked.
+    readonly property bool hasDistinctSecondaryScreen: secondaryScreen !== null
+        && primaryScreen !== null
+        && secondaryScreen !== primaryScreen
+
     function screenForConnector(connectorName) {
         const screens = Quickshell.screens;
         if (!screens || screens.length === 0)
@@ -99,6 +106,12 @@ ShellRoot {
     property bool powerMenuOpen: false
     property var powerMenuScreen: primaryScreen
 
+    property bool windowMenuOpen: false
+    property var windowMenuWindowId: null
+    property var windowMenuScreen: primaryScreen
+    property int windowMenuX: 0
+    property int windowMenuY: 0
+
     function dismissBarContextMenus() {
         if (typeof missionBar.closeContextMenus === "function") {
             missionBar.closeContextMenus();
@@ -111,18 +124,35 @@ ShellRoot {
         activeDrawer = "";
         paletteOpen = false;
         powerMenuOpen = false;
+        windowMenuOpen = false;
+    }
+
+    function openWindowMenu(windowId, targetConnector, x, y) {
+        dismissBarContextMenus();
+        activeDrawer = "";
+        paletteOpen = false;
+        powerMenuOpen = false;
+        windowMenuWindowId = windowId;
+        windowMenuScreen = screenForConnector(targetConnector);
+        windowMenuX = x;
+        windowMenuY = y;
+        windowMenuOpen = true;
     }
 
     function toggleDrawer(name) {
         const target = name || "";
-        dismissBarContextMenus();
         if (target.length === 0 || activeDrawer === target) {
+            dismissBarContextMenus();
             activeDrawer = "";
             return;
         }
         paletteOpen = false;
         powerMenuOpen = false;
+        windowMenuOpen = false;
+        // Set activeDrawer before dismissing bar context menus so DP-1 dismissScrim
+        // stays continuously mapped without a redundant unmap/remap cycle.
         activeDrawer = target;
+        dismissBarContextMenus();
         if (target === "notifications") {
             NotificationService.markAllRead();
         } else if (target === "control_center") {
@@ -145,6 +175,7 @@ ShellRoot {
         }
         activeDrawer = "";
         powerMenuOpen = false;
+        windowMenuOpen = false;
         paletteMode = nextMode;
         paletteScreen = screenForConnector(targetConnector);
         if (nextMode === "clipboard") {
@@ -161,6 +192,7 @@ ShellRoot {
         }
         activeDrawer = "";
         paletteOpen = false;
+        windowMenuOpen = false;
         powerMenuScreen = screenForConnector(targetConnector);
         powerMenuOpen = true;
     }
@@ -197,6 +229,10 @@ ShellRoot {
             if (GwmIpc.switcherActive) {
                 root.closeAllPopups();
             }
+        }
+
+        function onWindowMenuRequested(windowId, output, x, y) {
+            root.openWindowMenu(windowId, output, x, y);
         }
     }
 
@@ -271,13 +307,21 @@ ShellRoot {
                 root.activeDrawer = "";
                 root.paletteOpen = false;
                 root.powerMenuOpen = false;
+                root.windowMenuOpen = false;
             }
         }
+    }
+
+    // Declared before the 4 drawers so open drawers always render above toasts on WlrLayer.Overlay.
+    NotificationToasts {
+        screen: root.secondaryScreen
+        keepMapped: root.hasDistinctSecondaryScreen
     }
 
     MediaDrawer {
         screen: root.secondaryScreen
         open: root.activeDrawer === "media"
+        keepMapped: root.hasDistinctSecondaryScreen
 
         onCloseRequested: root.closeDrawer("media")
     }
@@ -285,6 +329,7 @@ ShellRoot {
     NotificationDrawer {
         screen: root.secondaryScreen
         open: root.activeDrawer === "notifications"
+        keepMapped: root.hasDistinctSecondaryScreen
 
         onCloseRequested: root.closeDrawer("notifications")
     }
@@ -292,6 +337,7 @@ ShellRoot {
     CalendarDrawer {
         screen: root.secondaryScreen
         open: root.activeDrawer === "calendar"
+        keepMapped: root.hasDistinctSecondaryScreen
 
         onCloseRequested: root.closeDrawer("calendar")
     }
@@ -299,12 +345,9 @@ ShellRoot {
     ControlCenterDrawer {
         screen: root.secondaryScreen
         open: root.activeDrawer === "control_center"
+        keepMapped: root.hasDistinctSecondaryScreen
 
         onCloseRequested: root.closeDrawer("control_center")
-    }
-
-    NotificationToasts {
-        screen: root.secondaryScreen
     }
 
     // -------------------------------------------------------------------------
@@ -341,6 +384,16 @@ ShellRoot {
         open: root.powerMenuOpen
 
         onCloseRequested: root.powerMenuOpen = false
+    }
+
+    WindowMenuPopup {
+        screen: root.windowMenuScreen
+        open: root.windowMenuOpen
+        targetWindowId: root.windowMenuWindowId
+        menuX: root.windowMenuX
+        menuY: root.windowMenuY
+
+        onCloseRequested: root.windowMenuOpen = false
     }
 
     // -------------------------------------------------------------------------

@@ -210,7 +210,7 @@ Rectangle {
                 visible: root.indicatorType.length === 0 && root.iconName.length === 0 && root.iconSource.length > 0
                 anchors.centerIn: parent
                 implicitSize: root.iconSize
-                source: root.iconSource
+                source: Theme.normalizeIconUrl(root.iconSource)
                 mipmap: true
             }
         }

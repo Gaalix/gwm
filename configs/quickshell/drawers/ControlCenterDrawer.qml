@@ -12,6 +12,7 @@ PanelWindow {
     id: root
 
     property bool open: false
+    property bool keepMapped: false
     property bool wifiExpanded: false
     property bool btExpanded: false
     property bool micExpanded: false
@@ -51,8 +52,17 @@ PanelWindow {
         }
     }
 
-    visible: drawerCard.effectivelyVisible && Quickshell.screens.length > 0
+    visible: (root.keepMapped || drawerCard.effectivelyVisible) && Quickshell.screens.length > 0
     color: "transparent"
+
+    // Keep HDMI-A-1 surface persistently mapped (avoiding NVIDIA sync_file FD leaks on
+    // wl_surface destroy/recreate) with an empty click-through input region when closed.
+    mask: Region {
+        x: 0
+        y: 0
+        width: root.open ? root.width : 0
+        height: root.open ? root.height : 0
+    }
 
     anchors {
         top: true
@@ -69,6 +79,7 @@ PanelWindow {
     FocusScope {
         id: drawerFocus
         anchors.fill: parent
+        visible: drawerCard.effectivelyVisible
         focus: root.open
         Keys.onEscapePressed: root.closeRequested()
 

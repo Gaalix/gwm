@@ -162,13 +162,12 @@ PanelWindow {
             )
             active: root.activeDrawer === "media"
             onClicked: {
-                root.closeContextMenus();
                 root.toggleDrawerRequested("media");
             }
         }
 
         // ---------------------------------------------------------------------
-        // Right Zone: Tray | Telemetry | Control Center | Bell | Clock | Power
+        // Right Zone: Dictation | Tray | Telemetry | Control Center | Bell | Clock | Power
         // ---------------------------------------------------------------------
         RowLayout {
             id: rightZone
@@ -484,8 +483,8 @@ PanelWindow {
                     cursorShape: Qt.PointingHandCursor
 
                     onClicked: mouse => {
-                        root.closeContextMenus();
                         if (mouse.button === Qt.MiddleButton) {
+                            root.closeContextMenus();
                             AudioService.toggleMute();
                         } else {
                             root.toggleDrawerRequested("control_center");
@@ -515,7 +514,6 @@ PanelWindow {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
 
                 onClicked: {
-                    root.closeContextMenus();
                     root.toggleDrawerRequested("notifications");
                 }
 
@@ -576,7 +574,6 @@ PanelWindow {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
-                        root.closeContextMenus();
                         root.toggleDrawerRequested("calendar");
                     }
                 }

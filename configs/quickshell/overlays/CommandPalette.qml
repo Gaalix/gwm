@@ -313,7 +313,7 @@ PanelWindow {
                 if (baseScore <= 0)
                     continue;
                 const resolvedIcon = (app.icon && app.icon.length > 0)
-                    ? (Quickshell.iconPath(app.icon, true) || "")
+                    ? (Theme.resolveIconSource(app.icon) || Theme.resolveAppIcon(app.id, ""))
                     : Theme.resolveAppIcon(app.id, "");
                 const appId = app.id || "";
                 const pIdx = PinnedAppsService.pinIndex(appId);
@@ -1086,7 +1086,7 @@ PanelWindow {
                         radius: Theme.radiusXs
                         color: modeChipMouse.containsPress
                             ? Theme.accentSoftPressed
-                            : (modeChipMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoft)
+                            : (modeChipMouse.containsMouse ? Theme.accentSoftHover : Theme.accentSoftOpaque)
 
                         Behavior on color {
                             ColorAnimation { duration: Theme.animFast }
@@ -1185,12 +1185,12 @@ PanelWindow {
                         color: isConfirming
                             ? (rowMouse.containsPress
                                 ? Theme.dangerSoftPressed
-                                : (rowMouse.containsMouse ? Theme.dangerSoftHover : Theme.dangerSoft))
+                                : (rowMouse.containsMouse ? Theme.dangerSoftHover : Theme.dangerSoftOpaque))
                             : (rowMouse.containsPress
                                 ? Theme.bgPressed
                                 : (isSelected
                                     ? Theme.bgElevatedHover
-                                    : (rowMouse.containsMouse ? Theme.bgHover : "transparent")))
+                                    : (rowMouse.containsMouse ? Theme.bgInteractive : "transparent")))
                         border.width: isConfirming ? Theme.borderWidth : 0
                         border.color: isConfirming ? Theme.withAlpha(Theme.danger, 0.45) : "transparent"
 

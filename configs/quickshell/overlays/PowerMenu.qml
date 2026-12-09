@@ -32,6 +32,12 @@ PanelWindow {
 
     readonly property var actions: [
         {
+            id: "lock",
+            label: "Lock",
+            svgIcon: "lock",
+            danger: false
+        },
+        {
             id: "display_off",
             label: "Display Off",
             svgIcon: "monitor",
@@ -92,6 +98,10 @@ PanelWindow {
         clearConfirmation();
         root.closeRequested();
         switch (actionId) {
+        case "lock":
+            // Strictly manual-only screen lock via compositor IPC.
+            GwmIpc.lockScreen();
+            break;
         case "display_off":
             // Omit target (Option<MonitorTarget>::None) to sleep all displays cleanly.
             GwmIpc.dpmsSleep("");
@@ -190,6 +200,9 @@ PanelWindow {
                 if (root.selectedIndex >= 0 && root.selectedIndex < root.actions.length) {
                     root.triggerAction(root.actions[root.selectedIndex].id);
                 }
+                event.accepted = true;
+            } else if (event.modifiers === Qt.NoModifier && event.key === Qt.Key_K) {
+                root.triggerAction("lock");
                 event.accepted = true;
             } else if (event.modifiers === Qt.NoModifier && event.key === Qt.Key_D) {
                 root.triggerAction("display_off");

@@ -259,11 +259,7 @@ PopupWindow {
     }
 
     function resolveMenuIcon(iconName) {
-        if (!iconName || iconName.length === 0)
-            return "";
-        if (iconName.startsWith("image://") || iconName.startsWith("file://") || iconName.startsWith("/"))
-            return iconName;
-        return Quickshell.iconPath(iconName, true) || "";
+        return Theme.resolveIconSource(iconName);
     }
 
     function commitPendingSubmenuIfReady() {

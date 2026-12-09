@@ -76,6 +76,7 @@ Singleton {
     // -------------------------------------------------------------------------
     signal overlayRequested(string overlay, string mode, string targetOutput)
     signal osdRequested(string kind, int value, bool muted, string label, string targetOutput)
+    signal windowMenuRequested(var windowId, string output, int x, int y)
     signal configReloaded()
 
     // -------------------------------------------------------------------------
@@ -327,6 +328,18 @@ Singleton {
                 : "";
             dragSnapPreviewRect = dragSnapActive ? _normalizeRect(msg.preview_rect) : null;
             dragSnapPillRect = _normalizeRect(msg.pill_rect);
+            break;
+        }
+        case "window_menu_requested": {
+            const winId = msg.window_id;
+            const outName = (msg.output !== null && msg.output !== undefined)
+                ? String(msg.output)
+                : (activeOutput || "DP-1");
+            const posX = (typeof msg.x === "number") ? Math.round(msg.x) : 0;
+            const posY = (typeof msg.y === "number") ? Math.round(msg.y) : 0;
+            if (winId !== undefined && winId !== null) {
+                windowMenuRequested(winId, outName, posX, posY);
+            }
             break;
         }
         default:
@@ -646,6 +659,10 @@ Singleton {
         if (target && target.length > 0)
             payload.target = target;
         sendCommand(payload);
+    }
+
+    function lockScreen() {
+        sendCommand({ op: "lock_screen" });
     }
 
     function getShaderState() {

@@ -49,6 +49,22 @@ UBUNTU_PACKAGES=(
   clang
   wtype
   curl
+  git
+  gh
+  build-essential
+  cmake
+  ninja-build
+  pkg-config
+  ripgrep
+  fd-find
+  fzf
+  jq
+  unzip
+  zip
+  openssh-client
+  mpv
+  gamescope
+  mangohud
 )
 
 UBUNTU_QUICKSHELL_BUILD_DEPS=(

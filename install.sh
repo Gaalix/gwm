@@ -15,6 +15,7 @@ WITH_1PASSWORD=0
 SKIP_PACKAGES=0
 SKIP_BLOOD=0
 SKIP_OPENCODE=0
+SKIP_DEVTOOLS=0
 
 RELEASES_ROOT="${GWM_RELEASES_ROOT:-/usr/local/share/gwm/releases}"
 CURRENT_LINK="${GWM_CURRENT_LINK:-/usr/local/share/gwm/current}"
@@ -57,6 +58,8 @@ source "${REPO_ROOT}/installer/audio.sh"
 source "${REPO_ROOT}/installer/desktop.sh"
 # shellcheck source=installer/opencode.sh
 source "${REPO_ROOT}/installer/opencode.sh"
+# shellcheck source=installer/devtools.sh
+source "${REPO_ROOT}/installer/devtools.sh"
 # shellcheck source=installer/rollback.sh
 source "${REPO_ROOT}/installer/rollback.sh"
 
@@ -94,6 +97,7 @@ Options:
   --skip-packages     Skip distro package installation.
   --skip-blood        Skip Blood bootstrap/build/binary install.
   --skip-opencode     Skip OpenCode CLI + Kit Langton skills + Blood skill setup.
+  --skip-devtools     Skip Chrome, nvm + latest LTS Node.js + pnpm, and Docker setup.
   --help, -h          Show this help.
 
 Environment:
@@ -156,6 +160,7 @@ parse_args() {
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       --skip-blood) SKIP_BLOOD=1; shift ;;
       --skip-opencode) SKIP_OPENCODE=1; shift ;;
+      --skip-devtools) SKIP_DEVTOOLS=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -303,6 +308,7 @@ show_status() {
   print_kv "Hyprland" "${hyver}"
   print_kv "Quickshell" "${qsver}"
   print_kv "opencode" "$(opencode_status 2>/dev/null || echo unknown)"
+  print_kv "devtools" "$(devtools_status 2>/dev/null || echo unknown)"
   print_kv "assets" "$(assets_status)"
 
   local units_out="" u
@@ -365,6 +371,7 @@ apply_mode() {
   audio_apply
   desktop_apply
   opencode_apply
+  devtools_apply
 
   ledger_flush
   print_kv "release" "${RELEASE_ID:-none}"

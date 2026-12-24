@@ -81,7 +81,24 @@ ARCH_PACKAGES=(
   clang
   curl
   git
+  github-cli
+  base-devel
+  cmake
+  ninja
+  pkgconf
   ripgrep
+  fd
+  fzf
+  jq
+  unzip
+  zip
+  openssh
+  docker
+  docker-compose
+  docker-buildx
+  mpv
+  gamescope
+  mangohud
 )
 
 if ! packages_arch_has_nvidia_kernel_pkg; then
@@ -102,7 +119,7 @@ fi
 ARCH_MULTILIB_ENABLED=0
 if packages_arch_has_multilib; then
   ARCH_MULTILIB_ENABLED=1
-  ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader)
+  ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader steam lib32-mangohud)
 fi
 
 packages_arch_missing() {
@@ -243,6 +260,18 @@ packages_arch_install() {
     fi
   else
     log "--skip-opencode: skipping AUR opencode-desktop-bin installation"
+  fi
+
+  # Google Chrome (AUR google-chrome); opt out with --skip-devtools.
+  if [[ "${SKIP_DEVTOOLS:-0}" -ne 1 ]]; then
+    if command -v pacman >/dev/null 2>&1 && pacman -Q -- google-chrome >/dev/null 2>&1; then
+      log "AUR package google-chrome already installed"
+    else
+      log "installing google-chrome from the AUR"
+      aur_install "google-chrome" || warn "google-chrome could not be installed automatically; install it from the AUR later"
+    fi
+  else
+    log "--skip-devtools: skipping AUR google-chrome installation"
   fi
   if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then
     log "--with-1password requested: attempting AUR install '1password'"

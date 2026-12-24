@@ -1,0 +1,8 @@
+Package {
+    name: "gwmctl"
+    version: "1.0.0"
+    entry: "gwmctl.main"
+    deps: [
+        Dep { name: "gwm_core", source: .Path { path: "../../crates/gwm_core" } }
+    ]
+}

@@ -1,0 +1,49 @@
+namespace gwm_native
+
+/// Ryzen 9 7900X CCD0 bitmask: CPUs 0-5 and 12-17.
+pub const RYZEN_7900X_CCD0_MASK: u64 = 0x0003_F03F
+/// Ryzen 9 7900X CCD1 bitmask: CPUs 6-11 and 18-23.
+pub const RYZEN_7900X_CCD1_MASK: u64 = 0x00FC_0FC0
+
+pub extern service SchedFfi {
+    fn pin_cpus(mask: u64) -> i32 = "gwn_sched_pin_cpus";
+    fn get_cpus() -> u64 = "gwn_sched_get_cpus";
+    fn setenv_kv(key: [u8], val: [u8]) -> i32 = "gwn_setenv_kv";
+    fn chmod_path(path: [u8], mode: u32) -> i32 = "gwn_chmod_path";
+    fn execvp_nul(argv_nul: [u8]) -> i32 = "gwn_execvp_nul";
+}
+
+pub extern service NvmlFfi {
+    fn init() -> i32 = "gwn_nvml_init";
+    fn shutdown() = "gwn_nvml_shutdown";
+    fn is_ready() -> i32 = "gwn_nvml_is_ready";
+    fn apply_game(gpc_offset_mhz: i32, power_limit_w: u32, min_clock_mhz: u32, max_clock_mhz: u32) -> i32 = "gwn_nvml_apply_game";
+    fn revert_desktop() -> i32 = "gwn_nvml_revert_desktop";
+    fn read_temp_c() -> i32 = "gwn_nvml_read_temp_c";
+    fn read_power_w() -> i32 = "gwn_nvml_read_power_w";
+    fn read_clock_mhz() -> i32 = "gwn_nvml_read_clock_mhz";
+    fn read_mem_clock_mhz() -> i32 = "gwn_nvml_read_mem_clock_mhz";
+    fn read_fan_pct() -> i32 = "gwn_nvml_read_fan_pct";
+}
+
+pub fn set_env(key: str, val: str) -> i32 needs { SchedFfi } {
+    SchedFfi.setenv_kv(std.bytes.of_str(key), std.bytes.of_str(val))
+}
+
+pub fn chmod_file(path: str, mode: u32) -> i32 needs { SchedFfi } {
+    SchedFfi.chmod_path(std.bytes.of_str(path), mode)
+}
+
+pub fn execvp_args(args: [str]) -> i32 needs { SchedFfi } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        buf.push_str(args[i])
+        buf.push_byte(0)
+    }
+    SchedFfi.execvp_nul(buf.view_of())
+}
+
+test "ccd masks partition all 24 threads cleanly" {
+    assert (RYZEN_7900X_CCD0_MASK & RYZEN_7900X_CCD1_MASK) == 0
+    assert (RYZEN_7900X_CCD0_MASK | RYZEN_7900X_CCD1_MASK) == 0x00FF_FFFF
+}

@@ -1,0 +1,3 @@
+# Disable Energy Efficient Ethernet on Realtek RTL8125BG (r8169) interfaces at hotplug/probe
+# Installed to /etc/udev/rules.d/99-gwm-rtl8125-no-eee.rules by the GWM installer
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="r8169", RUN+="/usr/bin/env ethtool --set-eee $env{INTERFACE} eee off"

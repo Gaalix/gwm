@@ -1,0 +1,1 @@
+amd_pstate=active preempt=full transparent_hugepage=madvise zswap.enabled=0 nvme_core.default_ps_max_latency_us=0 pcie_aspm.policy=performance usbcore.autosuspend=-1 irqaffinity=6-11,18-23

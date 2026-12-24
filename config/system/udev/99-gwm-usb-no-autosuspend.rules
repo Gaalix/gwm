@@ -1,0 +1,17 @@
+# Disable USB and PCI xHCI runtime autosuspend for 8K HID peripherals and ALC4080 USB audio
+# Installed to /etc/udev/rules.d/99-gwm-usb-no-autosuspend.rules by the GWM installer
+
+# Keychron Ultra-Link 8K wireless receiver (3434:d028)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=="d028", TEST=="power/control", ATTR{power/control}="on"
+
+# Keychron Q1 Ultra 8K keyboard (3434:1210)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=="1210", TEST=="power/control", ATTR{power/control}="on"
+
+# All USB HID devices (mice, keyboards, 8K receivers; bInterfaceClass 03)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="03", TEST=="power/control", ATTR{power/control}="on"
+
+# Realtek ALC4080 USB Audio (0db0:422d)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0db0", ATTR{idProduct}=="422d", TEST=="power/control", ATTR{power/control}="on"
+
+# All PCI xHCI USB host controllers (PCI class 0x0c03xx, including AMD B650 chipset/CPU xHCI)
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{class}=="0x0c03*", TEST=="power/control", ATTR{power/control}="on"

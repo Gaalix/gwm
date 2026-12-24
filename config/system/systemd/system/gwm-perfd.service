@@ -1,0 +1,18 @@
+[Unit]
+Description=GWM performance daemon (NVIDIA clock offsets + Ryzen EPP tuning)
+After=local-fs.target nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+Environment=GWM_ALLOWED_USER=@USER@
+Group=@GROUP@
+UMask=0117
+RuntimeDirectory=gwm-perf
+ExecStart=/usr/local/bin/gwm-perfd serve
+ExecStopPost=/usr/local/bin/gwm-perfd --revert
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

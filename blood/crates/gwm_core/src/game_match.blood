@@ -1,0 +1,156 @@
+namespace gwm_core
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn canonical_token_from_lower(s: str) -> str {
+    let base = if s.ends_with(".exe") && s.len() > 4 {
+        s[0..(s.len() - 4)].clone()
+    } else {
+        s.clone()
+    }
+    // Check for reverse-DNS form (e.g. "com.mitchellh.ghostty" -> "ghostty")
+    let last_dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == 46 {
+            last_dot = .Some(i)
+        }
+    }
+    if last_dot is .Some(idx) {
+        if idx + 1 < base.len() {
+            return base[(idx + 1)..base.len()].clone()
+        }
+    }
+    base
+}
+
+/// Extracts a normalized canonical token from an app_id / WM class:
+/// lowercases, takes reverse-DNS tail after last '.', and strips trailing '.exe'.
+pub fn canonical_app_token(app_id: str) -> str {
+    let lower = ascii_lower(app_id.trim())
+    canonical_token_from_lower(lower)
+}
+
+priv fn is_excluded_tokens(full: str, tok: str) -> bool {
+    if full.is_empty() {
+        return true
+    }
+    // Launchers, browsers, editors, terminals, comms, media, desktop chrome
+    if full == "steam" || full == "steamwebhelper" || tok == "steam" || tok == "steamwebhelper" { return true }
+    if tok == "lutris" || tok == "heroic" || tok == "heroicgameslauncher" || tok == "hgl" || tok == "bottles" { return true }
+    if tok == "firefox" || tok == "firefox-esr" || tok == "chromium" || tok == "google-chrome" || tok == "google-chrome-stable" { return true }
+    if tok == "brave-browser" || tok == "vivaldi-stable" || tok == "zen" || tok == "zen-browser" { return true }
+    if tok == "mpv" || tok == "vlc" || tok == "celluloid" || tok == "ferrite" || tok == "obs" || tok == "spotify" { return true }
+    if tok == "ghostty" || tok == "kitty" || tok == "alacritty" || tok == "wezterm" || tok == "foot" { return true }
+    if tok == "code" || tok == "code-oss" || tok == "codium" || tok == "antigravity" || tok == "cursor" { return true }
+    if tok == "discord" || tok == "vesktop" || tok == "armcord" || tok == "webcord" || tok == "slack" || tok == "telegram-desktop" { return true }
+    if tok == "dolphin" || tok == "quickshell" || tok == "hyprpolkitagent" || tok == "1password" { return true }
+    // Wine / Proton helper processes that must never trigger game mode.
+    if tok == "explorer" || tok == "winedevice" || tok == "services" || tok == "cmd" { return true }
+    if tok == "tabtip" || tok == "conhost" || tok == "rundll32" || tok == "msiexec" { return true }
+    if tok == "wineserver" || tok == "wineboot" || tok == "winemenubuilder" || tok == "plugplay" { return true }
+    if tok == "svchost" || tok == "regsvr32" || tok == "winedbg" || tok == "dllhost" { return true }
+    if tok == "csrss" || tok == "lsass" || tok == "winlogon" || tok == "rpcss" || tok == "spoolsv" || tok == "taskhostw" { return true }
+    if full.starts_with("org.freedesktop.impl.portal") || full.starts_with("xdg-desktop-portal") { return true }
+    false
+}
+
+pub fn is_excluded_non_game(app_id: str) -> bool {
+    let full = ascii_lower(app_id.trim())
+    let tok = canonical_token_from_lower(full)
+    is_excluded_tokens(full, tok)
+}
+
+priv fn list_contains_tokens_ci(items: [str], full: str, tok: str) -> bool {
+    for i in 0..items.len() {
+        let raw = ascii_lower(items[i].trim())
+        if raw.is_empty() {
+            continue
+        }
+        let entry_tok = canonical_token_from_lower(raw)
+        if raw == full || raw == tok || entry_tok == full || entry_tok == tok {
+            return true
+        }
+    }
+    false
+}
+
+/// Unified game classifier with strict precedence:
+/// `deny > allow > built-in exclusion > built-in game patterns`.
+pub fn is_game_app(app_id: str, allow_list: [str], deny_list: [str]) -> bool {
+    let full = ascii_lower(app_id.trim())
+    if full.is_empty() {
+        return false
+    }
+    let tok = canonical_token_from_lower(full)
+    if list_contains_tokens_ci(deny_list, full, tok) {
+        return false
+    }
+    if list_contains_tokens_ci(allow_list, full, tok) {
+        return true
+    }
+    if is_excluded_tokens(full, tok) {
+        return false
+    }
+    if full.starts_with("steam_app_") || full == "gamescope" || full.starts_with("lutris-") || full.starts_with("lutris_") {
+        return true
+    }
+    if full.ends_with(".exe") {
+        return true
+    }
+    false
+}
+
+priv fn bytes_starts_with(raw: [u8], start: u64, end: u64, prefix: str) -> bool {
+    if end < start || (end - start) < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if raw[start + i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Inspects raw NUL-delimited `/proc/<pid>/environ` bytes for Steam/Heroic/Lutris game markers.
+pub fn has_game_environ(environ_bytes: [u8]) -> bool {
+    let n = environ_bytes.len()
+    let start: u64 = 0
+    for i in 0..=n {
+        let at_end = i == n || environ_bytes[i] == 0
+        if at_end {
+            let len = i - start
+            if len >= 11 && bytes_starts_with(environ_bytes, start, i, "SteamAppId=") {
+                if len > 11 {
+                    let value_start = start + 11
+                    let is_zero = (i - value_start == 1) && environ_bytes[value_start] == 48
+                    if !is_zero {
+                        return true
+                    }
+                }
+            }
+            if len > 16 && bytes_starts_with(environ_bytes, start, i, "HEROIC_APP_NAME=") {
+                return true
+            }
+            if len > 17 && bytes_starts_with(environ_bytes, start, i, "LUTRIS_GAME_UUID=") {
+                return true
+            }
+            if len == 15 && bytes_starts_with(environ_bytes, start, i, "GWM_GAME_MODE=1") {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}

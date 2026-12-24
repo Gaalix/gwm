@@ -1,0 +1,14 @@
+[Unit]
+Description=Hex voice dictation (optional)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=@HEX_BIN@
+
+[Service]
+Slice=session.slice
+ExecStart=@HEX_BIN@ start
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

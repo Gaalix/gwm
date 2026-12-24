@@ -1,4 +1,6 @@
 /target
+.blood/
+blood/build/
 *.swp
 *.swo
 *~
@@ -11,7 +13,7 @@ window_memory*.json
 .idea/
 __pycache__/
 *.py[cod]
-# Third-party downloaded cursor & icon themes (installed in-repo under configs/share/icons/)
-configs/share/icons/*/
-!configs/share/icons/Obsidian/
-configs/share/icons/Obsidian/icon-theme.cache
+# Third-party downloaded cursor & icon themes (installed in-repo under config/share/icons/)
+config/share/icons/*/
+!config/share/icons/Obsidian/
+config/share/icons/Obsidian/icon-theme.cache

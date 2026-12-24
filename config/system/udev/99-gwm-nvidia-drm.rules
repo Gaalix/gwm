@@ -1,0 +1,3 @@
+# Stable DRM symlink for the NVIDIA discrete GPU (/dev/dri/nvidia-dgpu)
+# Installed to /etc/udev/rules.d/99-gwm-nvidia-drm.rules by the GWM installer
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ATTRS{vendor}=="0x10de", SYMLINK+="dri/nvidia-dgpu"

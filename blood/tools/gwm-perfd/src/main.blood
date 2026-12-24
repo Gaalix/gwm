@@ -1,0 +1,1250 @@
+namespace gwm_perfd
+
+const DEFAULT_CONFIG_PATH: str = "/etc/gwm-perf.conf"
+const POLL_RECONCILE_NS: u64 = 15_000_000_000
+const CLIENT_DEADLINE_NS: u64 = 2_000_000_000
+const POLL_ERROR_BACKOFF_MS: i64 = 100
+const U32_MAX_U64: u64 = 4_294_967_295
+
+@derive(Copy)
+struct GpuState {
+    pub ready: bool
+    pub tuned: bool
+    pub desktop_synced: bool
+    pub have_applied: bool
+    pub applied_offset: i32
+    pub applied_power_w: u32
+    pub applied_min_mhz: u32
+    pub applied_max_mhz: u32
+}
+
+priv fn initial_gpu_state() -> GpuState {
+    GpuState {
+        ready: false,
+        tuned: false,
+        desktop_synced: false,
+        have_applied: false,
+        applied_offset: 0,
+        applied_power_w: 0,
+        applied_min_mhz: 0,
+        applied_max_mhz: 0,
+    }
+}
+
+struct CpuStatic {
+    pub cpu: u64
+    pub ccd0: bool
+    pub min_freq: str
+    pub nonlinear_freq: str
+}
+
+struct Topology {
+    pub cpus: Vec<CpuStatic>
+    pub ccd1: Vec<u64>
+    pub ccd0_rep: u64
+    pub ccd1_rep: u64
+}
+
+struct DaemonState {
+    pub active_profile: str
+    pub active_ok: bool
+    pub active_message: str
+    pub gpu: GpuState
+}
+
+struct ApplyResult {
+    pub ok: bool
+    pub message: str
+    pub profile: str
+    pub gpu: GpuState
+}
+
+struct CpuApplyResult {
+    pub ok: bool
+    pub errors: u64
+    pub first_error: str
+}
+
+@derive(Copy)
+enum ReconcileOutcome {
+    Same
+    Written
+    Missing
+    Failed
+}
+
+@derive(Copy)
+enum WaitOutcome {
+    Ready
+    Timeout
+    Error
+}
+
+enum ReadLineResult {
+    Line { text: str }
+    Empty
+    TooLarge
+    Timeout
+    Incomplete
+    BadUtf8
+    IoFailed
+}
+
+priv fn write_stdout_best_effort(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn make_dir_all_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn shutdown_write_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_signals_best_effort(move w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_poller_best_effort(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn deregister_fd_best_effort(mut p: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut p, fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn find_byte(data: [u8], needle: u8) -> Option<u64> {
+    for i in 0..data.len() {
+        if data[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_dec(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 1_000_000 {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn parse_cpu_list(raw: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let text = raw.trim()
+    if text.is_empty() {
+        return out
+    }
+    let parts = text.split(",")
+    for i in 0..parts.len() {
+        let piece = parts[i].trim()
+        if piece.is_empty() {
+            continue
+        }
+        let bounds = piece.split("-")
+        if bounds.len() == 1 {
+            let c = match parse_u64_dec(bounds[0]) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if c < 4096 && !out.contains(c) {
+                out.push(c)
+            }
+        } else if bounds.len() >= 2 {
+            let a = match parse_u64_dec(bounds[0]) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let b = match parse_u64_dec(bounds[bounds.len() - 1]) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if a <= b && b < 4096 {
+                for c in a..(b + 1) {
+                    if !out.contains(c) {
+                        out.push(c)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_sysfs_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    raw.trim()
+}
+
+priv fn write_sysfs(path: str, val: str) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(val.len() + 1)
+    b.push_str(val)
+    b.push_byte(10)
+    let fd = std.sys.Fs.open(path, .WriteOnly) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, b.view_of()) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn reconcile_sysfs(path: str, desired: str) -> ReconcileOutcome needs { std.sys.Fs } {
+    let cur = read_sysfs_trimmed(path)
+    if cur == desired {
+        return .Same
+    }
+    if write_sysfs(path, desired) {
+        return .Written
+    }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Missing
+    }
+    .Failed
+}
+
+/// Discovers CCD0/CCD1 processor sets from each CPU's L3 shared_cpu_list plus `present`.
+/// Falls back to the Ryzen 9 7900X layout (0-5,12-17 vs 6-11,18-23) when sysfs topology is absent.
+priv fn discover_topology() -> Topology needs { std.sys.Fs } {
+    let present = parse_cpu_list(read_sysfs_trimmed("/sys/devices/system/cpu/present"))
+    let groups: Vec<str> = []
+    if !present.is_empty() {
+        for i in 0..present.len() {
+            let cpu = present[i]
+            let g = read_sysfs_trimmed("/sys/devices/system/cpu/cpu$cpu/cache/index3/shared_cpu_list")
+            if g.is_empty() {
+                continue
+            }
+            let found = for j in 0..groups.len() {
+                if groups[j] == g {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                groups.push(move g)
+            }
+        }
+    }
+
+    let ccd0: Vec<u64> = []
+    let ccd1: Vec<u64> = []
+    if groups.len() >= 2 {
+        let a = parse_cpu_list(groups[0])
+        let b = parse_cpu_list(groups[1])
+        if !a.is_empty() && !b.is_empty() {
+            ccd0 = a
+            ccd1 = b
+        }
+    }
+
+    if ccd0.is_empty() || ccd1.is_empty() {
+        let d0: Vec<u64> = []
+        for c in 0..6 {
+            d0.push(c)
+        }
+        for c in 12..18 {
+            d0.push(c)
+        }
+        let d1: Vec<u64> = []
+        for c in 6..12 {
+            d1.push(c)
+        }
+        for c in 18..24 {
+            d1.push(c)
+        }
+        if present.is_empty() {
+            ccd0 = d0
+            ccd1 = d1
+        } else {
+            let f0: Vec<u64> = []
+            for i in 0..d0.len() {
+                if present.contains(d0[i]) {
+                    f0.push(d0[i])
+                }
+            }
+            let f1: Vec<u64> = []
+            for i in 0..d1.len() {
+                if present.contains(d1[i]) {
+                    f1.push(d1[i])
+                }
+            }
+            if !f0.is_empty() && !f1.is_empty() {
+                ccd0 = f0
+                ccd1 = f1
+            } else {
+                ccd0 = d0
+                ccd1 = d1
+            }
+        }
+    }
+
+    let cpu_ids: Vec<u64> = []
+    if !present.is_empty() {
+        for i in 0..present.len() {
+            let c = present[i]
+            if ccd0.contains(c) || ccd1.contains(c) {
+                cpu_ids.push(c)
+            }
+        }
+    } else {
+        for i in 0..ccd0.len() {
+            cpu_ids.push(ccd0[i])
+        }
+        for i in 0..ccd1.len() {
+            cpu_ids.push(ccd1[i])
+        }
+    }
+    if cpu_ids.is_empty() {
+        for c in 0..24 {
+            cpu_ids.push(c)
+        }
+    }
+
+    let cpus: Vec<CpuStatic> = []
+    for i in 0..cpu_ids.len() {
+        let c = cpu_ids[i]
+        let base = "/sys/devices/system/cpu/cpu$c/cpufreq"
+        let min_freq = read_sysfs_trimmed("$base/cpuinfo_min_freq")
+        let nonlinear = read_sysfs_trimmed("$base/amd_pstate_lowest_nonlinear_freq")
+        cpus.push(CpuStatic {
+            cpu: c,
+            ccd0: ccd0.contains(c),
+            min_freq: min_freq,
+            nonlinear_freq: nonlinear,
+        })
+    }
+
+    let rep0: u64 = if !ccd0.is_empty() { ccd0[0] } else { 0 }
+    let rep1: u64 = if !ccd1.is_empty() { ccd1[0] } else { rep0 }
+    Topology {
+        cpus: cpus,
+        ccd1: ccd1,
+        ccd0_rep: rep0,
+        ccd1_rep: rep1,
+    }
+}
+
+priv fn apply_cpu_profile(profile: str, topo: Topology) -> CpuApplyResult needs { std.sys.Fs } {
+    let errors: u64 = 0
+    let first_error = ""
+    for i in 0..topo.cpus.len() {
+        let c = topo.cpus[i]
+        let cpu = c.cpu
+        let base = "/sys/devices/system/cpu/cpu$cpu/cpufreq"
+        let has_cpufreq = std.sys.Fs.exists("$base/scaling_governor") catch { std.sys.IoError { .. } => false }
+        if !has_cpufreq {
+            continue
+        }
+
+        match reconcile_sysfs("$base/scaling_governor", "powersave") {
+            .Failed => {
+                errors += 1
+                if first_error.is_empty() {
+                    first_error = "$base/scaling_governor"
+                }
+            }
+            _ => {}
+        }
+
+        let epp = if profile == "game" && c.ccd0 { "performance" } else { "balance_performance" }
+        match reconcile_sysfs("$base/energy_performance_preference", epp) {
+            .Failed => {
+                errors += 1
+                if first_error.is_empty() {
+                    first_error = "$base/energy_performance_preference"
+                }
+            }
+            _ => {}
+        }
+
+        let min_req = if profile == "game" && c.ccd0 && !c.nonlinear_freq.is_empty() {
+            c.nonlinear_freq.clone()
+        } else {
+            c.min_freq.clone()
+        }
+        if !min_req.is_empty() {
+            match reconcile_sysfs("$base/scaling_min_freq", min_req) {
+                .Failed => {
+                    errors += 1
+                    if first_error.is_empty() {
+                        first_error = "$base/scaling_min_freq"
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    CpuApplyResult {
+        ok: errors == 0,
+        errors: errors,
+        first_error: first_error,
+    }
+}
+
+priv fn sync_gpu(profile: str, cfg: gwm_core.PerfConfig, initial: GpuState) -> (GpuState, bool, str) needs { gwm_native.NvmlFfi } {
+    let gpu = initial
+    gpu.ready = gwm_native.NvmlFfi.is_ready() != 0
+    let want_tuned = profile == "game" && cfg.enable_gpu_tuning
+
+    if want_tuned {
+        let was_ready = gpu.ready
+        if !gpu.ready {
+            let rc = gwm_native.NvmlFfi.init()
+            gpu.ready = gwm_native.NvmlFfi.is_ready() != 0
+            if rc != 0 || !gpu.ready {
+                return (gpu, false, "nvml_unavailable")
+            }
+        }
+        if !was_ready {
+            gpu.have_applied = false
+        }
+        let same = gpu.tuned && gpu.have_applied &&
+            gpu.applied_offset == cfg.game_gpu_offset_mhz &&
+            gpu.applied_power_w == cfg.game_gpu_power_limit_w &&
+            gpu.applied_min_mhz == cfg.game_gpu_min_clock_mhz &&
+            gpu.applied_max_mhz == cfg.game_gpu_max_clock_mhz
+        if !same {
+            let rc = gwm_native.NvmlFfi.apply_game(
+                cfg.game_gpu_offset_mhz,
+                cfg.game_gpu_power_limit_w,
+                cfg.game_gpu_min_clock_mhz,
+                cfg.game_gpu_max_clock_mhz,
+            )
+            gpu.ready = gwm_native.NvmlFfi.is_ready() != 0
+            gpu.tuned = true
+            if rc != 0 {
+                gpu.have_applied = false
+                return (gpu, false, "nvml_apply_failed:$rc")
+            }
+            gpu.have_applied = true
+            gpu.applied_offset = cfg.game_gpu_offset_mhz
+            gpu.applied_power_w = cfg.game_gpu_power_limit_w
+            gpu.applied_min_mhz = cfg.game_gpu_min_clock_mhz
+            gpu.applied_max_mhz = cfg.game_gpu_max_clock_mhz
+        }
+        return (gpu, true, "")
+    }
+
+    // Mutate the GPU back to baseline only when leaving a tuned state, or once when
+    // GPU tuning is explicitly enabled so a stale crashed-daemon state is cleared.
+    let need_revert = gpu.tuned || (cfg.enable_gpu_tuning && !gpu.desktop_synced)
+    if !need_revert {
+        return (gpu, true, "")
+    }
+    if !gpu.ready {
+        let rc = gwm_native.NvmlFfi.init()
+        gpu.ready = gwm_native.NvmlFfi.is_ready() != 0
+        if rc != 0 || !gpu.ready {
+            return (gpu, false, "nvml_unavailable")
+        }
+    }
+    let rc = gwm_native.NvmlFfi.revert_desktop()
+    gpu.ready = gwm_native.NvmlFfi.is_ready() != 0
+    if rc != 0 {
+        if !gpu.ready {
+            gpu.have_applied = false
+        }
+        return (gpu, false, "nvml_revert_failed:$rc")
+    }
+    gpu.tuned = false
+    gpu.have_applied = false
+    gpu.desktop_synced = true
+    (gpu, true, "")
+}
+
+priv fn apply_profile(profile: str, cfg: gwm_core.PerfConfig, topo: Topology, gpu: GpuState) -> ApplyResult needs {
+    std.sys.Fs, gwm_native.NvmlFfi
+} {
+    let target = if profile == "game" { "game" } else { "desktop" }
+    let cpu = apply_cpu_profile(target, topo)
+    let (new_gpu, gpu_ok, gpu_msg) = sync_gpu(target, cfg, gpu)
+    let cpu_ok = cpu.ok
+    let msg = ""
+    if !cpu_ok {
+        msg = "cpu_sysfs_failed(${cpu.errors}): ${cpu.first_error}"
+    }
+    if !gpu_ok {
+        if msg.is_empty() {
+            msg = gpu_msg
+        } else {
+            msg = "$msg; $gpu_msg"
+        }
+    }
+    ApplyResult {
+        ok: cpu_ok && gpu_ok,
+        message: msg,
+        profile: target.clone(),
+        gpu: new_gpu,
+    }
+}
+
+priv fn normalize_profile(raw: str) -> Option<str> {
+    let p = raw.trim()
+    if p == "game" {
+        return .Some("game")
+    }
+    if p == "desktop" {
+        return .Some("desktop")
+    }
+    .None
+}
+
+priv fn build_status(profile: str, ok: bool, msg: str, topo: Topology) -> gwm_core.PerfStatus needs {
+    std.sys.Fs, gwm_native.NvmlFfi
+} {
+    let nvml_ok = gwm_native.NvmlFfi.is_ready() != 0
+    let temp = if nvml_ok { gwm_native.NvmlFfi.read_temp_c().to_i64() } else { -1 }
+    let power = if nvml_ok { gwm_native.NvmlFfi.read_power_w().to_i64() } else { -1 }
+    let clock = if nvml_ok { gwm_native.NvmlFfi.read_clock_mhz().to_i64() } else { -1 }
+    let fan = if nvml_ok { gwm_native.NvmlFfi.read_fan_pct().to_i64() } else { -1 }
+    let epp0 = read_sysfs_trimmed("/sys/devices/system/cpu/cpu${topo.ccd0_rep}/cpufreq/energy_performance_preference")
+    let epp1 = read_sysfs_trimmed("/sys/devices/system/cpu/cpu${topo.ccd1_rep}/cpufreq/energy_performance_preference")
+    gwm_core.PerfStatus {
+        ok: ok,
+        profile: profile.clone(),
+        nvml_available: nvml_ok,
+        gpu_temp_c: temp,
+        gpu_power_w: power,
+        gpu_clock_mhz: clock,
+        gpu_fan_pct: fan,
+        cpu_epp_ccd0: epp0,
+        cpu_epp_ccd1: epp1,
+        message: msg.clone(),
+    }
+}
+
+priv fn resolve_allowed_uid() -> Option<u32> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let user = std.sys.Env.var("GWM_ALLOWED_USER") ?? ""
+    let name = user.trim()
+    if name.is_empty() {
+        std.sys.Stdio.eprintln("gwm-perfd: GWM_ALLOWED_USER not set; only root may connect")
+        return .None
+    }
+    match parse_u64_dec(name) {
+        .Some(v) => {
+            if v <= U32_MAX_U64 {
+                return .Some(v.to_u32())
+            }
+            std.sys.Stdio.eprintln("gwm-perfd: GWM_ALLOWED_USER numeric uid out of range; only root may connect")
+            return .None
+        }
+        .None => {}
+    }
+    let raw = std.sys.Fs.read_text("/etc/passwd") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: cannot read /etc/passwd to resolve GWM_ALLOWED_USER; only root may connect")
+            return .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: /etc/passwd is not valid UTF-8; only root may connect")
+            return .None
+        }
+    }
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let parts = lines[i].split(":")
+        if parts.len() < 3 || parts[0] != name {
+            continue
+        }
+        match parse_u64_dec(parts[2]) {
+            .Some(v) => {
+                if v <= U32_MAX_U64 {
+                    return .Some(v.to_u32())
+                }
+            }
+            .None => {}
+        }
+    }
+    std.sys.Stdio.eprintln("gwm-perfd: cannot resolve GWM_ALLOWED_USER '$name' in /etc/passwd; only root may connect")
+    .None
+}
+
+/// Dynamically discovers all USB xHCI PCI controllers (class 0x0c03*) and spreads their
+/// MSI/legacy IRQs across online CCD1 CPUs derived from sysfs L3 topology.
+priv fn pin_xhci_irqs() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let topo = discover_topology()
+    let online = parse_cpu_list(read_sysfs_trimmed("/sys/devices/system/cpu/online"))
+    let targets: Vec<u64> = []
+    if !topo.ccd1.is_empty() {
+        let start: u64 = if topo.ccd1.len() >= 8 { topo.ccd1.len() / 2 } else { 0 }
+        let idx = start
+        while idx < topo.ccd1.len() && targets.len() < 4 {
+            let c = topo.ccd1[idx]
+            if (online.is_empty() || online.contains(c)) && !targets.contains(c) {
+                targets.push(c)
+            }
+            idx += 1
+        }
+        if targets.is_empty() {
+            for i in 0..topo.ccd1.len() {
+                let c = topo.ccd1[i]
+                if (online.is_empty() || online.contains(c)) && targets.len() < 4 {
+                    targets.push(c)
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("gwm-perfd: no online CCD1 CPUs discovered; cannot pin xHCI IRQs")
+        return 1
+    }
+
+    let target_label = ""
+    for i in 0..targets.len() {
+        if i > 0 {
+            target_label.push(",")
+        }
+        let c = targets[i]
+        let piece = "$c"
+        target_label.push(piece)
+    }
+
+    let pci_root = "/sys/bus/pci/devices"
+    let entries = std.sys.Fs.list(pci_root) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: cannot list /sys/bus/pci/devices")
+            return 1
+        }
+    }
+    let slot: u64 = 0
+    let pinned: u64 = 0
+    let failed: u64 = 0
+
+    for i in 0..entries.len() {
+        let dev = entries[i].name
+        let dev_path = "$pci_root/$dev"
+        let cls = read_sysfs_trimmed("$dev_path/class")
+        if !cls.starts_with("0x0c03") {
+            continue
+        }
+        let msi_dir = "$dev_path/msi_irqs"
+        let msi_entries = std.sys.Fs.list(msi_dir) catch { std.sys.IoError { .. } => [] }
+        if !msi_entries.is_empty() {
+            for j in 0..msi_entries.len() {
+                let irq = msi_entries[j].name
+                let cpu = targets[slot % targets.len()]
+                let cpu_text = "$cpu"
+                if write_sysfs("/proc/irq/$irq/smp_affinity_list", cpu_text) {
+                    pinned += 1
+                    slot += 1
+                } else {
+                    failed += 1
+                }
+            }
+        } else {
+            let irq = read_sysfs_trimmed("$dev_path/irq")
+            if !irq.is_empty() && irq != "0" {
+                let cpu = targets[slot % targets.len()]
+                let cpu_text = "$cpu"
+                if write_sysfs("/proc/irq/$irq/smp_affinity_list", cpu_text) {
+                    pinned += 1
+                    slot += 1
+                } else {
+                    failed += 1
+                }
+            }
+        }
+    }
+
+    if pinned == 0 || failed > 0 {
+        std.sys.Stdio.eprintln("gwm-perfd: pinned $pinned xHCI IRQ(s) with $failed failure(s) across CCD1 CPUs $target_label")
+        return 1
+    }
+    std.sys.Stdio.eprintln("gwm-perfd: pinned $pinned xHCI IRQ(s) across CCD1 CPUs $target_label")
+    0
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if deadline_ns <= now {
+        0
+    } else {
+        deadline_ns - now
+    }
+}
+
+priv fn wait_fd(fd: std.os.Fd, mut cp: std.sys.Poller, flag: std.sys.InterestFlag, timeout_ns: u64) -> WaitOutcome needs { std.sys.Poll } {
+    if timeout_ns == 0 {
+        return .Timeout
+    }
+    std.sys.Poll.register_fd(mut cp, fd.borrow(), std.sys.Token { raw: 9 }, std.sys.Interest.of(flag)) catch {
+        std.sys.IoError { .. } => return .Error
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let count = std.sys.Poll.wait(mut cp, mut events, .Some(timeout_ns)) catch {
+        std.sys.IoError { .. } => {
+            let _ = deregister_fd_best_effort(mut cp, fd.borrow())
+            return .Error
+        }
+    }
+    let _ = deregister_fd_best_effort(mut cp, fd.borrow())
+    if count == 0 {
+        .Timeout
+    } else {
+        .Ready
+    }
+}
+
+priv fn send_reply(fd: std.os.Fd, st: gwm_core.PerfStatus, mut cp: std.sys.Poller, deadline_ns: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let out = std.json.encode(st)
+    out.push("\n")
+    let tx = std.bytes.Bytes.with_capacity(out.len())
+    tx.push_str(out)
+    let off: u64 = 0
+    while off < tx.len() {
+        let n = std.sys.Net.send_from(fd, tx, off) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let rem = remaining_ns(deadline_ns)
+                if rem == 0 {
+                    return false
+                }
+                match wait_fd(fd, mut cp, .Writable, rem) {
+                    .Ready => continue,
+                    .Timeout => return false,
+                    .Error => return false,
+                }
+            }
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 {
+            return false
+        }
+        off += n
+    }
+    true
+}
+
+priv fn read_request_line(fd: std.os.Fd, mut cp: std.sys.Poller, deadline_ns: u64) -> ReadLineResult needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let cap_with_nl = gwm_core.MAX_PERFD_LINE_BYTES + 1
+    while true {
+        let nl = find_byte(buf.view_of(), 10)
+        match nl {
+            .Some(pos) => {
+                if pos > gwm_core.MAX_PERFD_LINE_BYTES {
+                    return .TooLarge
+                }
+                let text = std.text.from_utf8_slice(buf.view_of()[0..pos]) catch {
+                    std.Malformed { .. } => return .BadUtf8
+                }
+                return .Line { text: text.trim() }
+            }
+            .None => {}
+        }
+        if buf.len() >= cap_with_nl {
+            return .TooLarge
+        }
+        if remaining_ns(deadline_ns) == 0 {
+            return .Timeout
+        }
+        let room = cap_with_nl - buf.len()
+        let want = if room > 1024 { 1024 } else { room }
+        let n = std.sys.Net.recv_upto(fd, mut buf, want) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let rem = remaining_ns(deadline_ns)
+                if rem == 0 {
+                    return .Timeout
+                }
+                match wait_fd(fd, mut cp, .Readable, rem) {
+                    .Ready => continue,
+                    .Timeout => return .Timeout,
+                    .Error => return .IoFailed,
+                }
+            }
+            std.sys.IoError { .. } => return .IoFailed
+        }
+        if n == 0 {
+            if buf.is_empty() {
+                return .Empty
+            }
+            return .Incomplete
+        }
+    }
+    .IoFailed
+}
+
+priv fn send_socket_request(sock_path: str, req_json: str) -> Option<str> needs {
+    std.sys.Unix, std.sys.Net
+} {
+    let fd = std.sys.Unix.connect(sock_path) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let payload = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    payload.push_str(req_json)
+    payload.push_byte(10)
+    let off: u64 = 0
+    while off < payload.len() {
+        let n = std.sys.Net.send_from(fd, payload, off) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            return .None
+        }
+        off += n
+    }
+    let _ = shutdown_write_best_effort(fd)
+
+    let resp = std.bytes.Bytes.with_capacity(1024)
+    let cap_with_nl = gwm_core.MAX_PERFD_LINE_BYTES + 1
+    while true {
+        let nl = find_byte(resp.view_of(), 10)
+        match nl {
+            .Some(pos) => {
+                if pos > gwm_core.MAX_PERFD_LINE_BYTES {
+                    return .None
+                }
+                let raw_line = std.text.from_utf8_slice(resp.view_of()[0..pos]) catch {
+                    std.Malformed { .. } => return .None
+                }
+                let line = raw_line.trim()
+                if line.is_empty() {
+                    return .None
+                }
+                let _ = std.json.decode<gwm_core.PerfStatus>(line) catch {
+                    std.json.Bad { .. } => return .None
+                }
+                return .Some(line)
+            }
+            .None => {}
+        }
+        if resp.len() >= cap_with_nl {
+            return .None
+        }
+        let room = cap_with_nl - resp.len()
+        let want = if room > 4096 { 4096 } else { room }
+        let n = std.sys.Net.recv_upto(fd, mut resp, want) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn handle_client(move fd: std.os.Fd, mut st: DaemonState, cfg: gwm_core.PerfConfig, topo: Topology, allowed_uid: Option<u32>, mut cp: std.sys.Poller) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, gwm_native.NvmlFfi
+} {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to set client socket nonblocking")
+            return
+        }
+    }
+
+    let peer = std.sys.Unix.peer(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to read client peer credentials")
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "peer_credentials_failed", topo), mut cp, d)
+            return
+        }
+    }
+    let uid = peer.uid()
+    let allowed_match = match allowed_uid {
+        .Some(u) => uid == u,
+        .None => false,
+    }
+    if uid != 0 && !allowed_match {
+        let gid = peer.gid()
+        let pid_s = match peer.pid() {
+            .Some(p) => "$p",
+            .None => "none",
+        }
+        std.sys.Stdio.eprintln("gwm-perfd: rejected peer uid=$uid gid=$gid pid=$pid_s")
+        let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+        let _ = send_reply(fd, build_status(st.active_profile, false, "unauthorized", topo), mut cp, d)
+        return
+    }
+
+    let read_deadline = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+    let line = match read_request_line(fd, mut cp, read_deadline) {
+        .Line { text } => text,
+        .Empty => return,
+        .TooLarge => {
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "request_too_large", topo), mut cp, d)
+            return
+        }
+        .Timeout => {
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "request_timeout", topo), mut cp, d)
+            return
+        }
+        .Incomplete => {
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "incomplete_request", topo), mut cp, d)
+            return
+        }
+        .BadUtf8 => {
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "bad_request", topo), mut cp, d)
+            return
+        }
+        .IoFailed => return,
+    }
+
+    let req = std.json.decode<gwm_core.PerfRequest>(line) catch {
+        std.json.Bad { .. } => {
+            let d = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+            let _ = send_reply(fd, build_status(st.active_profile, false, "bad_json", topo), mut cp, d)
+            return
+        }
+    }
+
+    let reply_ok = st.active_ok
+    let reply_msg = st.active_message.clone()
+    let op = req.op.trim()
+    if op == "set" {
+        match normalize_profile(req.profile) {
+            .Some(target) => {
+                let res = apply_profile(target, cfg, topo, st.gpu)
+                st.gpu = res.gpu
+                st.active_profile = res.profile.clone()
+                st.active_ok = res.ok
+                let msg = if res.ok { "applied" } else { res.message.clone() }
+                st.active_message = msg.clone()
+                reply_ok = res.ok
+                reply_msg = msg
+            }
+            .None => {
+                reply_ok = false
+                reply_msg = "bad_profile"
+            }
+        }
+    } else if op == "toggle" {
+        let next = if st.active_profile == "game" { "desktop" } else { "game" }
+        let res = apply_profile(next, cfg, topo, st.gpu)
+        st.gpu = res.gpu
+        st.active_profile = res.profile.clone()
+        st.active_ok = res.ok
+        let msg = if res.ok { "toggled" } else { res.message.clone() }
+        st.active_message = msg.clone()
+        reply_ok = res.ok
+        reply_msg = msg
+    } else if op == "status" {
+        reply_ok = st.active_ok
+        reply_msg = st.active_message.clone()
+    } else if op == "ping" {
+        reply_ok = st.active_ok
+        if st.active_ok {
+            reply_msg = "pong"
+        } else {
+            reply_msg = st.active_message.clone()
+        }
+    } else {
+        reply_ok = false
+        reply_msg = "unknown_op"
+    }
+
+    let send_deadline = std.sys.Clock.now() + CLIENT_DEADLINE_NS
+    let _ = send_reply(fd, build_status(st.active_profile, reply_ok, reply_msg, topo), mut cp, send_deadline)
+}
+
+priv fn load_config(path: str) -> gwm_core.PerfConfig needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return gwm_core.default_perf_config()
+        std.Malformed { .. } => return gwm_core.default_perf_config()
+    }
+    std.json.decode<gwm_core.PerfConfig>(raw) catch {
+        std.json.Bad { .. } => gwm_core.default_perf_config()
+    }
+}
+
+priv fn serve(sock_path: str, cfg_path: str) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, gwm_native.SchedFfi, gwm_native.NvmlFfi
+} {
+    let sigs = std.sys.Signals.open([.Term, .Int, .Hup]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to open signal watcher")
+            return 1
+        }
+    }
+    defer { let _ = close_signals_best_effort(move sigs) }
+
+    // Ensure parent runtime dir exists.
+    let parent = std.path.parent(sock_path) catch { NotFound { .. } => "/run/gwm-perf" }
+    let _ = make_dir_all_best_effort(parent)
+
+    // Probe before unlinking stale socket so we never clobber a live instance.
+    let probe_res = try std.sys.Unix.connect(sock_path)
+    let already_live = match probe_res {
+        .Ok(probe_fd) => {
+            std.sys.Net.close_quiet(move probe_fd)
+            true
+        }
+        .Err(_) => false,
+    }
+    if already_live {
+        std.sys.Stdio.eprintln("gwm-perfd: another instance is already listening on $sock_path")
+        return 1
+    }
+    let _ = remove_best_effort(sock_path)
+
+    let listener = std.sys.Unix.listen(sock_path, 32) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to bind $sock_path")
+            return 1
+        }
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = remove_best_effort(sock_path)
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to set listener nonblocking")
+            return 1
+        }
+    }
+    let _ = gwm_native.chmod_file(sock_path, 432) // 0660
+
+    let allowed_uid = resolve_allowed_uid()
+    match allowed_uid {
+        .Some(uid) => std.sys.Stdio.eprintln("gwm-perfd: allowing root and uid $uid"),
+        .None => {}
+    }
+
+    let cfg = load_config(cfg_path)
+    let topo = discover_topology()
+    let initial = apply_profile("desktop", cfg, topo, initial_gpu_state())
+    let st = DaemonState {
+        active_profile: initial.profile.clone(),
+        active_ok: initial.ok,
+        active_message: if initial.ok { "ok" } else { initial.message.clone() },
+        gpu: initial.gpu,
+    }
+    if !st.active_ok {
+        std.sys.Stdio.eprintln("gwm-perfd: startup apply failed: ${st.active_message}")
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to open poller")
+            return 1
+        }
+    }
+    defer { let _ = close_poller_best_effort(mut poller) }
+    let client_poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to open client poller")
+            return 1
+        }
+    }
+    defer { let _ = close_poller_best_effort(mut client_poll) }
+
+    let tok_sock = std.sys.Token { raw: 1 }
+    let tok_sig = std.sys.Token { raw: 2 }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), tok_sock, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to register listener in poller")
+            return 1
+        }
+    }
+    let sfd = match std.sys.Signals.poll_fd(sigs) {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("gwm-perfd: signal watcher has no pollable descriptor")
+            return 1
+        }
+    }
+    std.sys.Poll.register_fd(mut poller, sfd, tok_sig, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwm-perfd: failed to register signal descriptor in poller")
+            return 1
+        }
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    let running = true
+
+    while running {
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(POLL_RECONCILE_NS)) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("gwm-perfd: poll wait failed; backing off")
+                std.time.sleep(std.time.millis(POLL_ERROR_BACKOFF_MS))
+                continue
+            }
+        }
+        if count == 0 {
+            if std.sys.Poller.was_interrupted(poller) {
+                continue
+            }
+            // Periodic 15 s reconcile: CPU read-before-write diffing plus GPU recovery/change only.
+            let was_ok = st.active_ok
+            let res = apply_profile(st.active_profile, cfg, topo, st.gpu)
+            st.gpu = res.gpu
+            st.active_ok = res.ok
+            if res.ok {
+                if !was_ok {
+                    st.active_message = "recovered"
+                }
+            } else {
+                st.active_message = res.message.clone()
+                if was_ok {
+                    std.sys.Stdio.eprintln("gwm-perfd: reconcile failed: ${res.message}")
+                }
+            }
+            continue
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token == tok_sig {
+                while true {
+                    let s = std.sys.Signals.try_recv(sigs) catch { std.sys.IoError { .. } => .None }
+                    match s {
+                        .None => break,
+                        .Some(.Hup) => {
+                            cfg = load_config(cfg_path)
+                            let was_ok = st.active_ok
+                            let res = apply_profile(st.active_profile, cfg, topo, st.gpu)
+                            st.gpu = res.gpu
+                            st.active_ok = res.ok
+                            if res.ok {
+                                if !was_ok {
+                                    st.active_message = "recovered"
+                                }
+                            } else {
+                                st.active_message = res.message.clone()
+                                if was_ok {
+                                    std.sys.Stdio.eprintln("gwm-perfd: config reload apply failed: ${res.message}")
+                                }
+                            }
+                        }
+                        .Some(_) => {
+                            running = false
+                            break
+                        }
+                    }
+                }
+            } else if ev.token == tok_sock {
+                while true {
+                    let cfd = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
+                    handle_client(move cfd, mut st, cfg, topo, allowed_uid, mut client_poll)
+                }
+            }
+        }
+    }
+
+    // Always restore safe desktop state on clean exit.
+    let fin = apply_profile("desktop", cfg, topo, st.gpu)
+    if !fin.ok {
+        std.sys.Stdio.eprintln("gwm-perfd: shutdown desktop restore failed: ${fin.message}")
+    }
+    gwm_native.NvmlFfi.shutdown()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gwm_native.SchedFfi, gwm_native.NvmlFfi } {
+        run()
+    }
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, gwm_native.SchedFfi, gwm_native.NvmlFfi
+} {
+    let args = std.os.args()
+    let sock_path = gwm_core.perf_socket_path()
+    let cfg_path = DEFAULT_CONFIG_PATH
+
+    if args.is_empty() || args[0] == "serve" {
+        return serve(sock_path, cfg_path)
+    }
+    let cmd = args[0]
+    if cmd == "--pin-xhci-irqs" {
+        return pin_xhci_irqs()
+    }
+    if cmd == "--revert" {
+        let cfg = load_config(cfg_path)
+        let topo = discover_topology()
+        let res = apply_profile("desktop", cfg, topo, initial_gpu_state())
+        gwm_native.NvmlFfi.shutdown()
+        if !res.ok {
+            std.sys.Stdio.eprintln("gwm-perfd: --revert failed: ${res.message}")
+            return 1
+        }
+        return 0
+    }
+    if cmd == "--status" {
+        let req = std.json.encode(gwm_core.PerfRequest { op: "status", profile: "" })
+        if send_socket_request(sock_path, req) is .Some(resp) {
+            let out = "$resp\n"
+            let _ = write_stdout_best_effort(std.bytes.of_str(out))
+            return 0
+        }
+        let cfg = load_config(cfg_path)
+        let topo = discover_topology()
+        if cfg.enable_gpu_tuning {
+            let _ = gwm_native.NvmlFfi.init()
+        }
+        let out = std.json.encode(build_status("unknown", true, "daemon_offline", topo))
+        out.push("\n")
+        if cfg.enable_gpu_tuning {
+            gwm_native.NvmlFfi.shutdown()
+        }
+        let _ = write_stdout_best_effort(std.bytes.of_str(out))
+        return 0
+    }
+    if cmd == "--set" && args.len() >= 2 {
+        let target = match normalize_profile(args[1]) {
+            .Some(t) => t,
+            .None => {
+                let topo = discover_topology()
+                let out = std.json.encode(build_status("unknown", false, "bad_profile", topo))
+                out.push("\n")
+                let _ = write_stdout_best_effort(std.bytes.of_str(out))
+                return 1
+            }
+        }
+        let req = std.json.encode(gwm_core.PerfRequest { op: "set", profile: target.clone() })
+        if send_socket_request(sock_path, req) is .Some(resp) {
+            let out = "$resp\n"
+            let _ = write_stdout_best_effort(std.bytes.of_str(out))
+            return 0
+        }
+        // Fallback when daemon is offline: apply directly.
+        let cfg = load_config(cfg_path)
+        let topo = discover_topology()
+        let res = apply_profile(target, cfg, topo, initial_gpu_state())
+        let msg = if res.ok { "applied_direct" } else { res.message.clone() }
+        let out = std.json.encode(build_status(res.profile, res.ok, msg, topo))
+        out.push("\n")
+        gwm_native.NvmlFfi.shutdown()
+        let _ = write_stdout_best_effort(std.bytes.of_str(out))
+        if res.ok {
+            return 0
+        }
+        return 1
+    }
+
+    std.sys.Stdio.eprintln("usage: gwm-perfd [serve | --set desktop|game | --status | --revert | --pin-xhci-irqs]")
+    2
+}

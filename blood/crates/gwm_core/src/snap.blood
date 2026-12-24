@@ -1,0 +1,147 @@
+namespace gwm_core
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Rect {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MonitorArea {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub res_l: i64
+    pub res_t: i64
+    pub res_r: i64
+    pub res_b: i64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SnapPreset {
+    HalfLeft
+    HalfRight
+    TopHalf
+    BottomHalf
+    DevSplitLeft
+    DevSplitRight
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+    Maximize
+}
+
+pub fn usable_rect(area: MonitorArea) -> Rect {
+    let ux = area.x + area.res_l
+    let uy = area.y + area.res_t
+    let uw_raw = area.w - area.res_l - area.res_r
+    let uh_raw = area.h - area.res_t - area.res_b
+    let uw = if uw_raw > 1 { uw_raw } else { 1 }
+    let uh = if uh_raw > 1 { uh_raw } else { 1 }
+    Rect { x: ux, y: uy, w: uw, h: uh }
+}
+
+/// Splits `extent` into `(first, second)` separated by `gap` so `first + gap + second == extent`.
+pub fn split_axis(extent: i64, gap: i64, num: i64, den: i64) -> (i64, i64) {
+    let eff_gap = if gap < 0 { 0 } else if gap >= extent { 0 } else { gap }
+    let avail = extent - eff_gap
+    let safe_den = if den <= 0 { 1 } else { den }
+    let first_raw = (avail * num) / safe_den
+    let first = if first_raw < 1 { 1 } else if first_raw >= avail { avail - 1 } else { first_raw }
+    let second = avail - first
+    (first, second)
+}
+
+pub fn snap_rect(area: MonitorArea, preset: SnapPreset, gap: i64) -> Rect {
+    let u = usable_rect(area)
+    let g = if gap < 0 { 0 } else { gap }
+    match preset {
+        .Maximize => u
+        .HalfLeft => {
+            let (lw, _) = split_axis(u.w, g, 1, 2)
+            Rect { x: u.x, y: u.y, w: lw, h: u.h }
+        }
+        .HalfRight => {
+            let (_, rw) = split_axis(u.w, g, 1, 2)
+            Rect { x: u.x + u.w - rw, y: u.y, w: rw, h: u.h }
+        }
+        .TopHalf => {
+            let (th, _) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x, y: u.y, w: u.w, h: th }
+        }
+        .BottomHalf => {
+            let (_, bh) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x, y: u.y + u.h - bh, w: u.w, h: bh }
+        }
+        .DevSplitLeft => {
+            let (lw, _) = split_axis(u.w, g, 65, 100)
+            Rect { x: u.x, y: u.y, w: lw, h: u.h }
+        }
+        .DevSplitRight => {
+            let (_, rw) = split_axis(u.w, g, 65, 100)
+            Rect { x: u.x + u.w - rw, y: u.y, w: rw, h: u.h }
+        }
+        .TopLeft => {
+            let (lw, _) = split_axis(u.w, g, 1, 2)
+            let (th, _) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x, y: u.y, w: lw, h: th }
+        }
+        .TopRight => {
+            let (_, rw) = split_axis(u.w, g, 1, 2)
+            let (th, _) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x + u.w - rw, y: u.y, w: rw, h: th }
+        }
+        .BottomLeft => {
+            let (lw, _) = split_axis(u.w, g, 1, 2)
+            let (_, bh) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x, y: u.y + u.h - bh, w: lw, h: bh }
+        }
+        .BottomRight => {
+            let (_, rw) = split_axis(u.w, g, 1, 2)
+            let (_, bh) = split_axis(u.h, g, 1, 2)
+            Rect { x: u.x + u.w - rw, y: u.y + u.h - bh, w: rw, h: bh }
+        }
+    }
+}
+
+pub fn parse_snap_preset(raw: str) -> Option<SnapPreset> {
+    let s = raw.trim()
+    if s == "half_left" || s == "half-left" || s == "left" {
+        return .Some(.HalfLeft)
+    }
+    if s == "half_right" || s == "half-right" || s == "right" {
+        return .Some(.HalfRight)
+    }
+    if s == "top_half" || s == "top-half" || s == "top" {
+        return .Some(.TopHalf)
+    }
+    if s == "bottom_half" || s == "bottom-half" || s == "bottom" {
+        return .Some(.BottomHalf)
+    }
+    if s == "dev_split_left" || s == "dev-split-left" || s == "dev_left" || s == "dev-left" {
+        return .Some(.DevSplitLeft)
+    }
+    if s == "dev_split_right" || s == "dev-split-right" || s == "dev_right" || s == "dev-right" {
+        return .Some(.DevSplitRight)
+    }
+    if s == "top_left" || s == "top-left" {
+        return .Some(.TopLeft)
+    }
+    if s == "top_right" || s == "top-right" {
+        return .Some(.TopRight)
+    }
+    if s == "bottom_left" || s == "bottom-left" {
+        return .Some(.BottomLeft)
+    }
+    if s == "bottom_right" || s == "bottom-right" {
+        return .Some(.BottomRight)
+    }
+    if s == "maximize" || s == "max" {
+        return .Some(.Maximize)
+    }
+    .None
+}

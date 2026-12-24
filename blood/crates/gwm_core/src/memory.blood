@@ -1,0 +1,163 @@
+namespace gwm_core
+
+pub const FLOATING_CASCADE_OFFSET_PX: i64 = 24
+pub const MAX_CASCADE_STEPS: u64 = 64
+pub const WINDOW_MEMORY_VERSION: u32 = 1
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct NormalizedRect {
+    pub x_pct: f64
+    pub y_pct: f64
+    pub w_pct: f64
+    pub h_pct: f64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryEntry {
+    pub app_id: str
+    pub monitor: str
+    pub mode: str
+    pub floating: NormalizedRect
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryStore {
+    pub version: u32
+    pub entries: Vec<MemoryEntry>
+}
+
+pub fn default_floating_norm() -> NormalizedRect {
+    NormalizedRect { x_pct: 0.08, y_pct: 0.08, w_pct: 0.70, h_pct: 0.76 }
+}
+
+pub fn new_memory_store() -> MemoryStore {
+    MemoryStore { version: WINDOW_MEMORY_VERSION, entries: [] }
+}
+
+pub fn is_persistable_mode(mode: str) -> bool {
+    let m = ascii_lower(mode.trim())
+    m == "floating" || m == "maximized" || m == "snapped"
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn normalize_rect(rect: Rect, area: MonitorArea) -> NormalizedRect {
+    let u = usable_rect(area)
+    let uw = u.w.to_f64()
+    let uh = u.h.to_f64()
+    let x_pct = clamp_f64((rect.x - u.x).to_f64() / uw, 0.0, 0.95)
+    let y_pct = clamp_f64((rect.y - u.y).to_f64() / uh, 0.0, 0.95)
+    let w_pct = clamp_f64(rect.w.to_f64() / uw, 0.08, 1.0)
+    let h_pct = clamp_f64(rect.h.to_f64() / uh, 0.08, 1.0)
+    NormalizedRect { x_pct: x_pct, y_pct: y_pct, w_pct: w_pct, h_pct: h_pct }
+}
+
+pub fn denormalize_rect(norm: NormalizedRect, area: MonitorArea) -> Rect {
+    let u = usable_rect(area)
+    let uw = u.w.to_f64()
+    let uh = u.h.to_f64()
+    let w = (clamp_f64(norm.w_pct, 0.08, 1.0) * uw).to_i64()
+    let h = (clamp_f64(norm.h_pct, 0.08, 1.0) * uh).to_i64()
+    let safe_w = if w < 160 { 160 } else if w > u.w { u.w } else { w }
+    let safe_h = if h < 120 { 120 } else if h > u.h { u.h } else { h }
+    let raw_x = u.x + (clamp_f64(norm.x_pct, 0.0, 1.0) * uw).to_i64()
+    let raw_y = u.y + (clamp_f64(norm.y_pct, 0.0, 1.0) * uh).to_i64()
+    let max_x = u.x + u.w - safe_w
+    let max_y = u.y + u.h - safe_h
+    let x = if raw_x < u.x { u.x } else if raw_x > max_x { max_x } else { raw_x }
+    let y = if raw_y < u.y { u.y } else if raw_y > max_y { max_y } else { raw_y }
+    Rect { x: x, y: y, w: safe_w, h: safe_h }
+}
+
+priv fn rects_origin_match(a: Rect, b: Rect) -> bool {
+    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
+    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
+    dx <= 8 && dy <= 8
+}
+
+/// Applies `+24px` diagonal cascade while an existing floating window sits at the same origin.
+pub fn cascade_rect(base: Rect, existing: [Rect], area: MonitorArea) -> Rect {
+    let u = usable_rect(area)
+    let max_x = u.x + u.w - base.w
+    let max_y = u.y + u.h - base.h
+    let cand = base
+    let step: u64 = 0
+    while step < MAX_CASCADE_STEPS {
+        let collided = for i in 0..existing.len() {
+            if rects_origin_match(cand, existing[i]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !collided {
+            return cand
+        }
+        let nx = cand.x + FLOATING_CASCADE_OFFSET_PX
+        let ny = cand.y + FLOATING_CASCADE_OFFSET_PX
+        if nx > max_x {
+            nx = u.x + ((nx - u.x) % (if u.w > 1 { u.w } else { 1 }))
+            if nx > max_x { nx = u.x }
+        }
+        if ny > max_y {
+            ny = u.y + ((ny - u.y) % (if u.h > 1 { u.h } else { 1 }))
+            if ny > max_y { ny = u.y }
+        }
+        cand = Rect { x: nx, y: ny, w: cand.w, h: cand.h }
+        step += 1
+    }
+    cand
+}
+
+pub fn lookup_memory(store: MemoryStore, app_id: str) -> Option<MemoryEntry> {
+    let key = ascii_lower(app_id.trim())
+    for i in 0..store.entries.len() {
+        let e = store.entries[i]
+        if ascii_lower(e.app_id) == key {
+            return .Some(MemoryEntry {
+                app_id: e.app_id.clone(),
+                monitor: e.monitor.clone(),
+                mode: e.mode.clone(),
+                floating: e.floating,
+            })
+        }
+    }
+    .None
+}
+
+pub fn upsert_memory(mut store: MemoryStore, move entry: MemoryEntry) {
+    if !is_persistable_mode(entry.mode) {
+        return
+    }
+    let key = ascii_lower(entry.app_id.trim())
+    if key.is_empty() {
+        return
+    }
+    for i in 0..store.entries.len() {
+        if ascii_lower(store.entries[i].app_id) == key {
+            store.entries[i] = MemoryEntry {
+                app_id: key,
+                monitor: entry.monitor.clone(),
+                mode: ascii_lower(entry.mode.trim()),
+                floating: entry.floating,
+            }
+            return
+        }
+    }
+    store.entries.push(MemoryEntry {
+        app_id: key,
+        monitor: entry.monitor.clone(),
+        mode: ascii_lower(entry.mode.trim()),
+        floating: entry.floating,
+    })
+}
+
+pub fn encode_memory_store(store: MemoryStore) -> str {
+    std.json.encode(store)
+}
+
+pub fn decode_memory_store(raw: str) -> MemoryStore fails { std.json.Bad } {
+    std.json.decode<MemoryStore>(raw)?
+}

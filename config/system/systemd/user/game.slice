@@ -1,0 +1,5 @@
+[Unit]
+Description=GWM game slice (CCD0: cores 0-5, threads 12-17)
+
+[Slice]
+AllowedCPUs=0-5,12-17

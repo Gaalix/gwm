@@ -1,0 +1,184 @@
+namespace gwm_game
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gwm_native.SchedFfi } {
+        run()
+    }
+}
+
+priv fn send_best_effort(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    std.sys.Net.send(fd, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn write_pid_registration(dir: str, path: str, payload: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Reads field 22 (`starttime`) from `/proc/self/stat`, after the last `)` in the comm field.
+priv fn read_starttime() -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/self/stat") catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let rp = raw.rfind(")") catch { NotFound { .. } => return "" }
+    if rp + 1 >= raw.len() {
+        return ""
+    }
+    let rest = raw[(rp + 1)..raw.len()].trim()
+    let fields = rest.split_whitespace()
+    if fields.len() <= 19 {
+        return ""
+    }
+    fields[19].clone()
+}
+
+priv fn notify_gwmd_game_begin(pid: u32) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let sock = gwm_core.gwmd_socket_path()
+    if sock.is_empty() {
+        return
+    }
+    let fd = std.sys.Unix.connect(sock) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move fd)
+    let msg = "{\"op\":\"game_begin\",\"pid\":$pid}\n"
+    let _ = send_best_effort(fd, std.bytes.of_str(msg))
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, gwm_native.SchedFfi } {
+    let args = std.os.args()
+    let all_cores = false
+    let cmd_start: u64 = 0
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--all-cores" {
+            all_cores = true
+            i += 1
+            cmd_start = i
+        } else if a == "--" {
+            i += 1
+            cmd_start = i
+            break
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln("usage: gwm-game [--all-cores] [--] <command> [args...]")
+            return 0
+        } else {
+            cmd_start = i
+            break
+        }
+    }
+
+    if cmd_start >= args.len() {
+        std.sys.Stdio.eprintln("gwm-game: missing command (usage: gwm-game [--all-cores] [--] <command> [args...])")
+        return 2
+    }
+
+    let cmd_args: Vec<str> = []
+    for j in cmd_start..args.len() {
+        cmd_args.push(args[j].clone())
+    }
+
+    // 1. Escape session.slice's CCD1-only cpuset by transparently re-execing in a transient scope.
+    let all_mask = gwm_native.RYZEN_7900X_CCD0_MASK | gwm_native.RYZEN_7900X_CCD1_MASK
+    let desired_mask = if all_cores { all_mask } else { gwm_native.RYZEN_7900X_CCD0_MASK }
+    let current_mask = gwm_native.SchedFfi.get_cpus()
+    let in_slice = (std.sys.Env.var("GWM_GAME_IN_SLICE") ?? "") == "1"
+
+    if !in_slice && (current_mask & desired_mask) != desired_mask {
+        let self_path = std.sys.Fs.read_link("/proc/self/exe") catch {
+            std.sys.IoError { .. } => "gwm-game"
+        }
+        let slice_arg = if all_cores { "--slice=app.slice" } else { "--slice=game.slice" }
+        let run_args: Vec<str> = []
+        run_args.push("systemd-run")
+        run_args.push("--user")
+        run_args.push("--scope")
+        run_args.push(slice_arg.clone())
+        run_args.push("--collect")
+        run_args.push("--")
+        run_args.push(self_path.clone())
+        if all_cores {
+            run_args.push("--all-cores")
+        }
+        run_args.push("--")
+        for j in 0..cmd_args.len() {
+            run_args.push(cmd_args[j].clone())
+        }
+        let _ = gwm_native.set_env("GWM_GAME_IN_SLICE", "1")
+        let rc = gwm_native.execvp_args(run_args.view_of())
+        std.sys.Stdio.eprintln("gwm-game: failed to re-exec via systemd-run into $slice_arg (rc=$rc)")
+        return 127
+    }
+
+    // 2. Pin to Ryzen 9 7900X CCD0 (CPUs 0-5, 12-17) unless --all-cores was requested.
+    if !all_cores {
+        let rc = gwm_native.SchedFfi.pin_cpus(gwm_native.RYZEN_7900X_CCD0_MASK)
+        let pinned = gwm_native.SchedFfi.get_cpus()
+        if rc != 0 || pinned != gwm_native.RYZEN_7900X_CCD0_MASK {
+            std.sys.Stdio.eprintln("gwm-game: error: CCD0 CPU affinity pin failed (rc=$rc, mask=$pinned)")
+            return 1
+        }
+        let existing_topo = std.sys.Env.var("WINE_CPU_TOPOLOGY")
+        if existing_topo is .None {
+            let _ = gwm_native.set_env("WINE_CPU_TOPOLOGY", "12:0,1,2,3,4,5,12,13,14,15,16,17")
+        }
+    } else {
+        let cur_all = gwm_native.SchedFfi.get_cpus()
+        if (cur_all & all_mask) != all_mask {
+            std.sys.Stdio.eprintln("gwm-game: warning: --all-cores still lacks access to some CCDs (mask=$cur_all)")
+        }
+    }
+
+    // 3. Optimal 2026 NVIDIA/Proton runtime hints (never sets deprecated NTSYNC/SKIP_CLEANUP/PIPEWIRE_NODE).
+    let _ = gwm_native.set_env("DXVK_SHADER_CACHE", "1")
+    let dxvk_path = std.sys.Env.var("DXVK_SHADER_CACHE_PATH")
+    if dxvk_path is .None {
+        let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if !xdg_cache.is_empty() {
+            let _ = gwm_native.set_env("DXVK_SHADER_CACHE_PATH", "$xdg_cache/dxvk")
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.is_empty() {
+                let _ = gwm_native.set_env("DXVK_SHADER_CACHE_PATH", "$home/.cache/dxvk")
+            }
+        }
+    }
+    let dxvk_hdr = std.sys.Env.var("DXVK_HDR")
+    if dxvk_hdr is .None {
+        let _ = gwm_native.set_env("DXVK_HDR", "1")
+    }
+    let _ = gwm_native.set_env("GWM_GAME_MODE", "1")
+
+    // 4. Register PID + starttime in $XDG_RUNTIME_DIR/gwm-games/<pid>.pid (never fall back to /tmp).
+    let pid = std.sys.Process.pid()
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let pid_file = ""
+    if !rt.is_empty() {
+        let dir = "$rt/gwm-games"
+        pid_file = "$dir/$pid.pid"
+        let prog = cmd_args[0]
+        let starttime = read_starttime()
+        let payload = "$pid\n$starttime\n$prog\n"
+        let _ = write_pid_registration(dir, pid_file, payload)
+    }
+
+    // 5. Notify gwmd immediately for zero-delay game audio + perf switching.
+    notify_gwmd_game_begin(pid)
+
+    // 6. Replace process image cleanly with target game command.
+    let err = gwm_native.execvp_args(cmd_args.view_of())
+    let target = cmd_args[0]
+    if !pid_file.is_empty() {
+        let _ = remove_best_effort(pid_file)
+    }
+    std.sys.Stdio.eprintln("gwm-game: execvp '$target' failed (rc=$err)")
+    127
+}

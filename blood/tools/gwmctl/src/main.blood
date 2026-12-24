@@ -1,0 +1,724 @@
+namespace gwmctl
+
+const SOCKET_POLL_TIMEOUT_NS: u64 = 2_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}
+
+priv fn write_out_best_effort(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn shutdown_write_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_poller_best_effort(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let field = c.field(key) catch { std.json.Bad { .. } => return .None }
+    let value = field.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(value)
+}
+
+priv fn json_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    let field = c.field(key) catch { std.json.Bad { .. } => return fallback }
+    field.as_i64() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn json_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let field = c.field(key) catch { std.json.Bad { .. } => return fallback }
+    field.as_f64() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(raw)
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let _ = write_out_best_effort(std.bytes.of_str(out))
+}
+
+priv fn unix_roundtrip(sock_path: str, line: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sock_path.is_empty() {
+        return .None
+    }
+    let fd = std.sys.Unix.connect(sock_path) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let payload = line.clone()
+    if !payload.ends_with("\n") {
+        payload.push("\n")
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(payload)) catch { std.sys.IoError { .. } => return .None }
+    let _ = shutdown_write_best_effort(fd)
+
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = close_poller_best_effort(mut poller) }
+    let tok = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let deadline = std.sys.Clock.now() + SOCKET_POLL_TIMEOUT_NS
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    while buf.len() < gwm_core.MAX_GWMD_LINE_BYTES {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .None
+        }
+        let remaining = deadline - now
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(remaining)) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if count == 0 {
+            if std.sys.Clock.now() >= deadline {
+                return .None
+            }
+            continue
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            break
+        }
+        if buf.len() > 0 && buf.byte(buf.len() - 1) == 10 {
+            break
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move buf) catch { std.Malformed { .. } => return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let _ = std.json.Doc.parse(trimmed) catch { std.json.Bad { .. } => return .None }
+    .Some(trimmed.clone())
+}
+
+priv fn run_capture(prog: str, move args: Vec<str>) -> (i32, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return (127, "", "failed to launch $prog")
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        _ => 1
+    }
+    (code, out.stdout.clone(), out.stderr.clone())
+}
+
+priv fn run_cmd(prog: str, move args: Vec<str>) -> i32 needs { std.sys.Process } {
+    let (code, _, _) = run_capture(prog, move args)
+    code
+}
+
+priv fn exit_status_to_u8(rc: i32) -> u8 {
+    if rc == 0 {
+        return 0
+    }
+    if rc > 0 && rc <= 255 {
+        return rc.to_u8()
+    }
+    1
+}
+
+priv fn hypr_request_opt(sock: str, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let reply = gwm_core.hypr_request(sock, payload) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(reply)
+}
+
+priv fn detect_hypr_mode(sock: str) -> gwm_core.DispatchMode needs { std.sys.Unix, std.sys.Net } {
+    let status = match hypr_request_opt(sock, "j/status") {
+        .Some(s) => s
+        .None => ""
+    }
+    let version = match hypr_request_opt(sock, "j/version") {
+        .Some(v) => v
+        .None => ""
+    }
+    gwm_core.detect_dispatch_mode_status(status, version)
+}
+
+priv fn reply_is_ok(reply: str) -> bool {
+    let trimmed = reply.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() {
+            continue
+        }
+        if t != "ok" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn report_dispatch_failure(op_name: str, reply: str) needs { std.sys.Stdio } {
+    let trimmed = reply.trim()
+    if trimmed.is_empty() {
+        std.sys.Stdio.eprintln("gwmctl: $op_name failed (no reply)")
+    } else {
+        std.sys.Stdio.eprintln("gwmctl: $op_name failed: $trimmed")
+    }
+}
+
+priv fn dispatch_expect_ok(sock: str, payload: str, op_name: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let reply = match hypr_request_opt(sock, payload) {
+        .Some(r) => r
+        .None => ""
+    }
+    if reply_is_ok(reply) {
+        return true
+    }
+    report_dispatch_failure(op_name, reply)
+    false
+}
+
+struct WindowTarget {
+    pub address: str
+    pub monitor: i64
+}
+
+priv fn resolve_snap_target(sock: str, address_arg: str) -> Option<WindowTarget> needs { std.sys.Unix, std.sys.Net } {
+    let wanted = address_arg.trim()
+    if wanted.is_empty() {
+        let raw = match hypr_request_opt(sock, "j/activewindow") {
+            .Some(r) => r
+            .None => ""
+        }
+        if raw.is_empty() {
+            return .None
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+        let addr = json_opt_str(cur, "address") ?? ""
+        if addr.is_empty() {
+            return .None
+        }
+        return .Some(WindowTarget {
+            address: gwm_core.normalize_address(addr),
+            monitor: json_i64_or(cur, "monitor", -1),
+        })
+    }
+    let norm = gwm_core.normalize_address(wanted)
+    let clients = match hypr_request_opt(sock, "j/clients") {
+        .Some(r) => r
+        .None => ""
+    }
+    if clients.is_empty() {
+        return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(clients))
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(client) = next else { break }
+        let raw_addr = json_opt_str(client, "address") ?? ""
+        if gwm_core.normalize_address(raw_addr) == norm {
+            return .Some(WindowTarget {
+                address: norm,
+                monitor: json_i64_or(client, "monitor", -1),
+            })
+        }
+    }
+    .None
+}
+
+priv fn scaled_dim(px: i64, scale: f64) -> i64 {
+    let v = px.to_f64() / scale
+    if v <= 0.0 {
+        return 0
+    }
+    (v + 0.5).to_i64()
+}
+
+priv fn find_monitor_area(mons_json: str, mon_id: i64) -> Option<gwm_core.MonitorArea> {
+    let mcur = std.json.Cursor.new(std.bytes.of_str(mons_json))
+    while true {
+        let next = mcur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(m) = next else { break }
+        let id = json_i64_or(m, "id", -2)
+        if id != mon_id {
+            continue
+        }
+        let x = json_i64_or(m, "x", 0)
+        let y = json_i64_or(m, "y", 0)
+        let raw_w = json_i64_or(m, "width", 0)
+        let raw_h = json_i64_or(m, "height", 0)
+        if raw_w <= 0 || raw_h <= 0 {
+            return .None
+        }
+        let transform = json_i64_or(m, "transform", 0)
+        let swapped = transform == 1 || transform == 3 || transform == 5 || transform == 7
+        let w_raw = if swapped { raw_h } else { raw_w }
+        let h_raw = if swapped { raw_w } else { raw_h }
+        let scale_in = json_f64_or(m, "scale", 1.0)
+        let scale = if scale_in > 0.0 { scale_in } else { 1.0 }
+        let w = scaled_dim(w_raw, scale)
+        let h = scaled_dim(h_raw, scale)
+        let rl: i64 = 0
+        let rt: i64 = 0
+        let rr: i64 = 0
+        let rb: i64 = 0
+        let res_opt = try m.field("reserved")
+        if res_opt is .Ok(res) {
+            rl = (try { res.index(0)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rt = (try { res.index(1)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rr = (try { res.index(2)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rb = (try { res.index(3)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+        }
+        return .Some(gwm_core.MonitorArea { x: x, y: y, w: w, h: h, res_l: rl, res_t: rt, res_r: rr, res_b: rb })
+    }
+    .None
+}
+
+priv fn cmd_snap(preset_name: str, address_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let preset = match gwm_core.parse_snap_preset(preset_name) {
+        .Some(p) => p
+        .None => {
+            std.sys.Stdio.eprintln("gwmctl: unknown snap preset '$preset_name'")
+            return 2
+        }
+    }
+    let sock_res = try gwm_core.discover_hypr_socket_path()
+    let sock = match sock_res {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.eprintln("gwmctl: Hyprland IPC unavailable")
+            return 1
+        }
+    }
+    let target = match resolve_snap_target(sock, address_arg) {
+        .Some(t) => t
+        .None => {
+            std.sys.Stdio.eprintln("gwmctl: no focused or matching window")
+            return 1
+        }
+    }
+    let mons_json = match hypr_request_opt(sock, "j/monitors") {
+        .Some(r) => r
+        .None => {
+            std.sys.Stdio.eprintln("gwmctl: failed to query Hyprland monitors")
+            return 1
+        }
+    }
+    let area = match find_monitor_area(mons_json, target.monitor) {
+        .Some(a) => a
+        .None => {
+            std.sys.Stdio.eprintln("gwmctl: monitor ${target.monitor} not found")
+            return 1
+        }
+    }
+    let rect = gwm_core.snap_rect(area, preset, 2)
+    let mode = detect_hypr_mode(sock)
+    if !dispatch_expect_ok(sock, gwm_core.cmd_unset_fullscreen_mode(target.address, mode), "unset fullscreen") {
+        return 1
+    }
+    if !dispatch_expect_ok(sock, gwm_core.cmd_float_window_mode(target.address, true, mode), "float window") {
+        return 1
+    }
+    if !dispatch_expect_ok(sock, gwm_core.cmd_move_resize_floating_mode(target.address, rect, mode), "snap window") {
+        return 1
+    }
+    0
+}
+
+priv fn cmd_monitor_move(monitor: str, follow: bool, address_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let mon = monitor.trim()
+    if mon.is_empty() {
+        std.sys.Stdio.eprintln("usage: gwmctl monitor-move <monitor> [--follow] [address]")
+        return 2
+    }
+    let sock_res = try gwm_core.discover_hypr_socket_path()
+    let sock = match sock_res {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.eprintln("gwmctl: Hyprland IPC unavailable")
+            return 1
+        }
+    }
+    let addr = if !address_arg.trim().is_empty() {
+        gwm_core.normalize_address(address_arg)
+    } else {
+        let active_json = match hypr_request_opt(sock, "j/activewindow") {
+            .Some(r) => r
+            .None => ""
+        }
+        if active_json.is_empty() {
+            std.sys.Stdio.eprintln("gwmctl: no focused window")
+            return 1
+        }
+        let acur = std.json.Cursor.new(std.bytes.of_str(active_json))
+        let active_addr = json_opt_str(acur, "address") ?? ""
+        gwm_core.normalize_address(active_addr)
+    }
+    if addr.is_empty() {
+        std.sys.Stdio.eprintln("gwmctl: no focused window")
+        return 1
+    }
+    let mode = detect_hypr_mode(sock)
+    let payload = gwm_core.cmd_move_to_monitor_mode(addr, mon, follow, mode)
+    if !dispatch_expect_ok(sock, payload, "monitor-move") {
+        return 1
+    }
+    0
+}
+
+priv fn cmd_dpms(action: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let on = false
+    if action == "off" {
+        on = false
+    } else if action == "on" {
+        on = true
+    } else {
+        std.sys.Stdio.eprintln("usage: gwmctl dpms <off|on>")
+        return 2
+    }
+    let sock_res = try gwm_core.discover_hypr_socket_path()
+    let sock = match sock_res {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    if !sock.is_empty() {
+        let mode = detect_hypr_mode(sock)
+        let payload = gwm_core.cmd_dpms_mode(on, mode)
+        if hypr_request_opt(sock, payload) is .Some(reply) {
+            if reply_is_ok(reply) {
+                return 0
+            }
+            report_dispatch_failure("dpms", reply)
+            return 1
+        }
+    }
+    if on {
+        let rc = run_cmd("wlopm", move ["--on", "*"])
+        if rc != 0 {
+            std.sys.Stdio.eprintln("gwmctl: Hyprland IPC unavailable and wlopm --on failed")
+            return 1
+        }
+    } else {
+        let rc = run_cmd("wlopm", move ["--off", "*"])
+        if rc != 0 {
+            std.sys.Stdio.eprintln("gwmctl: Hyprland IPC unavailable and wlopm --off failed")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn wall_timestamp() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    let base = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+    let nanos = std.time.format_civil(dt, "%N")
+    let ms = if nanos.len() >= 3 { nanos[0..3].clone() } else { "000" }
+    "$base-$ms"
+}
+
+priv fn cmd_screenshot(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.trim().is_empty() {
+        std.sys.Stdio.eprintln("gwmctl: HOME is not set")
+        return 1
+    }
+    let dir = "$home/Pictures/Screenshots"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwmctl: failed to create $dir")
+            return 1
+        }
+    }
+    let ts = wall_timestamp()
+    let out_file = "$dir/gwm-$ts.png"
+
+    if mode == "region" {
+        let (s_code, s_stdout, s_stderr) = run_capture("slurp", [])
+        let s_err = s_stderr.trim()
+        if s_code != 0 {
+            if s_code == 1 && s_err.is_empty() {
+                return 0
+            }
+            if !s_err.is_empty() {
+                std.sys.Stdio.eprintln("gwmctl: slurp: $s_err")
+            } else {
+                std.sys.Stdio.eprintln("gwmctl: slurp failed (exit ${s_code})")
+            }
+            return 1
+        }
+        let geom = s_stdout.trim().clone()
+        if geom.is_empty() {
+            return 0
+        }
+        let (g_code, _, g_stderr) = run_capture("grim", move ["-g", geom.clone(), out_file.clone()])
+        if g_code != 0 {
+            let g_err = g_stderr.trim()
+            if !g_err.is_empty() {
+                std.sys.Stdio.eprintln("gwmctl: grim: $g_err")
+            } else {
+                std.sys.Stdio.eprintln("gwmctl: grim failed (exit ${g_code})")
+            }
+            return 1
+        }
+    } else {
+        let (g_code, _, g_stderr) = run_capture("grim", move [out_file.clone()])
+        if g_code != 0 {
+            let g_err = g_stderr.trim()
+            if !g_err.is_empty() {
+                std.sys.Stdio.eprintln("gwmctl: grim: $g_err")
+            } else {
+                std.sys.Stdio.eprintln("gwmctl: grim failed (exit ${g_code})")
+            }
+            return 1
+        }
+    }
+
+    // Copy PNG to Wayland clipboard via sh redirection from saved file.
+    let (c_code, _, c_stderr) = run_capture("sh", move ["-c", "wl-copy --type image/png < \"$1\"", "--", out_file.clone()])
+    if c_code != 0 {
+        let c_err = c_stderr.trim()
+        if !c_err.is_empty() {
+            std.sys.Stdio.eprintln("gwmctl: warning: wl-copy failed: $c_err")
+        } else {
+            std.sys.Stdio.eprintln("gwmctl: warning: wl-copy failed (exit ${c_code})")
+        }
+    }
+    let _ = run_cmd("notify-send", move ["-a", "gwm", "Screenshot saved", out_file.clone()])
+    print_line(out_file)
+    0
+}
+
+priv fn check_bin(name: str) -> bool needs { std.sys.Process } {
+    run_cmd("sh", move ["-c", "command -v \"$1\" >/dev/null 2>&1", "--", name.clone()]) == 0
+}
+
+priv fn cmd_osd(kind: str, value: i64, muted: bool, label: str) -> u8 needs { std.sys.Process } {
+    let k = if kind.is_empty() { "volume" } else { kind }
+    let value_text = std.text.show(value)
+    let muted_text = if muted { "true" } else { "false" }
+    let rc = run_cmd("qs", move ["-c", "gwm", "ipc", "call", "shell", "triggerOsd", k.clone(), value_text, muted_text, label.clone()])
+    exit_status_to_u8(rc)
+}
+
+priv fn cmd_perf_set(profile: str) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let target = profile.trim()
+    if target != "desktop" && target != "game" && target != "toggle" {
+        std.sys.Stdio.eprintln("gwmctl: perf profile must be desktop, game, or toggle")
+        return 2
+    }
+    let gwmd_sock = gwm_core.gwmd_socket_path()
+    if !gwmd_sock.is_empty() {
+        let status_resp = match unix_roundtrip(gwmd_sock, "{\"op\":\"status\"}") {
+            .Some(r) => r
+            .None => ""
+        }
+        if !status_resp.is_empty() {
+            let resolved = if target == "toggle" {
+                let cur = std.json.Cursor.new(std.bytes.of_str(status_resp))
+                let current = json_opt_str(cur, "perf_profile") ?? "desktop"
+                if current.trim() == "game" { "desktop" } else { "game" }
+            } else {
+                target.clone()
+            }
+            let req = std.json.encode(gwm_core.PerfRequest { op: "perf_set", profile: resolved.clone() })
+            if unix_roundtrip(gwmd_sock, req) is .Some(resp) {
+                print_line(resp)
+                return 0
+            }
+        }
+    }
+    let op = if target == "toggle" { "toggle" } else { "set" }
+    let req = std.json.encode(gwm_core.PerfRequest { op: op, profile: target.clone() })
+    if unix_roundtrip(gwm_core.perf_socket_path(), req) is .Some(resp) {
+        print_line(resp)
+        return 0
+    }
+    std.sys.Stdio.eprintln("gwmctl: gwmd and gwm-perfd offline")
+    1
+}
+
+priv fn cmd_doctor(strict: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let failures: u64 = 0
+
+    let hypr_path_res = try gwm_core.discover_hypr_socket_path()
+    let hypr_ok = match hypr_path_res {
+        .Ok(p) => (try { let _ = gwm_core.hypr_request(p, "j/version")?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false })
+        .Err(_) => false
+    }
+    print_line(if hypr_ok { "[OK]   Hyprland IPC" } else { "[WARN] Hyprland IPC (not inside active session)" })
+
+    let gwmd_ok = unix_roundtrip(gwm_core.gwmd_socket_path(), "{\"op\":\"status\"}").is_some()
+    print_line(if gwmd_ok { "[OK]   gwmd socket" } else { "[WARN] gwmd socket offline" })
+
+    let perf_ok = unix_roundtrip(gwm_core.perf_socket_path(), "{\"op\":\"ping\",\"profile\":\"\"}").is_some()
+    print_line(if perf_ok { "[OK]   gwm-perfd socket" } else { "[WARN] gwm-perfd socket offline" })
+
+    let ntsync_ok = std.sys.Fs.exists("/dev/ntsync") catch { std.sys.IoError { .. } => false }
+    print_line(if ntsync_ok { "[OK]   /dev/ntsync" } else { "[WARN] /dev/ntsync missing (load ntsync module)" })
+
+    let pstate = read_text_opt("/sys/devices/system/cpu/amd_pstate/status") ?? ""
+    let pstate_trim = pstate.trim()
+    print_line(if pstate_trim == "active" { "[OK]   amd_pstate=active" } else { "[WARN] amd_pstate='$pstate_trim'" })
+
+    let bins = ["Hyprland", "hyprctl", "quickshell", "uwsm", "wlopm", "hyprlock", "hypridle", "wpctl", "pw-cli", "pw-metadata", "playerctl", "notify-send", "grim", "slurp", "wl-copy", "cliphist", "ghostty"]
+    for i in 0..bins.len() {
+        let b = bins[i]
+        let ok = check_bin(b)
+        if !ok {
+            failures += 1
+        }
+        print_line(if ok { "[OK]   bin: $b" } else { "[MISS] bin: $b" })
+    }
+
+    if strict && (failures > 0 || !hypr_ok || !gwmd_ok || !perf_ok || !ntsync_ok || pstate_trim != "active") {
+        return 1
+    }
+    0
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio
+} {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: gwmctl <status|snap|monitor-move|audio|perf|dpms|screenshot|osd|doctor> [...]")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "status" {
+        if unix_roundtrip(gwm_core.gwmd_socket_path(), "{\"op\":\"status\"}") is .Some(resp) {
+            print_line(resp)
+            return 0
+        }
+        std.sys.Stdio.eprintln("gwmctl: gwmd offline")
+        return 1
+    }
+    if cmd == "snap" && args.len() >= 2 {
+        let addr = if args.len() >= 3 { args[2] } else { "" }
+        return cmd_snap(args[1], addr)
+    }
+    if cmd == "monitor-move" && args.len() >= 2 {
+        let monitor = args[1].clone()
+        let follow = false
+        let address_arg = ""
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--follow" {
+                follow = true
+            } else if address_arg.is_empty() {
+                address_arg = a.clone()
+            }
+            i += 1
+        }
+        return cmd_monitor_move(monitor, follow, address_arg)
+    }
+    if cmd == "audio" && args.len() >= 2 {
+        if args[1] == "profile" && args.len() >= 3 {
+            let p = args[2]
+            if unix_roundtrip(gwm_core.gwmd_socket_path(), "{\"op\":\"audio_profile\",\"profile\":\"$p\"}") is .Some(resp) {
+                print_line(resp)
+                return 0
+            }
+            std.sys.Stdio.eprintln("gwmctl: gwmd offline")
+            return 1
+        }
+        if args[1] == "status" {
+            if unix_roundtrip(gwm_core.gwmd_socket_path(), "{\"op\":\"status\"}") is .Some(resp) {
+                print_line(resp)
+                return 0
+            }
+            return 1
+        }
+    }
+    if cmd == "perf" && args.len() >= 2 {
+        if args[1] == "set" && args.len() >= 3 {
+            return cmd_perf_set(args[2])
+        }
+        if args[1] == "status" {
+            let req = std.json.encode(gwm_core.PerfRequest { op: "status", profile: "" })
+            if unix_roundtrip(gwm_core.perf_socket_path(), req) is .Some(resp) {
+                print_line(resp)
+                return 0
+            }
+            std.sys.Stdio.eprintln("gwmctl: gwm-perfd offline")
+            return 1
+        }
+    }
+    if cmd == "dpms" && args.len() >= 2 {
+        return cmd_dpms(args[1])
+    }
+    if cmd == "screenshot" {
+        let mode = if args.len() >= 2 { args[1] } else { "output" }
+        return cmd_screenshot(mode)
+    }
+    if cmd == "osd" {
+        let kind = ""
+        let value: i64 = -1
+        let muted = false
+        let label = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--value" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("gwmctl: --value requires an integer")
+                    return 2
+                }
+                let raw = args[i + 1].clone()
+                let parsed = std.num.parse_i64(raw) catch {
+                    Malformed { .. } => {
+                        std.sys.Stdio.eprintln("gwmctl: invalid --value '$raw'")
+                        return 2
+                    }
+                    std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("gwmctl: invalid --value '$raw'")
+                        return 2
+                    }
+                }
+                value = parsed
+                i += 2
+                continue
+            }
+            if a == "--muted" {
+                muted = true
+                i += 1
+                continue
+            }
+            if kind.is_empty() {
+                kind = a.clone()
+            } else if label.is_empty() {
+                label = a.clone()
+            }
+            i += 1
+        }
+        if kind.is_empty() {
+            kind = "volume"
+        }
+        return cmd_osd(kind, value, muted, label)
+    }
+    if cmd == "doctor" {
+        let strict = args.len() >= 2 && args[1] == "--strict"
+        return cmd_doctor(strict)
+    }
+
+    std.sys.Stdio.eprintln("usage: gwmctl <status|snap|monitor-move|audio|perf|dpms|screenshot|osd|doctor> [...]")
+    2
+}

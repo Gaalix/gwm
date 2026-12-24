@@ -1,0 +1,1533 @@
+namespace gwmd
+
+const GAME_SINK_NAME: str = "effect_input.mmx330_game"
+const FALLBACK_SINK_NAME: str = "effect_input.mmx330_music"
+const GAME_QUANTUM: str = "128"
+const IDLE_QUANTUM: str = "0"
+const IDLE_GRACE_NS: u64 = 4_000_000_000
+const POLL_RECONCILE_CONNECTED_NS: u64 = 5_000_000_000
+const POLL_RECONCILE_DISCONNECTED_NS: u64 = 1_000_000_000
+const POLL_GAME_NS: u64 = 2_000_000_000
+const GRACE_POLL_NS: u64 = 250_000_000
+const RECONCILE_DEBOUNCE_NS: u64 = 150_000_000
+const MEMORY_CAPTURE_DEBOUNCE_NS: u64 = 250_000_000
+const MEMORY_FLUSH_DEBOUNCE_NS: u64 = 750_000_000
+const CLIENT_DEADLINE_NS: u64 = 2_000_000_000
+const CLIENT_POLL_SLICE_NS: u64 = 100_000_000
+const CLIENT_TOKEN_BASE: u64 = 100
+const MAX_GWMD_CLIENTS: u64 = 64
+const MAX_SOCKET2_LINE_BYTES: u64 = 65536
+const HYPR_RECONNECT_MIN_NS: u64 = 1_000_000_000
+const HYPR_RECONNECT_MAX_NS: u64 = 30_000_000_000
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn make_dir_all_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn set_nonblocking_best_effort(fd: std.os.Fd, on: bool) -> bool needs { std.sys.Net } {
+    std.sys.Net.set_nonblocking(fd, on) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn write_atomic_best_effort(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_signals_best_effort(move w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_poller_best_effort(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn register_fd_best_effort(mut p: std.sys.Poller, fd: std.os.BorrowedFd, token: std.sys.Token) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.register_fd(mut p, fd, token, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn deregister_fd_best_effort(mut p: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut p, fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let field = c.field(key) catch { std.json.Bad { .. } => return .None }
+    let value = field.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(value)
+}
+
+priv fn json_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    let field = c.field(key) catch { std.json.Bad { .. } => return fallback }
+    field.as_i64() catch { std.json.Bad { .. } => return fallback }
+}
+
+priv fn json_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let field = c.field(key) catch { std.json.Bad { .. } => return fallback }
+    field.as_bool() catch { std.json.Bad { .. } => return fallback }
+}
+
+priv fn json_pair_i64(c: std.json.Cursor, key: str, d0: i64, d1: i64) -> (i64, i64) {
+    let field = c.field(key) catch { std.json.Bad { .. } => return (d0, d1) }
+    let a = (try { field.index(0)?.as_i64()? } catch { std.json.Bad { .. } => d0 })
+    let b = (try { field.index(1)?.as_i64()? } catch { std.json.Bad { .. } => d1 })
+    (a, b)
+}
+
+priv fn bytes_has_byte(bytes: [u8], needle: u8) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+struct RuntimeState {
+    pub prev_sink: str = ""
+}
+
+struct MonitorInfo {
+    pub id: i64
+    pub name: str
+    pub area: gwm_core.MonitorArea
+}
+
+struct ClientConn {
+    pub fd_raw: i32
+    pub buf: std.bytes.Bytes
+    pub deadline_ns: u64
+}
+
+struct DaemonState {
+    pub game_mode: bool
+    pub active_games: u64
+    pub game_idle_since_ns: u64
+    pub prev_sink: str
+    pub audio_profile: str
+    pub perf_profile: str
+    pub dp1_fullscreen: bool
+    pub memory: gwm_core.MemoryStore
+    pub memory_path: str
+    pub runtime_state_path: str
+    pub dispatch_mode: gwm_core.DispatchMode
+    pub monitors: Vec<MonitorInfo>
+    pub dp1_monitor_id: i64
+    pub memory_dirty: bool
+    pub memory_capture_due_ns: u64
+    pub memory_flush_due_ns: u64
+    pub reconcile_due_ns: u64
+    pub periodic_reconcile_ns: u64
+}
+
+@derive(std.Json)
+struct GwmdReq {
+    pub op: str
+    pub profile: str = ""
+    pub kind: str = ""
+    pub value: i64 = 0
+    pub muted: bool = false
+    pub label: str = ""
+    pub pid: u64 = 0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gwm_native.SchedFfi } {
+        run()
+    }
+}
+
+priv fn run_cmd_capture(prog: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = 2_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if !(out.status is .Code { code: 0 }) {
+        return ""
+    }
+    out.stdout
+}
+
+priv fn run_cmd_ok(prog: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = 2_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+priv fn run_cmd_quiet(prog: str, move args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = 2_000_000_000
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+/// Resolves a PipeWire node numeric ID from `pw-dump` JSON, falling back to `pw-cli ls Node`.
+priv fn find_pw_node_id(node_name: str) -> str needs { std.sys.Process } {
+    let dump = run_cmd_capture("pw-dump", [])
+    if !dump.is_empty() {
+        let cur = std.json.Cursor.new(std.bytes.of_str(dump))
+        while true {
+            let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(item) = next else { break }
+            let kind = json_opt_str(item, "type") ?? ""
+            if !kind.starts_with("PipeWire:Interface:Node") {
+                continue
+            }
+            let info = item.field("info") catch { std.json.Bad { .. } => continue }
+            let props = info.field("props") catch { std.json.Bad { .. } => continue }
+            let name = json_opt_str(props, "node.name") ?? ""
+            if name != node_name {
+                continue
+            }
+            let id_field = item.field("id") catch { std.json.Bad { .. } => continue }
+            let id = id_field.as_u64() catch { std.json.Bad { .. } => continue }
+            return "$id"
+        }
+    }
+
+    let out = run_cmd_capture("pw-cli", ["ls", "Node"])
+    if out.is_empty() {
+        return ""
+    }
+    let lines = out.lines()
+    let current_id = ""
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("id ") {
+            current_id = ""
+            let rest = t[3..t.len()].trim()
+            let parts = rest.split(",")
+            if parts.len() > 0 {
+                let id_tok = parts[0].trim()
+                let parsed = std.num.parse_u64(id_tok) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if parsed > 0 {
+                    current_id = id_tok.clone()
+                }
+            }
+        } else if !current_id.is_empty() && t.contains("node.name = \"") {
+            let quote_parts = t.split("\"")
+            if quote_parts.len() >= 2 && quote_parts[1].trim() == node_name {
+                return current_id
+            }
+        }
+    }
+    ""
+}
+
+priv fn current_default_sink_name() -> str needs { std.sys.Process } {
+    let out = run_cmd_capture("wpctl", ["inspect", "@DEFAULT_AUDIO_SINK@"])
+    let lines = out.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.contains("node.name = \"") {
+            let parts = t.split("\"")
+            if parts.len() >= 2 {
+                return parts[1].clone()
+            }
+        }
+    }
+    FALLBACK_SINK_NAME
+}
+
+priv fn set_default_sink_by_name(node_name: str) -> bool needs { std.sys.Process } {
+    let id = find_pw_node_id(node_name)
+    if id.is_empty() {
+        return false
+    }
+    run_cmd_ok("wpctl", ["set-default", id])
+}
+
+priv fn set_pw_quantum(quantum: str) needs { std.sys.Process } {
+    run_cmd_quiet("pw-metadata", move ["-n", "settings", "0", "clock.force-quantum", quantum.clone()])
+}
+
+priv fn perf_socket_roundtrip(req: gwm_core.PerfRequest) -> Option<gwm_core.PerfStatus> needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(gwm_core.perf_socket_path()) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let msg = std.json.encode(req)
+    msg.push("\n")
+    let payload = std.bytes.Bytes.with_capacity(msg.len())
+    payload.push_str(msg)
+    let sent: u64 = 0
+    while sent < payload.len() {
+        let n = std.sys.Net.send_from(fd, payload, sent) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            return .None
+        }
+        sent += n
+    }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    while buf.len() < gwm_core.MAX_PERFD_LINE_BYTES {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => break }
+        if n == 0 {
+            break
+        }
+        if bytes_has_byte(buf.view_of(), 10) {
+            break
+        }
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let status = std.json.decode<gwm_core.PerfStatus>(trimmed) catch { std.json.Bad { .. } => return .None }
+    .Some(status)
+}
+
+priv fn query_perf_status() -> Option<gwm_core.PerfStatus> needs { std.sys.Unix, std.sys.Net } {
+    perf_socket_roundtrip(gwm_core.PerfRequest { op: "status", profile: "" })
+}
+
+priv fn apply_perf_profile(profile: str) -> Option<gwm_core.PerfStatus> needs { std.sys.Unix, std.sys.Net } {
+    let status_opt = perf_socket_roundtrip(gwm_core.PerfRequest { op: "set", profile: profile.clone() })
+    if status_opt is .Some(status) {
+        if !status.ok {
+            return .None
+        }
+        let expected = gwm_core.ascii_lower(profile.trim())
+        let returned = gwm_core.ascii_lower(status.profile.trim())
+        if (expected == "game" || expected == "desktop") && returned != expected {
+            return .None
+        }
+        return .Some(status)
+    }
+    .None
+}
+
+priv fn profile_to_sink_name(profile: str) -> str {
+    let p = gwm_core.ascii_lower(profile.trim())
+    if p == "cinema" { return "effect_input.mmx330_cinema" }
+    if p == "game" { return GAME_SINK_NAME }
+    FALLBACK_SINK_NAME
+}
+
+priv fn sink_name_to_profile(name: str) -> str {
+    if name == "effect_input.mmx330_cinema" { return "cinema" }
+    if name == GAME_SINK_NAME { return "game" }
+    "music"
+}
+
+priv fn load_runtime_prev_sink(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return FALLBACK_SINK_NAME
+        std.Malformed { .. } => return FALLBACK_SINK_NAME
+    }
+    let state = std.json.decode<RuntimeState>(raw) catch { std.json.Bad { .. } => return FALLBACK_SINK_NAME }
+    let sink = state.prev_sink.trim()
+    if sink.is_empty() || sink == GAME_SINK_NAME {
+        return FALLBACK_SINK_NAME
+    }
+    sink.clone()
+}
+
+priv fn save_runtime_prev_sink(path: str, prev_sink: str) -> bool needs { std.sys.Fs } {
+    let state = RuntimeState { prev_sink: prev_sink.clone() }
+    let raw = std.json.encode(state)
+    write_atomic_best_effort(path, std.bytes.of_str(raw))
+}
+
+priv fn proc_stat_state_starttime(pid: u64) -> Option<(u8, u64)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let last_paren: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == 41 {
+            last_paren = .Some(i)
+        }
+    }
+    let .Some(lp) = last_paren else { return .None }
+    if lp + 1 >= raw.len() {
+        return .None
+    }
+    let rest = raw[(lp + 1)..raw.len()].trim()
+    let toks = rest.split(" ")
+    if toks.len() <= 19 {
+        return .None
+    }
+    let state_tok = toks[0].trim()
+    if state_tok.is_empty() {
+        return .None
+    }
+    let state = state_tok.byte(0)
+    let started = std.num.parse_u64(toks[19].trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some((state, started))
+}
+
+priv fn environ_has_marker(pid: u64, marker: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return false }
+    let n = raw.len()
+    let marker_len = marker.len()
+    let start: u64 = 0
+    for i in 0..=n {
+        if i == n || raw[i] == 0 {
+            let len = i - start
+            if len == marker_len {
+                let matches = for j in 0..marker_len {
+                    if raw[start + j] != marker.byte(j) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matches {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn game_begin_pid_valid(pid: u64) -> bool needs { std.sys.Fs } {
+    if pid == 0 {
+        return false
+    }
+    let stat_opt = proc_stat_state_starttime(pid)
+    let .Some(stat) = stat_opt else { return false }
+    let state = stat.0
+    if state == 90 || state == 88 {
+        return false
+    }
+    environ_has_marker(pid, "GWM_GAME_MODE=1")
+}
+
+priv fn pid_registration_file_valid(path: str, pid: u64) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let lines = raw.lines()
+    if lines.len() < 2 {
+        return false
+    }
+    let first = std.num.parse_u64(lines[0].trim()) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    if first != pid {
+        return false
+    }
+    let stat_opt = proc_stat_state_starttime(pid)
+    let .Some(stat) = stat_opt else { return false }
+    let state = stat.0
+    let proc_start = stat.1
+    if state == 90 || state == 88 {
+        return false
+    }
+    if lines.len() >= 3 {
+        let expected = std.num.parse_u64(lines[1].trim()) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        if expected == 0 {
+            return false
+        }
+        return expected == proc_start
+    }
+    let second = lines[1].trim()
+    let maybe_start = std.num.parse_u64(second) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if maybe_start > 0 {
+        return maybe_start == proc_start
+    }
+    environ_has_marker(pid, "GWM_GAME_MODE=1")
+}
+
+priv fn contains_pid(pids: Vec<u64>, pid: u64) -> bool {
+    for i in 0..pids.len() {
+        if pids[i] == pid {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects live game PIDs from `$XDG_RUNTIME_DIR/gwm-games/*.pid`, pruning stale/malformed files.
+priv fn live_registered_game_pids() -> Vec<u64> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<u64> = []
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if rt.is_empty() {
+        return out
+    }
+    let dir = "$rt/gwm-games"
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".pid") {
+            continue
+        }
+        let stem = name[0..(name.len() - 4)]
+        let pid = std.num.parse_u64(stem) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        let path = "$dir/$name"
+        if pid == 0 || !pid_registration_file_valid(path, pid) {
+            let _ = remove_best_effort(path)
+            continue
+        }
+        if !contains_pid(out, pid) {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+priv fn hypr_request_live(payload: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let sock = gwm_core.discover_hypr_socket_path() catch { NotFound { .. } => return .None }
+    let raw = gwm_core.hypr_request(sock, payload) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(raw)
+}
+
+priv fn refresh_hypr_context(mut st: DaemonState) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let status_raw = hypr_request_live("j/status") ?? ""
+    let version_raw = hypr_request_live("j/version") ?? ""
+    if !status_raw.is_empty() || !version_raw.is_empty() {
+        st.dispatch_mode = gwm_core.detect_dispatch_mode_status(status_raw, version_raw)
+    }
+}
+
+priv fn fetch_monitors() -> Option<Vec<MonitorInfo>> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let raw = match hypr_request_live("j/monitors") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let mons: Vec<MonitorInfo> = []
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let id = json_i64_or(item, "id", -1)
+        let name = json_opt_str(item, "name") ?? ""
+        if id < 0 || name.is_empty() {
+            continue
+        }
+        let x = json_i64_or(item, "x", 0)
+        let y = json_i64_or(item, "y", 0)
+        let w = json_i64_or(item, "width", 0)
+        let h = json_i64_or(item, "height", 0)
+        let rl: i64 = 0
+        let rt: i64 = 0
+        let rr: i64 = 0
+        let rb: i64 = 0
+        let res_opt: Option<std.json.Cursor> = try { .Some(item.field("reserved")?) } catch { std.json.Bad { .. } => .None }
+        if res_opt is .Some(res) {
+            rl = (try { res.index(0)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rt = (try { res.index(1)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rr = (try { res.index(2)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+            rb = (try { res.index(3)?.as_i64()? } catch { std.json.Bad { .. } => 0 })
+        }
+        mons.push(MonitorInfo {
+            id: id,
+            name: name,
+            area: gwm_core.MonitorArea { x: x, y: y, w: w, h: h, res_l: rl, res_t: rt, res_r: rr, res_b: rb },
+        })
+    }
+    .Some(move mons)
+}
+
+priv fn refresh_monitors(mut st: DaemonState) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let mons_opt = fetch_monitors()
+    if mons_opt is .Some(mons) {
+        st.monitors = move mons
+        let dp1_id: i64 = -1
+        for i in 0..st.monitors.len() {
+            if st.monitors[i].name == "DP-1" {
+                dp1_id = st.monitors[i].id
+                break
+            }
+        }
+        st.dp1_monitor_id = dp1_id
+    }
+}
+
+priv fn monitor_by_name(st: DaemonState, name: str) -> Option<(i64, gwm_core.MonitorArea)> {
+    let want = name.trim()
+    for i in 0..st.monitors.len() {
+        if st.monitors[i].name == want {
+            return .Some((st.monitors[i].id, st.monitors[i].area))
+        }
+    }
+    .None
+}
+
+priv fn monitor_info_by_id(st: DaemonState, id: i64) -> Option<(str, gwm_core.MonitorArea)> {
+    for i in 0..st.monitors.len() {
+        if st.monitors[i].id == id {
+            return .Some((st.monitors[i].name.clone(), st.monitors[i].area))
+        }
+    }
+    .None
+}
+
+priv fn parse_clients(raw: str) -> Vec<gwm_core.HyprClientInfo> {
+    let out: Vec<gwm_core.HyprClientInfo> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let address = json_opt_str(item, "address") ?? ""
+        let class_name = json_opt_str(item, "class") ?? ""
+        let title = json_opt_str(item, "title") ?? ""
+        let monitor_id = json_i64_or(item, "monitor", -1)
+        let (x, y) = json_pair_i64(item, "at", 0, 0)
+        let (w, h) = json_pair_i64(item, "size", 0, 0)
+        let floating = json_bool_or(item, "floating", false)
+        let fullscreen_mode = json_i64_or(item, "fullscreen", 0)
+        let pid = json_i64_or(item, "pid", 0)
+        let focus_history_id = json_i64_or(item, "focusHistoryID", 0)
+        let workspace_id: i64 = 0
+        let ws_opt: Option<std.json.Cursor> = try { .Some(item.field("workspace")?) } catch { std.json.Bad { .. } => .None }
+        if ws_opt is .Some(ws) {
+            workspace_id = json_i64_or(ws, "id", 0)
+        }
+        out.push(gwm_core.HyprClientInfo {
+            address: address,
+            class_name: class_name,
+            title: title,
+            monitor_id: monitor_id,
+            workspace_id: workspace_id,
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            floating: floating,
+            fullscreen_mode: fullscreen_mode,
+            pid: pid,
+            focus_history_id: focus_history_id,
+        })
+    }
+    out
+}
+
+priv fn fetch_clients() -> Option<Vec<gwm_core.HyprClientInfo>> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let raw = match hypr_request_live("j/clients") {
+        .Some(s) => s
+        .None => return .None
+    }
+    .Some(parse_clients(raw))
+}
+
+priv fn client_is_game(c: gwm_core.HyprClientInfo) -> bool needs { std.sys.Fs } {
+    if gwm_core.is_game_app(c.class_name, [], []) {
+        return true
+    }
+    let pid = c.pid
+    if pid > 0 && !gwm_core.is_excluded_non_game(c.class_name) {
+        let env_bytes = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => return false }
+        if gwm_core.has_game_environ(env_bytes.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_active_games(mut pids: Vec<u64>, clients: Vec<gwm_core.HyprClientInfo>) -> u64 needs { std.sys.Fs } {
+    let extra: u64 = 0
+    for i in 0..clients.len() {
+        if client_is_game(clients[i]) {
+            let pid = clients[i].pid
+            if pid > 0 {
+                let pu = pid.to_u64()
+                if !contains_pid(pids, pu) {
+                    pids.push(pu)
+                }
+            } else {
+                extra += 1
+            }
+        }
+    }
+    pids.len() + extra
+}
+
+priv fn mark_memory_dirty(mut st: DaemonState, now: u64) {
+    st.memory_dirty = true
+    st.memory_flush_due_ns = now + MEMORY_FLUSH_DEBOUNCE_NS
+}
+
+priv fn load_window_memory(path: str) -> gwm_core.MemoryStore needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return gwm_core.new_memory_store()
+        std.Malformed { .. } => return gwm_core.new_memory_store()
+    }
+    gwm_core.decode_memory_store(raw) catch {
+        std.json.Bad { .. } => gwm_core.new_memory_store()
+    }
+}
+
+priv fn write_memory_store(st: DaemonState) -> bool needs { std.sys.Fs } {
+    let encoded = gwm_core.encode_memory_store(st.memory)
+    write_atomic_best_effort(st.memory_path, std.bytes.of_str(encoded))
+}
+
+priv fn flush_window_memory(mut st: DaemonState) needs { std.sys.Fs } {
+    if !st.memory_dirty {
+        return
+    }
+    if write_memory_store(st) {
+        st.memory_dirty = false
+        st.memory_flush_due_ns = 0
+    }
+}
+
+priv fn capture_window_memory(mut st: DaemonState) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    let clients_opt = fetch_clients()
+    let .Some(clients) = clients_opt else { return }
+    let now = std.sys.Clock.now()
+    let changed = false
+    for i in 0..clients.len() {
+        let fs = clients[i].fullscreen_mode
+        if fs >= 2 {
+            continue
+        }
+        let floating = clients[i].floating
+        if !floating && fs != 1 {
+            continue
+        }
+        let cls = clients[i].class_name.trim().clone()
+        if cls.is_empty() {
+            continue
+        }
+        let w = clients[i].w
+        let h = clients[i].h
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let mon_opt = monitor_info_by_id(st, clients[i].monitor_id)
+        if mon_opt is .None {
+            continue
+        }
+        let mon = match mon_opt { .Some(m) => m, .None => continue }
+        let mon_name = mon.0
+        let area = mon.1
+        let rect = gwm_core.Rect { x: clients[i].x, y: clients[i].y, w: w, h: h }
+        let norm = gwm_core.normalize_rect(rect, area)
+        let mode = if fs == 1 { "maximized" } else { "floating" }
+        let same = false
+        if gwm_core.lookup_memory(st.memory, cls) is .Some(e) {
+            if e.monitor == mon_name && e.mode == mode && e.floating == norm {
+                same = true
+            }
+        }
+        if !same {
+            gwm_core.upsert_memory(mut st.memory, move gwm_core.MemoryEntry {
+                app_id: cls.clone(),
+                monitor: mon_name.clone(),
+                mode: mode,
+                floating: norm,
+            })
+            changed = true
+        }
+    }
+    if changed {
+        mark_memory_dirty(mut st, now)
+    }
+}
+
+priv fn restore_window_memory(mut st: DaemonState, addr: str, cls: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net
+} {
+    let entry_opt = gwm_core.lookup_memory(st.memory, cls)
+    let .Some(entry) = entry_opt else { return }
+    if !gwm_core.is_persistable_mode(entry.mode) {
+        return
+    }
+    let mon_opt = monitor_by_name(st, entry.monitor)
+    let .Some(mon) = mon_opt else { return }
+    let mon_id = mon.0
+    let area = mon.1
+    let existing: Vec<gwm_core.Rect> = []
+    let clients_opt = fetch_clients()
+    if clients_opt is .Some(clients) {
+        for i in 0..clients.len() {
+            if clients[i].monitor_id != mon_id {
+                continue
+            }
+            if !clients[i].floating || clients[i].fullscreen_mode >= 2 {
+                continue
+            }
+            if gwm_core.normalize_address(clients[i].address) == gwm_core.normalize_address(addr) {
+                continue
+            }
+            if clients[i].w <= 0 || clients[i].h <= 0 {
+                continue
+            }
+            existing.push(gwm_core.Rect { x: clients[i].x, y: clients[i].y, w: clients[i].w, h: clients[i].h })
+        }
+    }
+    let base = gwm_core.denormalize_rect(entry.floating, area)
+    let rect = gwm_core.cascade_rect(base, existing.view_of(), area)
+    let mode = st.dispatch_mode
+    if entry.mode == "floating" || entry.mode == "snapped" {
+        let _ = hypr_request_live(gwm_core.cmd_float_window_mode(addr, true, mode))
+    }
+    let _ = hypr_request_live(gwm_core.cmd_move_resize_floating_mode(addr, rect, mode))
+}
+
+priv fn enter_game_mode(mut st: DaemonState) needs {
+    std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Fs
+} {
+    if st.game_mode {
+        return
+    }
+    let cur = current_default_sink_name()
+    if !cur.is_empty() && cur != GAME_SINK_NAME {
+        st.prev_sink = cur
+        let _ = save_runtime_prev_sink(st.runtime_state_path, st.prev_sink)
+    }
+    let _ = set_default_sink_by_name(GAME_SINK_NAME)
+    set_pw_quantum(GAME_QUANTUM)
+    let perf_res = apply_perf_profile("game")
+    if perf_res is .Some(status) {
+        let p = gwm_core.ascii_lower(status.profile.trim())
+        if !p.is_empty() {
+            st.perf_profile = p
+        }
+    }
+    st.game_mode = true
+    st.audio_profile = "game"
+    st.game_idle_since_ns = 0
+}
+
+priv fn exit_game_mode(mut st: DaemonState) needs {
+    std.sys.Process, std.sys.Unix, std.sys.Net
+} {
+    if !st.game_mode {
+        return
+    }
+    let restore = if !st.prev_sink.is_empty() && st.prev_sink != GAME_SINK_NAME {
+        st.prev_sink.clone()
+    } else {
+        FALLBACK_SINK_NAME
+    }
+    let used = restore.clone()
+    if !set_default_sink_by_name(restore) {
+        used = FALLBACK_SINK_NAME
+        let _ = set_default_sink_by_name(FALLBACK_SINK_NAME)
+    }
+    set_pw_quantum(IDLE_QUANTUM)
+    let perf_res = apply_perf_profile("desktop")
+    if perf_res is .Some(status) {
+        let p = gwm_core.ascii_lower(status.profile.trim())
+        if !p.is_empty() {
+            st.perf_profile = p
+        }
+    }
+    st.game_mode = false
+    st.audio_profile = sink_name_to_profile(used)
+    st.game_idle_since_ns = 0
+}
+
+priv fn maintain_game_mode(mut st: DaemonState) needs {
+    std.sys.Process, std.sys.Unix, std.sys.Net
+} {
+    let cur = current_default_sink_name()
+    let sink_ok = cur == GAME_SINK_NAME
+    let perf_ok = false
+    if query_perf_status() is .Some(status) {
+        if status.ok {
+            let p = gwm_core.ascii_lower(status.profile.trim())
+            if p == "game" {
+                perf_ok = true
+                st.perf_profile = "game"
+            } else if !p.is_empty() {
+                st.perf_profile = p
+            }
+        }
+    }
+    if !sink_ok || !perf_ok {
+        if !sink_ok {
+            let _ = set_default_sink_by_name(GAME_SINK_NAME)
+        }
+        if !perf_ok {
+            let perf_res = apply_perf_profile("game")
+            if perf_res is .Some(status) {
+                let p = gwm_core.ascii_lower(status.profile.trim())
+                if !p.is_empty() {
+                    st.perf_profile = p
+                }
+            }
+        }
+        set_pw_quantum(GAME_QUANTUM)
+    }
+    st.audio_profile = "game"
+}
+
+priv fn reconcile_game_state(mut st: DaemonState) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    if st.monitors.is_empty() || st.dp1_monitor_id < 0 {
+        refresh_monitors(mut st)
+    }
+    let clients_opt = fetch_clients()
+    let clients = match clients_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let dp1_fs = false
+    if st.dp1_monitor_id >= 0 {
+        for i in 0..clients.len() {
+            if clients[i].monitor_id == st.dp1_monitor_id && clients[i].fullscreen_mode >= 2 {
+                dp1_fs = true
+                break
+            }
+        }
+    }
+    let pids = live_registered_game_pids()
+    let total = count_active_games(mut pids, clients)
+    st.active_games = total
+    st.dp1_fullscreen = dp1_fs
+    let now = std.sys.Clock.now()
+    if total > 0 {
+        st.game_idle_since_ns = 0
+        if !st.game_mode {
+            enter_game_mode(mut st)
+        } else {
+            maintain_game_mode(mut st)
+        }
+    } else if st.game_mode {
+        if st.game_idle_since_ns == 0 {
+            st.game_idle_since_ns = now
+        } else if now >= st.game_idle_since_ns && (now - st.game_idle_since_ns) >= IDLE_GRACE_NS {
+            exit_game_mode(mut st)
+        } else {
+            maintain_game_mode(mut st)
+        }
+    }
+}
+
+priv fn startup_recover(mut st: DaemonState) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net
+} {
+    let clients_opt = fetch_clients()
+    let clients = match clients_opt {
+        .Some(v) => v
+        .None => []
+    }
+    let pids = live_registered_game_pids()
+    let total = count_active_games(mut pids, clients)
+    if total > 0 {
+        return
+    }
+    let cur = current_default_sink_name()
+    let perf_game = false
+    let reported_profile = "desktop"
+    if query_perf_status() is .Some(status) {
+        if status.ok {
+            let p = gwm_core.ascii_lower(status.profile.trim())
+            if p == "game" {
+                perf_game = true
+            }
+            if !p.is_empty() {
+                reported_profile = p
+            }
+        }
+    }
+    if cur == GAME_SINK_NAME || perf_game {
+        let restore = if !st.prev_sink.is_empty() && st.prev_sink != GAME_SINK_NAME {
+            st.prev_sink.clone()
+        } else {
+            FALLBACK_SINK_NAME
+        }
+        let used = restore.clone()
+        if !set_default_sink_by_name(restore) {
+            used = FALLBACK_SINK_NAME
+            let _ = set_default_sink_by_name(FALLBACK_SINK_NAME)
+        }
+        set_pw_quantum(IDLE_QUANTUM)
+        let perf_res = apply_perf_profile("desktop")
+        if perf_res is .Some(status) {
+            let p = gwm_core.ascii_lower(status.profile.trim())
+            if !p.is_empty() {
+                st.perf_profile = p
+            }
+        }
+        st.audio_profile = sink_name_to_profile(used)
+        st.game_mode = false
+        st.game_idle_since_ns = 0
+    } else {
+        st.audio_profile = sink_name_to_profile(cur)
+        st.perf_profile = reported_profile
+    }
+}
+
+priv fn status_json(st: DaemonState) -> str {
+    let s = gwm_core.GwmdStatus {
+        connected: true,
+        audio_profile: st.audio_profile.clone(),
+        perf_profile: st.perf_profile.clone(),
+        game_mode_active: st.game_mode,
+        active_games: st.active_games,
+        dp1_fullscreen: st.dp1_fullscreen,
+        memory_entries: st.memory.entries.len(),
+    }
+    std.json.encode(s)
+}
+
+priv fn handle_gwmd_request(mut st: DaemonState, req: GwmdReq) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    if req.op == "game_begin" {
+        if game_begin_pid_valid(req.pid) {
+            if st.game_mode {
+                maintain_game_mode(mut st)
+            } else {
+                enter_game_mode(mut st)
+            }
+            if st.active_games == 0 {
+                st.active_games = 1
+            }
+            st.reconcile_due_ns = std.sys.Clock.now() + RECONCILE_DEBOUNCE_NS
+        }
+    } else if req.op == "audio_profile" && !req.profile.is_empty() {
+        let target_sink = profile_to_sink_name(req.profile)
+        if set_default_sink_by_name(target_sink) {
+            st.audio_profile = sink_name_to_profile(target_sink)
+            if target_sink != GAME_SINK_NAME {
+                st.prev_sink = target_sink
+                let _ = save_runtime_prev_sink(st.runtime_state_path, st.prev_sink)
+            }
+        }
+    } else if req.op == "perf_set" && !req.profile.is_empty() {
+        let perf_res = apply_perf_profile(req.profile)
+        if perf_res is .Some(status) {
+            let p = gwm_core.ascii_lower(status.profile.trim())
+            if !p.is_empty() {
+                st.perf_profile = p
+            }
+        }
+    }
+    status_json(st)
+}
+
+priv fn process_hypr_line(mut st: DaemonState, line: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    let ev = match gwm_core.parse_socket2_line(line) {
+        .Some(e) => e
+        .None => return
+    }
+    let name = ev.name
+    let now = std.sys.Clock.now()
+    if name == "openwindow" {
+        let parts = ev.data.split(",")
+        if parts.len() >= 3 {
+            let addr = parts[0].trim()
+            let cls = parts[2].trim()
+            if !addr.is_empty() && !cls.is_empty() {
+                restore_window_memory(mut st, addr, cls)
+            }
+        }
+        st.memory_capture_due_ns = now + MEMORY_CAPTURE_DEBOUNCE_NS
+        st.reconcile_due_ns = now + RECONCILE_DEBOUNCE_NS
+    } else if name == "closewindow" {
+        capture_window_memory(mut st)
+        st.memory_capture_due_ns = now + MEMORY_CAPTURE_DEBOUNCE_NS
+        st.reconcile_due_ns = now + RECONCILE_DEBOUNCE_NS
+    } else if name == "movewindow" || name == "movewindowv2" || name == "changefloatingmode" {
+        st.memory_capture_due_ns = now + MEMORY_CAPTURE_DEBOUNCE_NS
+    } else if name == "fullscreen" {
+        st.memory_capture_due_ns = now + MEMORY_CAPTURE_DEBOUNCE_NS
+        st.reconcile_due_ns = now + RECONCILE_DEBOUNCE_NS
+    } else if name == "monitoradded" || name == "monitorremoved" || name == "monitoraddedv2" {
+        refresh_monitors(mut st)
+        st.reconcile_due_ns = now + RECONCILE_DEBOUNCE_NS
+    }
+}
+
+priv fn close_client_fd(mut poller: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    let _ = deregister_fd_best_effort(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_raw_client_fd(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    close_client_fd(mut poller, move fd)
+}
+
+priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Net } {
+    match opt {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn connect_hypr_socket2(mut poller: std.sys.Poller, tok: std.sys.Token) -> Option<std.os.Fd> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll
+} {
+    let path = gwm_core.discover_hypr_socket2_path() catch { NotFound { .. } => return .None }
+    if path.is_empty() {
+        return .None
+    }
+    let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => return .None }
+    let _ = set_nonblocking_best_effort(fd, true)
+    if !register_fd_best_effort(mut poller, fd.borrow(), tok) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv fn find_free_client_slot(clients: Vec<Option<ClientConn>>) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].is_none() {
+            return .Some(i)
+        }
+    }
+    if clients.len() < MAX_GWMD_CLIENTS {
+        return .Some(clients.len())
+    }
+    .None
+}
+
+priv fn has_active_clients(clients: Vec<Option<ClientConn>>) -> bool {
+    for i in 0..clients.len() {
+        if clients[i].is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expire_clients(mut poller: std.sys.Poller, mut clients: Vec<Option<ClientConn>>, now: u64) needs {
+    std.sys.Poll, std.sys.Net
+} {
+    for i in 0..clients.len() {
+        let opt = std.mem.take(mut clients[i])
+        let .Some(conn) = opt else { continue }
+        if now >= conn.deadline_ns {
+            close_raw_client_fd(mut poller, conn.fd_raw)
+        } else {
+            clients[i] = .Some(move conn)
+        }
+    }
+}
+
+priv fn handle_client_event(mut poller: std.sys.Poller, mut clients: Vec<Option<ClientConn>>, idx: u64, mut st: DaemonState) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    if idx >= clients.len() {
+        return
+    }
+    let opt = std.mem.take(mut clients[idx])
+    let .Some(conn) = opt else { return }
+    let fd = std.os.from_raw(conn.fd_raw)
+
+    let close_conn = false
+    let have_line = false
+    while conn.buf.len() < gwm_core.MAX_GWMD_LINE_BYTES {
+        let n = std.sys.Net.recv_upto(fd, mut conn.buf, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { .. } => {
+                close_conn = true
+                break
+            }
+        }
+        if n == 0 {
+            close_conn = true
+            break
+        }
+        if bytes_has_byte(conn.buf.view_of(), 10) {
+            have_line = true
+            break
+        }
+    }
+    if !have_line && conn.buf.len() >= gwm_core.MAX_GWMD_LINE_BYTES {
+        close_conn = true
+    }
+    if !have_line && !close_conn && bytes_has_byte(conn.buf.view_of(), 10) {
+        have_line = true
+    }
+    if !close_conn && have_line {
+        let text_opt: Option<str> = try { .Some(conn.buf.to_str()?) } catch { std.Malformed { .. } => .None }
+        if text_opt is .Some(text) {
+            let line = text.trim()
+            let req = std.json.decode<GwmdReq>(line) catch { std.json.Bad { .. } => GwmdReq { op: "status" } }
+            let reply_body = handle_gwmd_request(mut st, req)
+            let reply = reply_body.clone()
+            reply.push("\n")
+            let reply_bytes = std.bytes.Bytes.with_capacity(reply.len())
+            reply_bytes.push_str(reply)
+            let sent: u64 = 0
+            while sent < reply_bytes.len() && !close_conn {
+                let n = std.sys.Net.send_from(fd, reply_bytes, sent) catch {
+                    std.sys.IoError { .. } => {
+                        close_conn = true
+                        0
+                    }
+                }
+                if n == 0 {
+                    close_conn = true
+                } else {
+                    sent += n
+                }
+            }
+        }
+        close_conn = true
+    }
+    if close_conn {
+        close_client_fd(mut poller, move fd)
+        return
+    }
+    if std.sys.Clock.now() >= conn.deadline_ns {
+        close_client_fd(mut poller, move fd)
+        return
+    }
+    conn.fd_raw = std.os.into_raw(move fd)
+    clients[idx] = .Some(move conn)
+}
+
+priv fn reconcile_interval_ns(st: DaemonState, hypr_connected: bool) -> u64 {
+    if st.game_mode && st.game_idle_since_ns != 0 && hypr_connected {
+        return GRACE_POLL_NS
+    }
+    if !hypr_connected {
+        return POLL_RECONCILE_DISCONNECTED_NS
+    }
+    if st.game_mode {
+        return POLL_GAME_NS
+    }
+    POLL_RECONCILE_CONNECTED_NS
+}
+
+priv fn remaining_ns(due: u64, now: u64) -> u64 {
+    if due <= now { 0 } else { due - now }
+}
+
+priv fn compute_poll_timeout_ns(
+    st: DaemonState,
+    hypr_connected: bool,
+    now: u64,
+    has_clients: bool,
+    hypr_reconnect_due_ns: u64,
+) -> u64 {
+    let timeout: u64 = if st.periodic_reconcile_ns > now { st.periodic_reconcile_ns - now } else { 1_000_000 }
+    if st.reconcile_due_ns != 0 {
+        let rem = remaining_ns(st.reconcile_due_ns, now)
+        if rem < timeout { timeout = rem }
+    }
+    if st.memory_capture_due_ns != 0 {
+        let rem = remaining_ns(st.memory_capture_due_ns, now)
+        if rem < timeout { timeout = rem }
+    }
+    if st.memory_dirty && st.memory_flush_due_ns != 0 {
+        let rem = remaining_ns(st.memory_flush_due_ns, now)
+        if rem < timeout { timeout = rem }
+    }
+    if !hypr_connected && hypr_reconnect_due_ns != 0 {
+        let rem = remaining_ns(hypr_reconnect_due_ns, now)
+        if rem < timeout { timeout = rem }
+    }
+    if has_clients && CLIENT_POLL_SLICE_NS < timeout {
+        timeout = CLIENT_POLL_SLICE_NS
+    }
+    if timeout == 0 {
+        timeout = 1_000_000
+    }
+    if timeout > 60_000_000_000 {
+        timeout = 60_000_000_000
+    }
+    timeout
+}
+
+priv fn reload_on_hup(mut st: DaemonState) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    st.memory = load_window_memory(st.memory_path)
+    st.memory_dirty = false
+    st.memory_flush_due_ns = 0
+    st.memory_capture_due_ns = 0
+    refresh_hypr_context(mut st)
+    refresh_monitors(mut st)
+    st.reconcile_due_ns = std.sys.Clock.now()
+}
+
+priv fn do_reconcile(mut st: DaemonState, hypr_connected: bool) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock
+} {
+    reconcile_game_state(mut st)
+    st.periodic_reconcile_ns = std.sys.Clock.now() + reconcile_interval_ns(st, hypr_connected)
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, gwm_native.SchedFfi
+} {
+    let sigs = std.sys.Signals.open([.Term, .Int, .Hup]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwmd: failed to open signal watcher")
+            return 1
+        }
+    }
+    defer { let _ = close_signals_best_effort(move sigs) }
+
+    let sock_path = gwm_core.gwmd_socket_path()
+    if sock_path.is_empty() {
+        std.sys.Stdio.eprintln("gwmd: XDG_RUNTIME_DIR is unset")
+        return 1
+    }
+    let sock_dir = std.path.parent(sock_path) catch { NotFound { .. } => "/tmp" }
+    let _ = make_dir_all_best_effort(sock_dir)
+
+    // Probe before unlinking stale socket.
+    let probe_res = try std.sys.Unix.connect(sock_path)
+    let live = match probe_res {
+        .Ok(probe) => {
+            std.sys.Net.close_quiet(move probe)
+            true
+        }
+        .Err(_) => false
+    }
+    if live {
+        std.sys.Stdio.eprintln("gwmd: already running on $sock_path")
+        return 1
+    }
+    let _ = remove_best_effort(sock_path)
+
+    let listener = std.sys.Unix.listen(sock_path, 32) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gwmd: failed to bind $sock_path")
+            return 1
+        }
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = remove_best_effort(sock_path)
+    }
+    let _ = set_nonblocking_best_effort(listener, true)
+    let _ = gwm_native.chmod_file(sock_path, 384) // 0600
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let state_home = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+    let mem_dir = "$state_home/gwm"
+    let _ = make_dir_all_best_effort(mem_dir)
+    let mem_path = "$mem_dir/window_memory.json"
+    let runtime_path = "$mem_dir/runtime_state.json"
+    let prev_sink = load_runtime_prev_sink(runtime_path)
+
+    let st = DaemonState {
+        game_mode: false,
+        active_games: 0,
+        game_idle_since_ns: 0,
+        prev_sink: prev_sink,
+        audio_profile: sink_name_to_profile(current_default_sink_name()),
+        perf_profile: "desktop",
+        dp1_fullscreen: false,
+        memory: load_window_memory(mem_path),
+        memory_path: mem_path,
+        runtime_state_path: runtime_path,
+        dispatch_mode: .Legacy,
+        monitors: [],
+        dp1_monitor_id: -1,
+        memory_dirty: false,
+        memory_capture_due_ns: 0,
+        memory_flush_due_ns: 0,
+        reconcile_due_ns: 0,
+        periodic_reconcile_ns: 0,
+    }
+
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 1 }
+    defer { let _ = close_poller_best_effort(mut poller) }
+
+    let tok_sock = std.sys.Token { raw: 1 }
+    let tok_sig = std.sys.Token { raw: 2 }
+    let tok_hypr = std.sys.Token { raw: 3 }
+
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), tok_sock, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    if std.sys.Signals.poll_fd(sigs) is .Some(sfd) {
+        let _ = register_fd_best_effort(mut poller, sfd, tok_sig)
+    }
+
+    // Discover Hyprland IPC/socket2 dynamically; reconnect with backoff if it restarts.
+    let hypr_fd = connect_hypr_socket2(mut poller, tok_hypr)
+    let hypr_backoff_ns: u64 = HYPR_RECONNECT_MIN_NS
+    let hypr_reconnect_due_ns: u64 = if hypr_fd.is_some() {
+        0
+    } else {
+        std.sys.Clock.now() + hypr_backoff_ns
+    }
+    defer close_opt_fd(move hypr_fd)
+
+    refresh_hypr_context(mut st)
+    refresh_monitors(mut st)
+    startup_recover(mut st)
+    do_reconcile(mut st, hypr_fd.is_some())
+
+    let hypr_line = std.bytes.Bytes.with_capacity(4096)
+    let clients: Vec<Option<ClientConn>> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32)
+    let running = true
+
+    while running {
+        let now_before = std.sys.Clock.now()
+        expire_clients(mut poller, mut clients, now_before)
+        let timeout = compute_poll_timeout_ns(st, hypr_fd.is_some(), now_before, has_active_clients(clients), hypr_reconnect_due_ns)
+        let _count = std.sys.Poll.wait(mut poller, mut events, .Some(timeout)) catch { std.sys.IoError { .. } => 0 }
+
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token == tok_sig {
+                while true {
+                    let s = std.sys.Signals.try_recv(sigs) catch { std.sys.IoError { .. } => .None }
+                    match s {
+                        .None => break
+                        .Some(.Hup) => reload_on_hup(mut st)
+                        .Some(_) => {
+                            running = false
+                            break
+                        }
+                    }
+                }
+            } else if ev.token == tok_hypr {
+                let closed = false
+                if hypr_fd is .Some(ref_fd) {
+                    let chunk = std.bytes.Bytes.with_capacity(4096)
+                    while true {
+                        chunk.clear()
+                        let n = std.sys.Net.recv_upto(ref_fd, mut chunk, 4096) catch {
+                            std.sys.IoError { kind: .WouldBlock, .. } => break
+                            std.sys.IoError { .. } => {
+                                closed = true
+                                break
+                            }
+                        }
+                        if n == 0 {
+                            closed = true
+                            break
+                        }
+                        let view = chunk.view_of()
+                        for j in 0..view.len() {
+                            let b = view[j]
+                            if b == 10 {
+                                let line_opt: Option<str> = try { .Some(hypr_line.to_str()?) } catch { std.Malformed { .. } => .None }
+                                if line_opt is .Some(line_text) {
+                                    if !line_text.is_empty() {
+                                        process_hypr_line(mut st, line_text)
+                                    }
+                                }
+                                hypr_line.clear()
+                            } else if b != 13 {
+                                if hypr_line.len() < MAX_SOCKET2_LINE_BYTES {
+                                    hypr_line.push_byte(b)
+                                }
+                            }
+                        }
+                    }
+                }
+                if closed {
+                    hypr_line.clear()
+                    if std.mem.replace(mut hypr_fd, .None) is .Some(old_fd) {
+                        close_client_fd(mut poller, move old_fd)
+                    }
+                    let now = std.sys.Clock.now()
+                    hypr_reconnect_due_ns = now + hypr_backoff_ns
+                    let doubled = if hypr_backoff_ns < HYPR_RECONNECT_MAX_NS { hypr_backoff_ns * 2 } else { HYPR_RECONNECT_MAX_NS }
+                    hypr_backoff_ns = if doubled > HYPR_RECONNECT_MAX_NS { HYPR_RECONNECT_MAX_NS } else { doubled }
+                }
+            } else if ev.token == tok_sock {
+                while true {
+                    let cfd = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let _ = set_nonblocking_best_effort(cfd, true)
+                    let slot_opt = find_free_client_slot(clients)
+                    let .Some(slot_idx) = slot_opt else {
+                        std.sys.Net.close_quiet(move cfd)
+                        continue
+                    }
+                    let token = std.sys.Token { raw: CLIENT_TOKEN_BASE + slot_idx }
+                    if !register_fd_best_effort(mut poller, cfd.borrow(), token) {
+                        std.sys.Net.close_quiet(move cfd)
+                        continue
+                    }
+                    let conn = ClientConn {
+                        fd_raw: std.os.into_raw(move cfd),
+                        buf: std.bytes.Bytes.with_capacity(512),
+                        deadline_ns: std.sys.Clock.now() + CLIENT_DEADLINE_NS,
+                    }
+                    if slot_idx == clients.len() {
+                        clients.push(.Some(move conn))
+                    } else {
+                        clients[slot_idx] = .Some(move conn)
+                    }
+                }
+            } else if ev.token.raw >= CLIENT_TOKEN_BASE {
+                let idx = ev.token.raw - CLIENT_TOKEN_BASE
+                if idx < clients.len() {
+                    handle_client_event(mut poller, mut clients, idx, mut st)
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        expire_clients(mut poller, mut clients, now)
+
+        if st.memory_capture_due_ns != 0 && now >= st.memory_capture_due_ns {
+            st.memory_capture_due_ns = 0
+            capture_window_memory(mut st)
+        }
+        if st.memory_dirty && st.memory_flush_due_ns != 0 && now >= st.memory_flush_due_ns {
+            flush_window_memory(mut st)
+        }
+        if st.reconcile_due_ns != 0 && now >= st.reconcile_due_ns {
+            st.reconcile_due_ns = 0
+            do_reconcile(mut st, hypr_fd.is_some())
+        }
+        if now >= st.periodic_reconcile_ns {
+            do_reconcile(mut st, hypr_fd.is_some())
+        }
+        if hypr_fd.is_none() && hypr_reconnect_due_ns != 0 && now >= hypr_reconnect_due_ns {
+            let new_fd = connect_hypr_socket2(mut poller, tok_hypr)
+            match move new_fd {
+                .Some(fd) => {
+                    let old = std.mem.replace(mut hypr_fd, .Some(move fd))
+                    close_opt_fd(move old)
+                    hypr_backoff_ns = HYPR_RECONNECT_MIN_NS
+                    hypr_reconnect_due_ns = 0
+                    refresh_hypr_context(mut st)
+                    refresh_monitors(mut st)
+                    do_reconcile(mut st, true)
+                }
+                .None => {
+                    hypr_reconnect_due_ns = now + hypr_backoff_ns
+                    let doubled = if hypr_backoff_ns < HYPR_RECONNECT_MAX_NS { hypr_backoff_ns * 2 } else { HYPR_RECONNECT_MAX_NS }
+                    hypr_backoff_ns = if doubled > HYPR_RECONNECT_MAX_NS { HYPR_RECONNECT_MAX_NS } else { doubled }
+                }
+            }
+        }
+    }
+
+    if st.game_mode {
+        exit_game_mode(mut st)
+    }
+    flush_window_memory(mut st)
+    0
+}

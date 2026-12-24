@@ -1,0 +1,14 @@
+[Unit]
+Description=GWM session daemon (gwmd)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Slice=session.slice
+ExecStart=/usr/local/bin/gwmd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

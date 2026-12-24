@@ -1,0 +1,7 @@
+# gwm — Hyprland-specific uwsm environment
+export HYPRCURSOR_THEME=macOS-White
+export HYPRCURSOR_SIZE=24
+# Stable udev symlink for the NVIDIA DRM card (created by 99-gwm-nvidia-drm.rules):
+# /dev/dri/nvidia-dgpu
+# Uncomment only if Ryzen 7900X iGPU is enabled in BIOS:
+# export AQ_DRM_DEVICES=/dev/dri/nvidia-dgpu

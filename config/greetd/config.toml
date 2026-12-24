@@ -1,0 +1,10 @@
+# gwm — greetd + tuigreet (rendered with @GREETER_USER@)
+# NOTE: --remember-session is intentionally NOT used (it silently overrides --cmd
+# with stale sessions). Logout MUST invoke `uwsm stop`.
+
+[terminal]
+vt = 7
+
+[default_session]
+command = "tuigreet --time --asterisks --remember --cmd 'uwsm start -e -D Hyprland hyprland.desktop'"
+user = "@GREETER_USER@"

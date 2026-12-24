@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "crates/gwm_core",
+        "crates/gwm_native",
+        "tools/gwmd",
+        "tools/gwmctl",
+        "tools/gwm-perfd",
+        "tools/gwm-game",
+    ]
+}

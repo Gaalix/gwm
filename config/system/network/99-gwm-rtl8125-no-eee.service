@@ -1,0 +1,13 @@
+[Unit]
+Description=Disable Energy Efficient Ethernet on RTL8125BG (r8169) to prevent 2.5GbE link flaps
+Wants=network-pre.target systemd-udev-settle.service
+After=local-fs.target network-pre.target systemd-udev-settle.service
+Before=network.target NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'i=0; while [ "$$i" -lt 10 ]; do any=0; fail=0; for dev in /sys/class/net/*; do [ -e "$$dev/device/driver" ] || continue; drv=$$(basename "$$(readlink -f "$$dev/device/driver")"); [ "$$drv" = r8169 ] || continue; iface=$$(basename "$$dev"); any=1; ethtool --set-eee "$$iface" eee off || fail=1; done; [ "$$any" -eq 1 ] && [ "$$fail" -eq 0 ] && exit 0; i=$$((i+1)); sleep 1; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target

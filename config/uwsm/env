@@ -1,0 +1,12 @@
+# gwm — uwsm session environment (minimal 2026 NVIDIA + Qt + fonts)
+# Dropped: GBM_BACKEND=nvidia-drm, ELECTRON_OZONE_PLATFORM_HINT=auto,
+# WLR_NO_HARDWARE_CURSORS, UsePageAttributeTable.
+
+export LIBVA_DRIVER_NAME=nvidia
+export __GLX_VENDOR_LIBRARY_NAME=nvidia
+export NVD_BACKEND=direct
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_QPA_PLATFORMTHEME=qt6ct
+export XCURSOR_THEME=macOS-White
+export XCURSOR_SIZE=24
+export FREETYPE_PROPERTIES="cff:no-stem-darkening=0 autofitter:no-stem-darkening=0"

@@ -1,0 +1,335 @@
+namespace gwm_core
+
+pub const HYPR_MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DispatchMode {
+    Lua
+    Legacy
+}
+
+@derive(std.Eq, std.Show)
+pub struct Socket2Event {
+    pub name: str
+    pub data: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct HyprMonitorInfo {
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub res_l: i64
+    pub res_t: i64
+    pub res_r: i64
+    pub res_b: i64
+    pub focused: bool
+    pub active_workspace_id: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct HyprClientInfo {
+    pub address: str
+    pub class_name: str
+    pub title: str
+    pub monitor_id: i64
+    pub workspace_id: i64
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub floating: bool
+    pub fullscreen_mode: i64
+    pub pid: i64
+    pub focus_history_id: i64
+}
+
+pub fn normalize_address(addr: str) -> str {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        return trimmed.clone()
+    }
+    "0x$trimmed"
+}
+
+/// Parses one Hyprland `.socket2.sock` line (`EVENT>>DATA`) splitting strictly on the first `>>`.
+pub fn parse_socket2_line(raw: str) -> Option<Socket2Event> {
+    let line = raw.trim()
+    if line.is_empty() {
+        return .None
+    }
+    let idx = line.find(">>") catch { NotFound { .. } => return .None }
+    if idx == 0 {
+        return .None
+    }
+    let name = line[0..idx].clone()
+    let data = if idx + 2 <= line.len() { line[(idx + 2)..line.len()].clone() } else { "" }
+    .Some(Socket2Event { name: name, data: data })
+}
+
+/// Reads an optional string field from a JSON object cursor without trapping.
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let field = c.field(key) catch { std.json.Bad { .. } => return .None }
+    let value = field.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(value)
+}
+
+/// Detects whether Hyprland expects >=0.57 Lua IPC or 0.53-0.56 legacy Hyprlang dispatchers.
+pub fn detect_dispatch_mode(version_json: str) -> DispatchMode {
+    // Check tag or version field: "v0.57.2" / "0.57.2" -> Lua; <= 0.56 -> Legacy
+    let cur = std.json.Cursor.new(std.bytes.of_str(version_json))
+    let ver_opt = json_opt_str(cur, "version")
+    let tag_opt = json_opt_str(cur, "tag")
+    let src = match ver_opt {
+        .Some(v) if !v.is_empty() => v,
+        _ => match tag_opt {
+            .Some(t) => t,
+            .None => "",
+        },
+    }
+    let clean = if src.starts_with("v") && src.len() > 1 { src[1..src.len()].clone() } else { src.clone() }
+    let parts = clean.split(".")
+    if parts.len() >= 2 {
+        let major = std.num.parse_u64(parts[0]) catch { Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let minor = std.num.parse_u64(parts[1]) catch { Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if major > 0 || minor >= 57 {
+            return .Lua
+        }
+        return .Legacy
+    }
+    .Legacy
+}
+
+/// Detects dispatch mode from `j/status` (`configProvider`), falling back to `j/version`.
+pub fn detect_dispatch_mode_status(status_json: str, version_json: str) -> DispatchMode {
+    let cur = std.json.Cursor.new(std.bytes.of_str(status_json))
+    let provider_opt = json_opt_str(cur, "configProvider")
+    if provider_opt is .Some(provider) {
+        let p = ascii_lower(provider.trim())
+        if p == "lua" {
+            return .Lua
+        }
+        if p == "hyprlang" {
+            return .Legacy
+        }
+    }
+    detect_dispatch_mode(version_json)
+}
+
+/// Builds a Hyprland `[[BATCH]]` payload without trailing semicolon.
+pub fn build_batch(cmds: [str]) -> str {
+    if cmds.is_empty() {
+        return ""
+    }
+    let out = "[[BATCH]]"
+    for i in 0..cmds.len() {
+        if i > 0 {
+            out.push(";")
+        }
+        out.push(cmds[i])
+    }
+    out
+}
+
+pub fn cmd_focus_window_mode(addr: str, mode: DispatchMode) -> str {
+    let norm = normalize_address(addr)
+    match mode {
+        .Lua => "dispatch hl.dsp.focus({ window = \"address:$norm\" })"
+        .Legacy => "dispatch focuswindow address:$norm"
+    }
+}
+
+pub fn cmd_focus_window(addr: str) -> str {
+    cmd_focus_window_mode(addr, .Legacy)
+}
+
+pub fn cmd_float_window_mode(addr: str, enable: bool, mode: DispatchMode) -> str {
+    let norm = normalize_address(addr)
+    match mode {
+        .Lua => {
+            let action = if enable { "enable" } else { "disable" }
+            "dispatch hl.dsp.window.float({ action = \"$action\", window = \"address:$norm\" })"
+        }
+        .Legacy => {
+            let verb = if enable { "setfloating" } else { "settiled" }
+            "dispatch $verb address:$norm"
+        }
+    }
+}
+
+pub fn cmd_float_window(addr: str, enable: bool) -> str {
+    cmd_float_window_mode(addr, enable, .Legacy)
+}
+
+pub fn cmd_unset_fullscreen_mode(addr: str, mode: DispatchMode) -> str {
+    let norm = normalize_address(addr)
+    match mode {
+        .Lua => build_batch([
+            "dispatch hl.dsp.window.fullscreen({ action = \"unset\", mode = \"fullscreen\", window = \"address:$norm\" })",
+            "dispatch hl.dsp.window.fullscreen({ action = \"unset\", mode = \"maximized\", window = \"address:$norm\" })",
+        ])
+        .Legacy => build_batch([
+            "dispatch focuswindow address:$norm",
+            "dispatch fullscreen 0 unset",
+            "dispatch fullscreen 1 unset",
+        ])
+    }
+}
+
+pub fn cmd_unset_fullscreen(addr: str) -> str {
+    cmd_unset_fullscreen_mode(addr, .Legacy)
+}
+
+pub fn cmd_move_resize_floating_mode(addr: str, r: Rect, mode: DispatchMode) -> str {
+    let norm = normalize_address(addr)
+    match mode {
+        .Lua => build_batch([
+            "dispatch hl.dsp.window.resize({ x = ${r.w}, y = ${r.h}, relative = false, window = \"address:$norm\" })",
+            "dispatch hl.dsp.window.move({ x = ${r.x}, y = ${r.y}, relative = false, window = \"address:$norm\" })",
+        ])
+        .Legacy => {
+            let c1 = "dispatch resizewindowpixel exact ${r.w} ${r.h},address:$norm"
+            let c2 = "dispatch movewindowpixel exact ${r.x} ${r.y},address:$norm"
+            build_batch([c1, c2])
+        }
+    }
+}
+
+pub fn cmd_move_resize_floating(addr: str, r: Rect) -> str {
+    cmd_move_resize_floating_mode(addr, r, .Legacy)
+}
+
+pub fn cmd_move_to_monitor_mode(addr: str, monitor: str, follow: bool, mode: DispatchMode) -> str {
+    let norm = normalize_address(addr)
+    let mon = monitor.trim()
+    match mode {
+        .Lua => {
+            let follow_str = if follow { "true" } else { "false" }
+            "dispatch hl.dsp.window.move({ monitor = \"$mon\", follow = $follow_str, window = \"address:$norm\" })"
+        }
+        .Legacy => {
+            let move_cmd = "dispatch movewindow mon:$mon,address:$norm"
+            if follow {
+                build_batch([move_cmd, "dispatch focusmonitor $mon"])
+            } else {
+                move_cmd
+            }
+        }
+    }
+}
+
+pub fn cmd_move_to_monitor(addr: str, monitor: str, follow: bool) -> str {
+    cmd_move_to_monitor_mode(addr, monitor, follow, .Legacy)
+}
+
+pub fn cmd_dpms_mode(on: bool, mode: DispatchMode) -> str {
+    let action = if on { "on" } else { "off" }
+    match mode {
+        .Lua => "dispatch hl.dsp.dpms({ action = \"$action\" })"
+        .Legacy => "dispatch dpms $action"
+    }
+}
+
+pub fn cmd_dpms(on: bool) -> str {
+    cmd_dpms_mode(on, .Legacy)
+}
+
+pub fn hypr_socket_path() -> str needs { std.sys.Env } fails { NotFound } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if rt.is_empty() || sig.is_empty() {
+        fail NotFound {}
+    }
+    "$rt/hypr/$sig/.socket.sock"
+}
+
+pub fn hypr_socket2_path() -> str needs { std.sys.Env } fails { NotFound } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if rt.is_empty() || sig.is_empty() {
+        fail NotFound {}
+    }
+    "$rt/hypr/$sig/.socket2.sock"
+}
+
+priv fn scan_hypr_socket_dir(suffix: str) -> str needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if rt.is_empty() {
+        fail NotFound {}
+    }
+    let hypr_dir = "$rt/hypr"
+    let entries = std.sys.Fs.list(hypr_dir) catch { std.sys.IoError { .. } => [] }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.is_empty() {
+            continue
+        }
+        let cand = "$hypr_dir/$name/$suffix"
+        let ok = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return cand
+        }
+    }
+    fail NotFound {}
+}
+
+/// Resolves the live Hyprland `.socket.sock`, falling back to scanning `$XDG_RUNTIME_DIR/hypr/*`.
+pub fn discover_hypr_socket_path() -> str needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    let direct_res = try hypr_socket_path()
+    let direct = match direct_res {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !direct.is_empty() {
+        let ok = std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return direct
+        }
+    }
+    scan_hypr_socket_dir(".socket.sock")?
+}
+
+/// Resolves the live Hyprland `.socket2.sock`, falling back to scanning `$XDG_RUNTIME_DIR/hypr/*`.
+pub fn discover_hypr_socket2_path() -> str needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    let direct_res = try hypr_socket2_path()
+    let direct = match direct_res {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !direct.is_empty() {
+        let ok = std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return direct
+        }
+    }
+    scan_hypr_socket_dir(".socket2.sock")?
+}
+
+/// Best-effort half-close after sending a request; returns whether it succeeded.
+priv fn shutdown_write_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Executes one request/reply round-trip against Hyprland's `.socket.sock`, closing immediately.
+pub fn hypr_request(sock_path: str, payload: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Unix.connect(sock_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(payload))?
+    let _ = shutdown_write_best_effort(fd)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() < HYPR_MAX_REPLY_BYTES {
+        let remaining = HYPR_MAX_REPLY_BYTES - buf.len()
+        let chunk = if remaining < 65536 { remaining } else { 65536 }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk)?
+        if n == 0 {
+            break
+        }
+    }
+    buf.to_str()?
+}

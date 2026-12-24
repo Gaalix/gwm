@@ -1,0 +1,9 @@
+Package {
+    name: "gwmd"
+    version: "1.0.0"
+    entry: "gwmd.main"
+    deps: [
+        Dep { name: "gwm_core", source: .Path { path: "../../crates/gwm_core" } }
+        Dep { name: "gwm_native", source: .Path { path: "../../crates/gwm_native" }, allow_ffi: true }
+    ]
+}

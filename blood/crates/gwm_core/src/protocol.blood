@@ -1,0 +1,68 @@
+namespace gwm_core
+
+pub const MAX_GWMD_LINE_BYTES: u64 = 65536
+pub const MAX_PERFD_LINE_BYTES: u64 = 8192
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GwmdStatus {
+    pub connected: bool
+    pub audio_profile: str
+    pub perf_profile: str
+    pub game_mode_active: bool
+    pub active_games: u64
+    pub dp1_fullscreen: bool
+    pub memory_entries: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PerfRequest {
+    pub op: str
+    pub profile: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PerfStatus {
+    pub ok: bool
+    pub profile: str
+    pub nvml_available: bool
+    pub gpu_temp_c: i64
+    pub gpu_power_w: i64
+    pub gpu_clock_mhz: i64
+    pub gpu_fan_pct: i64
+    pub cpu_epp_ccd0: str
+    pub cpu_epp_ccd1: str
+    pub message: str
+}
+
+/// Optional `/etc/gwm-perf.conf` JSON configuration.
+/// Defaults are stock-safe (0 MHz GPU offset, no forced desktop power cap).
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct PerfConfig {
+    pub game_gpu_offset_mhz: i32 = 0
+    pub game_gpu_power_limit_w: u32 = 0
+    pub game_gpu_min_clock_mhz: u32 = 0
+    pub game_gpu_max_clock_mhz: u32 = 0
+    pub enable_gpu_tuning: bool = false
+}
+
+pub fn default_perf_config() -> PerfConfig {
+    PerfConfig {
+        game_gpu_offset_mhz: 0,
+        game_gpu_power_limit_w: 0,
+        game_gpu_min_clock_mhz: 0,
+        game_gpu_max_clock_mhz: 0,
+        enable_gpu_tuning: false,
+    }
+}
+
+pub fn gwmd_socket_path() -> str needs { std.sys.Env } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if rt.is_empty() {
+        return ""
+    }
+    "$rt/gwm/gwmd.sock"
+}
+
+pub fn perf_socket_path() -> str {
+    "/run/gwm-perf/control.sock"
+}

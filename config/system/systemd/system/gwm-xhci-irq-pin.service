@@ -1,0 +1,11 @@
+[Unit]
+Description=Pin PCI xHCI USB controller MSI-X IRQs across CCD1 CPUs
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/gwm-perfd --pin-xhci-irqs
+
+[Install]
+WantedBy=multi-user.target

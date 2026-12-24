@@ -1,0 +1,3 @@
+/* gwm Crisp Obsidian OLED GTK4 theme (extends built-in Default-dark) */
+@import url("resource:///org/gtk/libgtk/theme/Default/Default-dark.css");
+@import url("@DATA_ROOT@/gtk/gtk-4.0/gtk.css");

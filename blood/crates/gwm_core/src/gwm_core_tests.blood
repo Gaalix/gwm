@@ -1,0 +1,484 @@
+namespace gwm_core
+
+test "split_axis preserves exact sum across odd and even extents" {
+    let (a, b) = split_axis(2560, 1, 65, 100)
+    assert a + 1 + b == 2560
+    assert a == 1663
+    assert b == 896
+
+    let (c, d) = split_axis(1920, 0, 1, 2)
+    assert c + d == 1920
+    assert c == 960
+    assert d == 960
+}
+
+test "snap_rect respects HDMI-A-1 top bar reserved zone" {
+    let hdmi = MonitorArea { x: 2560, y: 0, w: 1920, h: 1080, res_l: 0, res_t: 36, res_r: 0, res_b: 0 }
+    let left = snap_rect(hdmi, .HalfLeft, 2)
+    let right = snap_rect(hdmi, .HalfRight, 2)
+    assert left.x == 2560
+    assert left.y == 36
+    assert left.h == 1044
+    assert left.w + 2 + right.w == 1920
+    assert right.x == left.x + left.w + 2
+}
+
+test "parse_snap_preset covers canonical aliases" {
+    assert parse_snap_preset("dev_split_left") == .Some(.DevSplitLeft)
+    assert parse_snap_preset("dev-right") == .Some(.DevSplitRight)
+    assert parse_snap_preset("half_left") == .Some(.HalfLeft)
+    assert parse_snap_preset("maximize") == .Some(.Maximize)
+    assert parse_snap_preset("unknown") == .None
+}
+
+test "memory store excludes fullscreen and round-trips json" {
+    let store = new_memory_store()
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "Firefox",
+        monitor: "DP-1",
+        mode: "maximized",
+        floating: default_floating_norm(),
+    })
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "steam_app_1234",
+        monitor: "DP-1",
+        mode: "fullscreen",
+        floating: default_floating_norm(),
+    })
+    assert store.entries.len() == 1
+    assert lookup_memory(store, "firefox").is_some()
+    assert lookup_memory(store, "steam_app_1234").is_none()
+
+    let encoded = encode_memory_store(store)
+    let decoded = decode_memory_store(encoded) catch { std.json.Bad { .. } => new_memory_store() }
+    assert decoded.version == WINDOW_MEMORY_VERSION
+    assert decoded.entries.len() == 1
+}
+
+test "cascade_rect offsets overlapping origins by 24px" {
+    let dp1 = MonitorArea { x: 0, y: 0, w: 2560, h: 1440, res_l: 0, res_t: 0, res_r: 0, res_b: 0 }
+    let base = Rect { x: 200, y: 120, w: 900, h: 700 }
+    let next = cascade_rect(base, [base], dp1)
+    assert next.x == 224
+    assert next.y == 144
+    assert next.w == 900
+    assert next.h == 700
+}
+
+test "game matcher enforces deny > allow > excluded > built-in" {
+    assert is_game_app("steam_app_1091500", [], [])
+    assert is_game_app("gamescope", [], [])
+    assert is_game_app("eldenring.exe", [], [])
+    assert !is_game_app("steam", [], [])
+    assert !is_game_app("com.mitchellh.ghostty", [], [])
+    assert !is_game_app("firefox", [], [])
+    assert !is_game_app("mpv", [], [])
+    assert is_game_app("mpv", ["mpv"], [])
+    assert !is_game_app("steam_app_1091500", ["steam_app_1091500"], ["steam_app_1091500"])
+}
+
+test "has_game_environ detects SteamAppId and ignores zero" {
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str("PATH=/usr/bin")
+    b1.push_byte(0)
+    b1.push_str("SteamAppId=1091500")
+    b1.push_byte(0)
+    assert has_game_environ(b1.view_of())
+
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("SteamAppId=0")
+    b2.push_byte(0)
+    assert !has_game_environ(b2.view_of())
+}
+
+test "parse_socket2_line splits on first >> preserving title content" {
+    let ev = parse_socket2_line("activewindow>>firefox,Docs >> Hyprland, v0.57\n")
+    assert ev is .Some(_)
+    if ev is .Some(e) {
+        assert e.name == "activewindow"
+        assert e.data == "firefox,Docs >> Hyprland, v0.57"
+    }
+    assert parse_socket2_line("malformed").is_none()
+}
+
+test "detect_dispatch_mode distinguishes 0.57+ lua vs 0.53 legacy" {
+    assert detect_dispatch_mode("{\"version\":\"0.57.2\",\"tag\":\"v0.57.2\"}") == .Lua
+    assert detect_dispatch_mode("{\"version\":\"0.53.3\",\"tag\":\"v0.53.3\"}") == .Legacy
+}
+
+test "build_batch formats without trailing semicolon" {
+    let b = build_batch(["dispatch focuswindow address:0x12", "dispatch fullscreen 1"])
+    assert b == "[[BATCH]]dispatch focuswindow address:0x12;dispatch fullscreen 1"
+}
+
+test "snap_rect covers all eleven presets with exact geometry" {
+    let dp1 = MonitorArea { x: 0, y: 0, w: 2560, h: 1440, res_l: 0, res_t: 0, res_r: 0, res_b: 0 }
+    let g: i64 = 1
+
+    let maximize = snap_rect(dp1, .Maximize, g)
+    assert maximize == (Rect { x: 0, y: 0, w: 2560, h: 1440 })
+
+    let half_left = snap_rect(dp1, .HalfLeft, g)
+    assert half_left == (Rect { x: 0, y: 0, w: 1279, h: 1440 })
+    let half_right = snap_rect(dp1, .HalfRight, g)
+    assert half_right == (Rect { x: 1280, y: 0, w: 1280, h: 1440 })
+    assert half_left.w + g + half_right.w == 2560
+
+    let top_half = snap_rect(dp1, .TopHalf, g)
+    assert top_half == (Rect { x: 0, y: 0, w: 2560, h: 719 })
+    let bottom_half = snap_rect(dp1, .BottomHalf, g)
+    assert bottom_half == (Rect { x: 0, y: 720, w: 2560, h: 720 })
+    assert top_half.h + g + bottom_half.h == 1440
+
+    let dev_left = snap_rect(dp1, .DevSplitLeft, g)
+    assert dev_left == (Rect { x: 0, y: 0, w: 1663, h: 1440 })
+    let dev_right = snap_rect(dp1, .DevSplitRight, g)
+    assert dev_right == (Rect { x: 1664, y: 0, w: 896, h: 1440 })
+    assert dev_left.w + g + dev_right.w == 2560
+
+    assert snap_rect(dp1, .TopLeft, g) == (Rect { x: 0, y: 0, w: 1279, h: 719 })
+    assert snap_rect(dp1, .TopRight, g) == (Rect { x: 1280, y: 0, w: 1280, h: 719 })
+    assert snap_rect(dp1, .BottomLeft, g) == (Rect { x: 0, y: 720, w: 1279, h: 720 })
+    assert snap_rect(dp1, .BottomRight, g) == (Rect { x: 1280, y: 720, w: 1280, h: 720 })
+}
+
+test "snap_rect respects reserved zones on secondary monitor for all presets" {
+    let hdmi = MonitorArea { x: 2560, y: 0, w: 1920, h: 1080, res_l: 0, res_t: 36, res_r: 0, res_b: 0 }
+    let g: i64 = 2
+    let max_r = snap_rect(hdmi, .Maximize, g)
+    assert max_r == (Rect { x: 2560, y: 36, w: 1920, h: 1044 })
+    let left = snap_rect(hdmi, .HalfLeft, g)
+    let right = snap_rect(hdmi, .HalfRight, g)
+    assert left.x == 2560
+    assert left.y == 36
+    assert left.h == 1044
+    assert left.w + g + right.w == 1920
+    assert right.x == left.x + left.w + g
+    let dev_l = snap_rect(hdmi, .DevSplitLeft, g)
+    let dev_r = snap_rect(hdmi, .DevSplitRight, g)
+    assert dev_l.w + g + dev_r.w == 1920
+    assert dev_l.y == 36
+    assert dev_r.y == 36
+    let top_l = snap_rect(hdmi, .TopLeft, g)
+    let bottom_r = snap_rect(hdmi, .BottomRight, g)
+    assert top_l.x == 2560
+    assert top_l.y == 36
+    assert bottom_r.x + bottom_r.w == 4480
+    assert bottom_r.y + bottom_r.h == 1080
+}
+
+test "parse_snap_preset covers every canonical preset name" {
+    assert parse_snap_preset("half_left") == .Some(.HalfLeft)
+    assert parse_snap_preset("half_right") == .Some(.HalfRight)
+    assert parse_snap_preset("top_half") == .Some(.TopHalf)
+    assert parse_snap_preset("bottom_half") == .Some(.BottomHalf)
+    assert parse_snap_preset("dev_split_left") == .Some(.DevSplitLeft)
+    assert parse_snap_preset("dev_split_right") == .Some(.DevSplitRight)
+    assert parse_snap_preset("top_left") == .Some(.TopLeft)
+    assert parse_snap_preset("top_right") == .Some(.TopRight)
+    assert parse_snap_preset("bottom_left") == .Some(.BottomLeft)
+    assert parse_snap_preset("bottom_right") == .Some(.BottomRight)
+    assert parse_snap_preset("maximize") == .Some(.Maximize)
+    assert parse_snap_preset("").is_none()
+}
+
+test "split_axis clamps negative and oversized gaps" {
+    let (a, b) = split_axis(100, -5, 1, 2)
+    assert a + b == 100
+    assert a == 50
+    assert b == 50
+
+    let (c, d) = split_axis(100, 200, 1, 2)
+    assert c + d == 100
+    assert c == 50
+    assert d == 50
+
+    let (e, f) = split_axis(100, 99, 1, 2)
+    assert e == 1
+    assert f == 0
+}
+
+test "parse_socket2_line handles empty and truncated frames" {
+    assert parse_socket2_line("").is_none()
+    assert parse_socket2_line("   \r\n").is_none()
+    assert parse_socket2_line("malformed").is_none()
+    assert parse_socket2_line(">>data").is_none()
+
+    let empty_payload = parse_socket2_line("activewindow>>")
+    assert empty_payload is .Some(_)
+    if empty_payload is .Some(e) {
+        assert e.name == "activewindow"
+        assert e.data == ""
+    }
+
+    let comma_only = parse_socket2_line("activewindow>>,")
+    if comma_only is .Some(e) {
+        assert e.name == "activewindow"
+        assert e.data == ","
+    } else {
+        assert false
+    }
+
+    let truncated = parse_socket2_line("openwindow>>0x1234,1,firefox,Title cut off abruptly")
+    if truncated is .Some(e) {
+        assert e.name == "openwindow"
+        assert e.data == "0x1234,1,firefox,Title cut off abruptly"
+    } else {
+        assert false
+    }
+
+    let crlf = parse_socket2_line("workspace>>2\r\n")
+    if crlf is .Some(e) {
+        assert e.name == "workspace"
+        assert e.data == "2"
+    } else {
+        assert false
+    }
+
+    let long_line = "openwindow>>"
+    for i in 0..1200 {
+        long_line.push("a")
+    }
+    let long_ev = parse_socket2_line(long_line)
+    if long_ev is .Some(e) {
+        assert e.name == "openwindow"
+        assert e.data.len() == 1200
+    } else {
+        assert false
+    }
+}
+
+test "PerfConfig default json round-trips and preserves defaults" {
+    let defaults = default_perf_config()
+    assert defaults.game_gpu_offset_mhz == 0
+    assert defaults.game_gpu_power_limit_w == 0
+    assert defaults.game_gpu_min_clock_mhz == 0
+    assert defaults.game_gpu_max_clock_mhz == 0
+    assert !defaults.enable_gpu_tuning
+
+    let encoded = std.json.encode(defaults)
+    let decoded = std.json.decode<PerfConfig>(encoded) catch {
+        std.json.Bad { .. } => default_perf_config()
+    }
+    assert decoded == defaults
+
+    let custom = PerfConfig {
+        game_gpu_offset_mhz: 120,
+        game_gpu_power_limit_w: 220,
+        game_gpu_min_clock_mhz: 1500,
+        game_gpu_max_clock_mhz: 2700,
+        enable_gpu_tuning: true,
+    }
+    let custom_encoded = std.json.encode(custom)
+    let custom_decoded = std.json.decode<PerfConfig>(custom_encoded) catch {
+        std.json.Bad { .. } => default_perf_config()
+    }
+    assert custom_decoded == custom
+}
+
+test "canonical_app_token strips reverse-DNS prefix and .exe case-insensitively" {
+    assert canonical_app_token("io.mpv.Mpv") == "mpv"
+    assert canonical_app_token("com.mitchellh.ghostty") == "ghostty"
+    assert canonical_app_token("org.gnome.Nautilus") == "nautilus"
+    assert canonical_app_token("EldenRing.EXE") == "eldenring"
+    assert canonical_app_token("  Firefox  ") == "firefox"
+    assert canonical_app_token("single") == "single"
+    assert canonical_app_token("") == ""
+
+    assert is_excluded_non_game("io.mpv.Mpv")
+    assert is_excluded_non_game("com.mitchellh.ghostty")
+    assert !is_game_app("io.mpv.Mpv", [], [])
+    assert !is_game_app("com.mitchellh.ghostty", [], [])
+    assert !is_game_app("google-chrome.exe", [], [])
+    assert is_game_app("EldenRing.EXE", [], [])
+}
+
+test "memory store overwrites entries case-insensitively" {
+    let store = new_memory_store()
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "Firefox",
+        monitor: "DP-1",
+        mode: "Maximized",
+        floating: default_floating_norm(),
+    })
+    assert store.entries.len() == 1
+    assert store.entries[0].app_id == "firefox"
+    assert store.entries[0].mode == "maximized"
+
+    let updated = NormalizedRect { x_pct: 0.20, y_pct: 0.10, w_pct: 0.50, h_pct: 0.60 }
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "  FIREFOX ",
+        monitor: "HDMI-A-1",
+        mode: " Floating ",
+        floating: updated,
+    })
+    assert store.entries.len() == 1
+    assert store.entries[0].app_id == "firefox"
+    assert store.entries[0].monitor == "HDMI-A-1"
+    assert store.entries[0].mode == "floating"
+    assert store.entries[0].floating == updated
+
+    let found = lookup_memory(store, "FiReFoX")
+    assert found is .Some(_)
+    if found is .Some(e) {
+        assert e.app_id == "firefox"
+        assert e.monitor == "HDMI-A-1"
+        assert e.mode == "floating"
+        assert e.floating == updated
+    }
+    assert lookup_memory(store, "  firefox  ").is_some()
+    assert lookup_memory(store, "firefox2").is_none()
+
+    // Non-persistable modes and empty app ids never overwrite or add entries.
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "Firefox",
+        monitor: "DP-1",
+        mode: "fullscreen",
+        floating: default_floating_norm(),
+    })
+    assert store.entries.len() == 1
+    assert store.entries[0].monitor == "HDMI-A-1"
+    assert store.entries[0].floating == updated
+
+    upsert_memory(mut store, move MemoryEntry {
+        app_id: "   ",
+        monitor: "DP-1",
+        mode: "floating",
+        floating: default_floating_norm(),
+    })
+    assert store.entries.len() == 1
+
+    assert is_persistable_mode("floating")
+    assert is_persistable_mode(" MAXIMIZED ")
+    assert is_persistable_mode("snapped")
+    assert !is_persistable_mode("fullscreen")
+    assert !is_persistable_mode("tiled")
+}
+
+test "mode-aware command builders emit Lua 0.57 syntax" {
+    let addr = "0xABC"
+    assert cmd_focus_window_mode(addr, .Lua) == "dispatch hl.dsp.focus({ window = \"address:0xABC\" })"
+    assert cmd_float_window_mode(addr, true, .Lua) == "dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0xABC\" })"
+    assert cmd_float_window_mode(addr, false, .Lua) == "dispatch hl.dsp.window.float({ action = \"disable\", window = \"address:0xABC\" })"
+    let r = Rect { x: 10, y: 20, w: 640, h: 480 }
+    assert cmd_move_resize_floating_mode(addr, r, .Lua) == "[[BATCH]]dispatch hl.dsp.window.resize({ x = 640, y = 480, relative = false, window = \"address:0xABC\" });dispatch hl.dsp.window.move({ x = 10, y = 20, relative = false, window = \"address:0xABC\" })"
+    assert cmd_move_to_monitor_mode(addr, "DP-1", false, .Lua) == "dispatch hl.dsp.window.move({ monitor = \"DP-1\", follow = false, window = \"address:0xABC\" })"
+    assert cmd_move_to_monitor_mode(addr, "DP-1", true, .Lua) == "dispatch hl.dsp.window.move({ monitor = \"DP-1\", follow = true, window = \"address:0xABC\" })"
+    assert cmd_dpms_mode(true, .Lua) == "dispatch hl.dsp.dpms({ action = \"on\" })"
+    assert cmd_dpms_mode(false, .Lua) == "dispatch hl.dsp.dpms({ action = \"off\" })"
+    let unset = cmd_unset_fullscreen_mode(addr, .Lua)
+    assert unset.contains("hl.dsp.window.fullscreen")
+    assert unset.contains("action = \"unset\"")
+    assert unset.contains("mode = \"maximized\"")
+    assert unset.contains("window = \"address:0xABC\"")
+}
+
+test "mode-aware command builders preserve legacy dispatchers" {
+    let addr = "0xABC"
+    assert cmd_focus_window_mode(addr, .Legacy) == "dispatch focuswindow address:0xABC"
+    assert cmd_focus_window(addr) == "dispatch focuswindow address:0xABC"
+    assert cmd_float_window_mode(addr, true, .Legacy) == "dispatch setfloating address:0xABC"
+    assert cmd_float_window_mode(addr, false, .Legacy) == "dispatch settiled address:0xABC"
+    let r = Rect { x: 10, y: 20, w: 640, h: 480 }
+    assert cmd_move_resize_floating_mode(addr, r, .Legacy) == cmd_move_resize_floating(addr, r)
+    assert cmd_move_to_monitor(addr, "HDMI-A-1", false) == "dispatch movewindow mon:HDMI-A-1,address:0xABC"
+    let follow = cmd_move_to_monitor_mode(addr, "HDMI-A-1", true, .Legacy)
+    assert follow.contains("dispatch movewindow mon:HDMI-A-1,address:0xABC")
+    assert follow.contains("dispatch focusmonitor HDMI-A-1")
+    assert cmd_dpms_mode(true, .Legacy) == "dispatch dpms on"
+    assert cmd_dpms_mode(false, .Legacy) == "dispatch dpms off"
+    let unset = cmd_unset_fullscreen_mode(addr, .Legacy)
+    assert unset.contains("dispatch fullscreen 0 unset")
+    assert unset.contains("dispatch fullscreen 1 unset")
+    assert unset.contains("dispatch focuswindow address:0xABC")
+}
+
+test "detect_dispatch_mode_status prefers configProvider then version" {
+    assert detect_dispatch_mode_status("{\"configProvider\":\"lua\"}", "{\"version\":\"0.53.3\"}") == .Lua
+    assert detect_dispatch_mode_status("{\"configProvider\":\"hyprlang\"}", "{\"version\":\"0.57.2\"}") == .Legacy
+    assert detect_dispatch_mode_status("{\"configProvider\":\"Lua\"}", "{}") == .Lua
+    assert detect_dispatch_mode_status("{}", "{\"version\":\"0.57.2\"}") == .Lua
+    assert detect_dispatch_mode_status("not-json", "{\"version\":\"0.53.3\"}") == .Legacy
+}
+
+test "snap_rect keeps windows inside usable rect with oversized gaps" {
+    let area = MonitorArea { x: 0, y: 0, w: 2560, h: 1440, res_l: 0, res_t: 0, res_r: 0, res_b: 0 }
+    let presets: [SnapPreset] = [.HalfRight, .BottomHalf, .DevSplitRight, .TopRight, .BottomLeft, .BottomRight]
+    for i in 0..presets.len() {
+        let r = snap_rect(area, presets[i], 5000)
+        assert r.x >= area.x
+        assert r.y >= area.y
+        assert r.x + r.w <= area.x + area.w
+        assert r.y + r.h <= area.y + area.h
+        assert r.w > 0 && r.h > 0
+    }
+    let hr = snap_rect(area, .HalfRight, 5000)
+    assert hr.x == 1280
+    assert hr.w == 1280
+    let bh = snap_rect(area, .BottomHalf, 5000)
+    assert bh.y == 720
+    assert bh.h == 720
+}
+
+test "game matcher excludes Wine and Proton helper exe classes" {
+    let helpers = [
+        "explorer.exe", "winedevice.exe", "services.exe", "cmd.exe",
+        "tabtip.exe", "conhost.exe", "rundll32.exe", "msiexec.exe",
+    ]
+    for i in 0..helpers.len() {
+        assert !is_game_app(helpers[i], [], [])
+        assert is_excluded_non_game(helpers[i])
+    }
+    assert is_game_app("eldenring.exe", [], [])
+    assert is_game_app("explorer.exe", ["explorer.exe"], [])
+}
+
+test "game matcher canonicalizes allow and deny entries" {
+    assert is_game_app("com.foo.Game.exe", ["com.foo.Game"], [])
+    assert is_game_app("com.foo.Game.exe", ["Game"], [])
+    assert !is_game_app("com.foo.Game.exe", [], ["com.foo.Game"])
+    assert !is_game_app("com.foo.Game", [], ["Game.exe"])
+    assert !is_game_app("EldenRing.exe", [], ["eldenring"])
+}
+
+test "PerfConfig decodes partial JSON with field defaults" {
+    let partial = std.json.decode<PerfConfig>("{\"game_gpu_offset_mhz\":75}") catch {
+        std.json.Bad { .. } => default_perf_config()
+    }
+    assert partial.game_gpu_offset_mhz == 75
+    assert partial.game_gpu_power_limit_w == 0
+    assert partial.game_gpu_min_clock_mhz == 0
+    assert partial.game_gpu_max_clock_mhz == 0
+    assert !partial.enable_gpu_tuning
+
+    let partial2 = std.json.decode<PerfConfig>("{\"enable_gpu_tuning\":true,\"game_gpu_max_clock_mhz\":2600}") catch {
+        std.json.Bad { .. } => default_perf_config()
+    }
+    assert partial2.enable_gpu_tuning
+    assert partial2.game_gpu_max_clock_mhz == 2600
+    assert partial2.game_gpu_offset_mhz == 0
+    assert partial2.game_gpu_power_limit_w == 0
+    assert partial2.game_gpu_min_clock_mhz == 0
+}
+
+test "has_game_environ handles empty entries and markers without allocation" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0)
+    raw.push_byte(0)
+    raw.push_str("SteamAppId=1091500")
+    raw.push_byte(0)
+    assert has_game_environ(raw.view_of())
+
+    let raw_zero = std.bytes.Bytes.new()
+    raw_zero.push_byte(0)
+    raw_zero.push_str("SteamAppId=0")
+    raw_zero.push_byte(0)
+    raw_zero.push_str("GWM_GAME_MODE=0")
+    raw_zero.push_byte(0)
+    assert !has_game_environ(raw_zero.view_of())
+
+    let raw_hdr = std.bytes.Bytes.new()
+    raw_hdr.push_str("GWM_GAME_MODE=1")
+    raw_hdr.push_byte(0)
+    assert has_game_environ(raw_hdr.view_of())
+}

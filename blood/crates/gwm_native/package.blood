@@ -1,0 +1,15 @@
+Package {
+    name: "gwm_native"
+    version: "1.0.0"
+    ffi: Ffi {
+        symbols: ["gwn_*"]
+        common: Link {
+            include_dirs: ["c"]
+        }
+        linux: Link {
+            c_sources: ["c/gwn_sched.c", "c/gwn_nvml.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE"]
+            libs: ["dl"]
+        }
+    }
+}

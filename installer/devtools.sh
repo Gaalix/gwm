@@ -175,6 +175,29 @@ devtools_install_awscli_ubuntu() {
   rm -rf -- "${tmp}"
 }
 
+devtools_install_1password_ubuntu() {
+  [[ "${DISTRO_FAMILY:-}" == "ubuntu" ]] || return 0
+  [[ "${WITH_1PASSWORD:-1}" -eq 1 ]] || return 0
+  if [[ -x /opt/1Password/1password ]]; then
+    log "1Password already installed"
+    return 0
+  fi
+  local deb_url="https://downloads.1password.com/linux/debian/amd64/stable/1password-latest.deb"
+  local deb_cache="/var/cache/gwm/1password-latest.deb"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    log "[dry-run] download ${deb_url} -> ${deb_cache} and install via apt-get"
+    return 0
+  fi
+  install -d -m 0755 /var/cache/gwm
+  log "downloading 1Password (.deb) for Ubuntu"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -- "${deb_url}" -o "${deb_cache}"; then
+    warn "failed to download 1Password .deb; install manually later"
+    return 0
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${deb_cache}" \
+    || warn "apt-get install 1Password .deb failed"
+}
+
 devtools_configure_docker() {
   local has_socket=0 cand
   for cand in /etc/systemd/system/docker.socket /usr/lib/systemd/system/docker.socket /lib/systemd/system/docker.socket; do
@@ -232,9 +255,10 @@ devtools_apply() {
     log "--skip-devtools: skipping nvm/Node LTS/pnpm, Chrome, AWS CLI, and Docker setup"
     return 0
   fi
-  section "Dev Tools, Browser & Node LTS (nvm + pnpm + Chrome + AWS CLI + Docker)"
+  section "Dev Tools, Browser & Node LTS (nvm + pnpm + Chrome + AWS CLI + 1Password + Docker)"
   devtools_install_chrome_ubuntu
   devtools_install_awscli_ubuntu
+  devtools_install_1password_ubuntu
   devtools_install_nvm_node_pnpm || true
   devtools_configure_docker
 }

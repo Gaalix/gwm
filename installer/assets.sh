@@ -283,11 +283,11 @@ assets_install() {
       warn "hex is not installed yet; gwm-hex.service remains ConditionPathExists-gated"
     fi
   fi
-  if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then
+  if [[ "${WITH_1PASSWORD:-1}" -eq 1 ]]; then
     if [[ -x /opt/1Password/1password ]]; then
-      log "optional 1Password detected"
+      log "1Password detected at /opt/1Password/1password"
     else
-      warn "--with-1password requested but /opt/1Password/1password is missing; gwm-1password.service remains ConditionPathExists-gated"
+      warn "1Password is not installed yet; gwm-1password.service remains ConditionPathExists-gated"
     fi
   fi
 }

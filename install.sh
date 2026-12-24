@@ -11,7 +11,7 @@ DRY_RUN=0
 MODE=""
 MODE_SET=0
 WITH_HEX=1
-WITH_1PASSWORD=0
+WITH_1PASSWORD=1
 SKIP_PACKAGES=0
 SKIP_BLOOD=0
 SKIP_OPENCODE=0
@@ -92,8 +92,10 @@ Options:
   --with-hex          Install Hex voice dictation (AUR hex-bin on Arch) and enable
                       gwm-hex.service (ON by default; disable with --skip-hex).
   --skip-hex          Skip installing AUR hex-bin.
-  --with-1password    Optional: attempt to install 1Password and enable
-                      gwm-1password.service (otherwise ConditionPathExists-gated).
+  --with-1password    Install 1Password and enable gwm-1password.service (--silent
+                      minimized to tray on startup; ON by default, disable with
+                      --skip-1password).
+  --skip-1password    Skip installing 1Password.
   --skip-packages     Skip distro package installation.
   --skip-blood        Skip Blood bootstrap/build/binary install.
   --skip-opencode     Skip OpenCode CLI + Kit Langton skills + Blood skill setup.
@@ -157,6 +159,7 @@ parse_args() {
       --with-hex) WITH_HEX=1; shift ;;
       --skip-hex) WITH_HEX=0; shift ;;
       --with-1password) WITH_1PASSWORD=1; shift ;;
+      --skip-1password) WITH_1PASSWORD=0; shift ;;
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       --skip-blood) SKIP_BLOOD=1; shift ;;
       --skip-opencode) SKIP_OPENCODE=1; shift ;;

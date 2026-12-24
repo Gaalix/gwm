@@ -67,7 +67,7 @@ Reboot after `--apply` so the kernel cmdline, modules, udev rules, sysctl, NVIDI
 | `--with-hex` / `--skip-hex` | Install Anomaly Hex voice dictation (`hex-bin` from AUR on Arch, plus `wtype`) and enable `gwm-hex.service`. **Enabled by default**; pass `--skip-hex` to opt out (service remains `ConditionPathExists=@HEX_BIN@`-gated). |
 | `--skip-opencode` | Skip OpenCode CLI + Desktop (`opencode-desktop-bin` on Arch) + Kit Langton skills (`skills.kitlangton.com`) + Blood skill + `~/.config/opencode/{AGENTS.md,opencode.json}` setup (enabled by default on `--apply` and `--sync`). |
 | `--skip-devtools` | Skip Google Chrome, `nvm` v0.42.0 + latest LTS Node.js + `pnpm`, and Docker socket/group setup (enabled by default on `--apply`). |
-| `--with-1password` | Optional: attempt to install 1Password and enable `gwm-1password.service` when `/opt/1Password/1password` exists. |
+| `--with-1password` / `--skip-1password` | Install 1Password (AUR `1password` with PGP key import on Arch; official `.deb` on Ubuntu) and enable `gwm-1password.service` (`--silent`, minimized to tray after Quickshell starts). **Enabled by default**; pass `--skip-1password` to opt out. |
 | `--help`, `-h` | Show usage. |
 
 Useful environment overrides:

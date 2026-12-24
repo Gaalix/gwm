@@ -274,8 +274,21 @@ packages_arch_install() {
   else
     log "--skip-devtools: skipping AUR google-chrome installation"
   fi
-  if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then
-    log "--with-1password requested: attempting AUR install '1password'"
-    aur_install "1password" || warn "optional 1Password package was not installed; gwm-1password.service stays ConditionPathExists-gated"
+  # 1Password desktop app (AUR 1password); opt out with --skip-1password.
+  if [[ "${WITH_1PASSWORD:-1}" -eq 1 ]]; then
+    if [[ -x /opt/1Password/1password ]] || (command -v pacman >/dev/null 2>&1 && pacman -Q -- 1password >/dev/null 2>&1); then
+      log "1Password already installed"
+    else
+      log "importing 1Password PGP signing key and installing AUR '1password'"
+      if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+        log "[dry-run] curl -fsSL https://downloads.1password.com/linux/keys/1password.asc | gpg --import (as ${TARGET_USER})"
+      else
+        run_as_user bash -c 'curl -fsSL https://downloads.1password.com/linux/keys/1password.asc | gpg --import >/dev/null 2>&1' \
+          || warn "could not import 1Password PGP key; AUR signature check may prompt or fail"
+      fi
+      aur_install "1password" || warn "1Password could not be installed automatically; gwm-1password.service stays ConditionPathExists-gated"
+    fi
+  else
+    log "--skip-1password: skipping AUR 1password installation"
   fi
 }

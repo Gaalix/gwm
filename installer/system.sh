@@ -530,17 +530,21 @@ system_enable_fstrim_timer() {
   fi
 }
 
-system_enable_nvidia_persistenced() {
-  local present=0 cand
-  for cand in /etc/systemd/system/nvidia-persistenced.service /usr/lib/systemd/system/nvidia-persistenced.service /lib/systemd/system/nvidia-persistenced.service; do
+system_enable_optional_unit() {
+  local unit="$1" present=0 cand
+  for cand in "/etc/systemd/system/${unit}" "/usr/lib/systemd/system/${unit}" "/lib/systemd/system/${unit}"; do
     if [[ -f "${cand}" ]]; then
       present=1
       break
     fi
   done
   if [[ "${present}" -eq 1 ]]; then
-    system_service_enable nvidia-persistenced.service
+    system_service_enable "${unit}"
   fi
+}
+
+system_enable_nvidia_persistenced() {
+  system_enable_optional_unit nvidia-persistenced.service
 }
 
 system_apply() {
@@ -555,6 +559,8 @@ system_apply() {
   system_reload_daemons
 
   system_enable_nvidia_persistenced
+  system_enable_optional_unit NetworkManager.service
+  system_enable_optional_unit bluetooth.service
   system_service_enable gwm-perfd.service
   system_service_enable gwm-xhci-irq-pin.service
   system_disable_irqbalance

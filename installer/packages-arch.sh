@@ -91,6 +91,11 @@ ARCH_PACKAGES=(
   greetd-tuigreet
   ghostty
   dolphin
+  kio-extras
+  ffmpegthumbs
+  qt6-imageformats
+  qt6-wayland
+  udisks2
   nvidia-utils
   vulkan-icd-loader
   libva-nvidia-driver
@@ -98,6 +103,7 @@ ARCH_PACKAGES=(
   libnotify
   breeze
   pipewire
+  pipewire-alsa
   pipewire-pulse
   wireplumber
   lsp-plugins-lv2
@@ -105,12 +111,19 @@ ARCH_PACKAGES=(
   libmysofa
   libbs2b
   ladspa
+  networkmanager
+  bluez
+  bluez-utils
   inter-font
   ttf-jetbrains-mono
+  ttf-liberation
   noto-fonts-emoji
   breeze-icons
   qt6ct
   gnome-keyring
+  xdg-utils
+  xdg-user-dirs
+  python
   cliphist
   wl-clipboard
   wtype
@@ -168,7 +181,7 @@ fi
 ARCH_MULTILIB_ENABLED=0
 if packages_arch_has_multilib; then
   ARCH_MULTILIB_ENABLED=1
-  ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader steam lib32-mangohud)
+  ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader lib32-pipewire steam lib32-mangohud)
 fi
 
 packages_arch_missing() {
@@ -260,7 +273,7 @@ packages_arch_install() {
 
   if [[ "${ARCH_MULTILIB_ENABLED:-0}" -ne 1 ]]; then
     if packages_arch_ensure_multilib; then
-      ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader steam lib32-mangohud)
+      ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader lib32-pipewire steam lib32-mangohud)
     fi
   fi
 

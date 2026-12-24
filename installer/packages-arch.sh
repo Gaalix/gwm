@@ -3,7 +3,15 @@
 # CachyOS / Arch Linux official package installation + optional AUR
 # (ladspa-bs2b). Sourced by install.sh on Arch-family systems.
 
-# Detect a non-stock kernel so NVIDIA can be installed via DKMS.
+# Check whether an NVIDIA open-kernel module package is already installed
+# (e.g. CachyOS's prebuilt linux-cachyos-nvidia-open, which conflicts with
+# nvidia-open-dkms if installed on top of it).
+packages_arch_has_nvidia_kernel_pkg() {
+  command -v pacman >/dev/null 2>&1 || return 1
+  pacman -Qq 2>/dev/null | grep -Eq '^(nvidia-open|nvidia-open-dkms|nvidia-open-lts|linux-.*-nvidia-open)$'
+}
+
+# Detect a non-stock kernel so NVIDIA can be installed via DKMS + headers.
 packages_arch_has_custom_kernel() {
   local p
   for p in linux-cachyos linux-zen linux-lts linux-hardened linux-rt linux-rt-lts; do
@@ -11,6 +19,18 @@ packages_arch_has_custom_kernel() {
       return 0
     fi
   done
+  return 1
+}
+
+# Check whether Arch's [multilib] repository is enabled (needed for 32-bit
+# Steam/Proton Vulkan/OpenGL libraries).
+packages_arch_has_multilib() {
+  if command -v pacman-conf >/dev/null 2>&1; then
+    pacman-conf --repo-list 2>/dev/null | grep -qx 'multilib' && return 0
+  fi
+  if [[ -f /etc/pacman.conf ]]; then
+    grep -Eq '^[[:space:]]*\[multilib\][[:space:]]*$' /etc/pacman.conf && return 0
+  fi
   return 1
 }
 
@@ -30,6 +50,7 @@ ARCH_PACKAGES=(
   ghostty
   dolphin
   nvidia-utils
+  vulkan-icd-loader
   libva-nvidia-driver
   playerctl
   libnotify
@@ -61,10 +82,25 @@ ARCH_PACKAGES=(
   git
 )
 
-if packages_arch_has_custom_kernel; then
-  ARCH_PACKAGES+=(nvidia-open-dkms)
-else
-  ARCH_PACKAGES+=(nvidia-open)
+if ! packages_arch_has_nvidia_kernel_pkg; then
+  if packages_arch_has_custom_kernel; then
+    ARCH_PACKAGES+=(nvidia-open-dkms)
+    # DKMS requires matching kernel headers for every installed kernel.
+    for _k in linux linux-cachyos linux-zen linux-lts linux-hardened linux-rt linux-rt-lts; do
+      if command -v pacman >/dev/null 2>&1 && pacman -Q -- "${_k}" >/dev/null 2>&1; then
+        ARCH_PACKAGES+=("${_k}-headers")
+      fi
+    done
+    unset _k
+  else
+    ARCH_PACKAGES+=(nvidia-open)
+  fi
+fi
+
+ARCH_MULTILIB_ENABLED=0
+if packages_arch_has_multilib; then
+  ARCH_MULTILIB_ENABLED=1
+  ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader)
 fi
 
 packages_arch_missing() {
@@ -165,6 +201,10 @@ packages_arch_install() {
     else
       log "all ${#ARCH_PACKAGES[@]} official packages already installed"
     fi
+  fi
+
+  if [[ "${ARCH_MULTILIB_ENABLED:-0}" -ne 1 ]]; then
+    warn "[multilib] repo is disabled in /etc/pacman.conf; enable [multilib] and install lib32-nvidia-utils + lib32-vulkan-icd-loader for Steam/32-bit Proton"
   fi
 
   # Optional AUR BS2B LADSPA plugin (provides /usr/lib/ladspa/bs2b.so).

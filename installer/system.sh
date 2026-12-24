@@ -525,6 +525,19 @@ system_enable_fstrim_timer() {
   fi
 }
 
+system_enable_nvidia_persistenced() {
+  local present=0 cand
+  for cand in /etc/systemd/system/nvidia-persistenced.service /usr/lib/systemd/system/nvidia-persistenced.service /lib/systemd/system/nvidia-persistenced.service; do
+    if [[ -f "${cand}" ]]; then
+      present=1
+      break
+    fi
+  done
+  if [[ "${present}" -eq 1 ]]; then
+    system_service_enable nvidia-persistenced.service
+  fi
+}
+
 system_apply() {
   section "System tuning & systemd units"
   SYSTEM_INITRAMFS_DIRTY=0
@@ -536,6 +549,7 @@ system_apply() {
   system_configure_noatime
   system_reload_daemons
 
+  system_enable_nvidia_persistenced
   system_service_enable gwm-perfd.service
   system_service_enable gwm-xhci-irq-pin.service
   system_disable_irqbalance

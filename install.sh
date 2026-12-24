@@ -10,10 +10,11 @@ REPO_ROOT="$(cd -- "$(dirname -- "${SCRIPT_PATH}")" && pwd)"
 DRY_RUN=0
 MODE=""
 MODE_SET=0
-WITH_HEX=0
+WITH_HEX=1
 WITH_1PASSWORD=0
 SKIP_PACKAGES=0
 SKIP_BLOOD=0
+SKIP_OPENCODE=0
 
 RELEASES_ROOT="${GWM_RELEASES_ROOT:-/usr/local/share/gwm/releases}"
 CURRENT_LINK="${GWM_CURRENT_LINK:-/usr/local/share/gwm/current}"
@@ -54,6 +55,8 @@ source "${REPO_ROOT}/installer/system.sh"
 source "${REPO_ROOT}/installer/audio.sh"
 # shellcheck source=installer/desktop.sh
 source "${REPO_ROOT}/installer/desktop.sh"
+# shellcheck source=installer/opencode.sh
+source "${REPO_ROOT}/installer/opencode.sh"
 # shellcheck source=installer/rollback.sh
 source "${REPO_ROOT}/installer/rollback.sh"
 
@@ -83,12 +86,14 @@ Options:
                       all backed-up files, restore the previous config release.
   --dry-run           Validate/print planned actions without modifying the system.
                       Can be combined with --apply (default when alone), --sync, --rollback.
-  --with-hex          Optional: attempt to install the hex dictation tool and enable
-                      gwm-hex.service (otherwise ConditionPathExists-gated).
+  --with-hex          Install Hex voice dictation (AUR hex-bin on Arch) and enable
+                      gwm-hex.service (ON by default; disable with --skip-hex).
+  --skip-hex          Skip installing AUR hex-bin.
   --with-1password    Optional: attempt to install 1Password and enable
                       gwm-1password.service (otherwise ConditionPathExists-gated).
   --skip-packages     Skip distro package installation.
   --skip-blood        Skip Blood bootstrap/build/binary install.
+  --skip-opencode     Skip OpenCode CLI + Kit Langton skills + Blood skill setup.
   --help, -h          Show this help.
 
 Environment:
@@ -119,8 +124,9 @@ Examples:
   sudo ./install.sh --rollback
 
 Notes:
-  - System tuning requires a reboot (kernel cmdline: amd_pstate=active
-    amd_prefcore=disable preempt=full transparent_hugepage=madvise zswap.enabled=0).
+  - System tuning requires a reboot (kernel cmdline: amd_pstate=active preempt=full
+    transparent_hugepage=madvise zswap.enabled=0 nvme_core.default_ps_max_latency_us=0
+    pcie_aspm.policy=performance usbcore.autosuspend=-1 irqaffinity=6-11,18-23).
   - After install, log in through greetd/tuigreet -> uwsm -> Hyprland; logout with
     `uwsm stop` (or the Power Menu), never `hyprctl dispatch exit`.
   - Existing user files are backed up once into /var/lib/gwm/backups and recorded
@@ -145,9 +151,11 @@ parse_args() {
         MODE="rollback"; MODE_SET=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --with-hex) WITH_HEX=1; shift ;;
+      --skip-hex) WITH_HEX=0; shift ;;
       --with-1password) WITH_1PASSWORD=1; shift ;;
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       --skip-blood) SKIP_BLOOD=1; shift ;;
+      --skip-opencode) SKIP_OPENCODE=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -294,6 +302,7 @@ show_status() {
   print_kv "pipewire" "${pwver}"
   print_kv "Hyprland" "${hyver}"
   print_kv "Quickshell" "${qsver}"
+  print_kv "opencode" "$(opencode_status 2>/dev/null || echo unknown)"
   print_kv "assets" "$(assets_status)"
 
   local units_out="" u
@@ -355,6 +364,7 @@ apply_mode() {
   system_apply
   audio_apply
   desktop_apply
+  opencode_apply
 
   ledger_flush
   print_kv "release" "${RELEASE_ID:-none}"
@@ -396,6 +406,7 @@ sync_mode() {
   system_deploy_user_units
   audio_apply
   desktop_apply_user
+  opencode_apply
 
   ledger_flush
   print_kv "release" "${RELEASE_ID:-none}"

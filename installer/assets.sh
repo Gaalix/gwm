@@ -228,9 +228,9 @@ assets_install() {
       fi
     fi
     if [[ -n "${hex_bin}" ]]; then
-      log "optional hex dictation tool detected at ${hex_bin}"
+      log "hex dictation tool detected at ${hex_bin}"
     else
-      warn "--with-hex requested but hex is not installed; gwm-hex.service remains ConditionPathExists-gated"
+      warn "hex is not installed yet; gwm-hex.service remains ConditionPathExists-gated"
     fi
   fi
   if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then

@@ -2,6 +2,9 @@
 # Dropped: GBM_BACKEND=nvidia-drm, ELECTRON_OZONE_PLATFORM_HINT=auto,
 # WLR_NO_HARDWARE_CURSORS, UsePageAttributeTable.
 
+# Prepend user toolchains (~/.opencode/bin, ~/.blood/bin) for Hyprland/Ghostty/units.
+export PATH="$HOME/.opencode/bin:$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+
 export LIBVA_DRIVER_NAME=nvidia
 export __GLX_VENDOR_LIBRARY_NAME=nvidia
 export NVD_BACKEND=direct

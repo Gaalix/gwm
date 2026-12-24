@@ -71,6 +71,7 @@ ARCH_PACKAGES=(
   gnome-keyring
   cliphist
   wl-clipboard
+  wtype
   grim
   slurp
   ddcutil
@@ -219,10 +220,16 @@ packages_arch_install() {
     fi
   fi
 
-  # Optional tools enabled explicitly by flags.
-  if [[ "${WITH_HEX:-0}" -eq 1 ]]; then
-    log "--with-hex requested: attempting AUR install 'hex-bin'"
-    aur_install "hex-bin" || warn "optional hex-bin package was not installed; gwm-hex.service stays ConditionPathExists-gated"
+  # First-class Hex voice dictation (AUR hex-bin); opt out with --skip-hex.
+  if [[ "${WITH_HEX:-1}" -eq 1 ]]; then
+    if command -v pacman >/dev/null 2>&1 && pacman -Q -- hex-bin >/dev/null 2>&1; then
+      log "AUR package hex-bin already installed"
+    else
+      log "installing hex-bin from the AUR (Anomaly Hex voice dictation)"
+      aur_install "hex-bin" || warn "hex-bin could not be installed automatically; gwm-hex.service stays ConditionPathExists-gated"
+    fi
+  else
+    log "--skip-hex: skipping AUR hex-bin installation"
   fi
   if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then
     log "--with-1password requested: attempting AUR install '1password'"

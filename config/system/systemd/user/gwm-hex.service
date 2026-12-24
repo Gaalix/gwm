@@ -1,7 +1,8 @@
 [Unit]
-Description=Hex voice dictation (optional)
+Description=Hex voice dictation
 PartOf=graphical-session.target
-After=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service gwm-quickshell.service
+Wants=pipewire.service wireplumber.service
 ConditionPathExists=@HEX_BIN@
 
 [Service]

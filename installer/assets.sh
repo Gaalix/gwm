@@ -207,10 +207,60 @@ assets_install_cursor() {
   log "installed cursor theme -> ${APPLE_CURSOR_DIR}"
 }
 
+WIREPROXY_VERSION="1.1.3"
+WIREPROXY_URL="https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_amd64.tar.gz"
+WIREPROXY_SHA256="e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c"
+WIREPROXY_BIN="/usr/local/bin/wireproxy"
+
+assets_install_wireproxy() {
+  if [[ -x "${WIREPROXY_BIN}" ]]; then
+    log "wireproxy already installed at ${WIREPROXY_BIN}"
+    return 0
+  fi
+  local cache="/var/cache/gwm/wireproxy-${WIREPROXY_VERSION}-linux-amd64.tar.gz"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    log "[dry-run] download ${WIREPROXY_URL} (sha256 ${WIREPROXY_SHA256}) -> ${cache}"
+    log "[dry-run] install wireproxy binary -> ${WIREPROXY_BIN}"
+    return 0
+  fi
+  install -d -m 0755 /var/cache/gwm
+  if [[ -f "${cache}" ]]; then
+    local got
+    got="$(sha256sum -- "${cache}" | awk '{print $1}')"
+    if [[ "${got}" != "${WIREPROXY_SHA256}" ]]; then
+      warn "cached wireproxy archive checksum mismatch; deleting and re-downloading"
+      rm -f -- "${cache}"
+    fi
+  fi
+  if [[ ! -f "${cache}" ]]; then
+    if ! fetch_file "${WIREPROXY_URL}" "${cache}" "${WIREPROXY_SHA256}"; then
+      warn "failed to download wireproxy ${WIREPROXY_VERSION}; Twitch 2K local SOCKS5 proxy will stay dormant"
+      return 0
+    fi
+  fi
+  local tmp
+  tmp="$(mktemp -d /tmp/gwm-wireproxy.XXXXXX)"
+  if ! tar -xzf "${cache}" -C "${tmp}"; then
+    rm -rf -- "${tmp}"
+    warn "failed to extract ${cache}"
+    return 0
+  fi
+  if [[ ! -f "${tmp}/wireproxy" ]]; then
+    rm -rf -- "${tmp}"
+    warn "wireproxy binary not found in ${cache}"
+    return 0
+  fi
+  backup_file "${WIREPROXY_BIN}"
+  install -Dm0755 -o root -g root -- "${tmp}/wireproxy" "${WIREPROXY_BIN}"
+  rm -rf -- "${tmp}"
+  log "installed wireproxy ${WIREPROXY_VERSION} -> ${WIREPROXY_BIN}"
+}
+
 assets_install() {
   assets_resolve_so_paths 1
   assets_verify_sofa 1
   assets_install_cursor
+  assets_install_wireproxy
   if [[ "${WITH_HEX:-0}" -eq 1 ]]; then
     local hex_bin=""
     local hb
@@ -262,7 +312,8 @@ assets_status() {
     if [[ -f "${c}" ]]; then deep_found="${c}"; break; fi
   done
   if [[ -f "${SOFA_FILE}" ]]; then sofa_found="${SOFA_FILE}"; fi
-  printf 'bs2b=%s deepfilter=%s sofa=%s cursor=%s\n' \
+  printf 'bs2b=%s deepfilter=%s sofa=%s cursor=%s wireproxy=%s\n' \
     "${bs2b_found}" "${deep_found}" "${sofa_found}" \
-    "$([[ -f "${APPLE_CURSOR_DIR}/index.theme" ]] && echo present || echo missing)"
+    "$([[ -f "${APPLE_CURSOR_DIR}/index.theme" ]] && echo present || echo missing)" \
+    "$([[ -x "${WIREPROXY_BIN}" ]] && echo present || echo missing)"
 }

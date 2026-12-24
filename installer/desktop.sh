@@ -68,6 +68,11 @@ desktop_deploy_environment() {
   deploy_file_link "xdg-desktop-portal/hyprland-portals.conf" \
     "${TARGET_HOME}/.config/xdg-desktop-portal/hyprland-portals.conf" \
     "${TARGET_USER}" "${TARGET_GROUP}"
+
+  # Twitch 2K playlist-only local wireproxy config + Firefox PAC file.
+  ensure_dir_user "${TARGET_HOME}/.config/wireproxy"
+  deploy_file_link "wireproxy/wireproxy.conf" "${TARGET_HOME}/.config/wireproxy/wireproxy.conf" "${TARGET_USER}" "${TARGET_GROUP}"
+  deploy_file_link "wireproxy/twitch-2k.pac" "${TARGET_HOME}/.config/wireproxy/twitch-2k.pac" "${TARGET_USER}" "${TARGET_GROUP}"
 }
 
 desktop_deploy_tree_files() {
@@ -209,6 +214,7 @@ desktop_enable_user_units() {
     gwm-cliphist-text.service
     gwm-cliphist-image.service
     gwm-hypridle.service
+    gwm-wireproxy.service
   )
   local hex_bin=""
   local hb

@@ -82,6 +82,7 @@ ARCH_PACKAGES=(
   curl
   git
   github-cli
+  aws-cli-v2
   base-devel
   cmake
   ninja

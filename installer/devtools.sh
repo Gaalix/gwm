@@ -141,6 +141,40 @@ devtools_install_chrome_ubuntu() {
     || warn "apt-get install Google Chrome .deb failed"
 }
 
+devtools_install_awscli_ubuntu() {
+  [[ "${DISTRO_FAMILY:-}" == "ubuntu" ]] || return 0
+  if command -v aws >/dev/null 2>&1 && aws --version 2>&1 | grep -q '^aws-cli/2\.'; then
+    log "AWS CLI v2 already installed"
+    return 0
+  fi
+  local zip_url="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+  local zip_cache="/var/cache/gwm/awscli-exe-linux-x86_64.zip"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    log "[dry-run] download ${zip_url} -> ${zip_cache} and install AWS CLI v2 to /usr/local/bin/aws"
+    return 0
+  fi
+  if ! command -v unzip >/dev/null 2>&1; then
+    warn "unzip not found; skipping AWS CLI v2 install on Ubuntu"
+    return 0
+  fi
+  install -d -m 0755 /var/cache/gwm
+  log "downloading AWS CLI v2 for Ubuntu"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -- "${zip_url}" -o "${zip_cache}"; then
+    warn "failed to download AWS CLI v2; install manually later"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d /tmp/gwm-awscli.XXXXXX)"
+  if ! unzip -q "${zip_cache}" -d "${tmp}"; then
+    rm -rf -- "${tmp}"
+    warn "failed to extract ${zip_cache}"
+    return 0
+  fi
+  "${tmp}/aws/install" --update --install-dir /usr/local/aws-cli --bin-dir /usr/local/bin \
+    || warn "AWS CLI v2 installer failed"
+  rm -rf -- "${tmp}"
+}
+
 devtools_configure_docker() {
   local has_socket=0 cand
   for cand in /etc/systemd/system/docker.socket /usr/lib/systemd/system/docker.socket /lib/systemd/system/docker.socket; do
@@ -165,12 +199,15 @@ devtools_configure_docker() {
 }
 
 devtools_status() {
-  local chrome="missing" gh="missing" node="missing" pnpm="missing" steam="missing"
+  local chrome="missing" gh="missing" aws="missing" node="missing" pnpm="missing" steam="missing"
   if command -v google-chrome-stable >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1; then
     chrome="ok"
   fi
   if command -v gh >/dev/null 2>&1; then
     gh="$(gh --version 2>/dev/null | head -n1 | awk '{print $3}' || echo ok)"
+  fi
+  if command -v aws >/dev/null 2>&1; then
+    aws="$(aws --version 2>&1 | head -n1 | awk '{print $1}' | sed 's|^aws-cli/||' || echo ok)"
   fi
   local node_bin="${TARGET_HOME}/.local/share/gwm-node/current/node"
   local pnpm_bin="${TARGET_HOME}/.local/share/gwm-node/current/pnpm"
@@ -187,16 +224,17 @@ devtools_status() {
   if command -v steam >/dev/null 2>&1; then
     steam="ok"
   fi
-  printf 'chrome=%s gh=%s node=%s pnpm=%s steam=%s\n' "${chrome}" "${gh}" "${node}" "${pnpm}" "${steam}"
+  printf 'chrome=%s gh=%s aws=%s node=%s pnpm=%s steam=%s\n' "${chrome}" "${gh}" "${aws}" "${node}" "${pnpm}" "${steam}"
 }
 
 devtools_apply() {
   if [[ "${SKIP_DEVTOOLS:-0}" -eq 1 ]]; then
-    log "--skip-devtools: skipping nvm/Node LTS/pnpm, Chrome, and Docker setup"
+    log "--skip-devtools: skipping nvm/Node LTS/pnpm, Chrome, AWS CLI, and Docker setup"
     return 0
   fi
-  section "Dev Tools, Browser & Node LTS (nvm + pnpm + Chrome + Docker)"
+  section "Dev Tools, Browser & Node LTS (nvm + pnpm + Chrome + AWS CLI + Docker)"
   devtools_install_chrome_ubuntu
+  devtools_install_awscli_ubuntu
   devtools_install_nvm_node_pnpm || true
   devtools_configure_docker
 }

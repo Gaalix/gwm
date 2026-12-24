@@ -34,6 +34,48 @@ packages_arch_has_multilib() {
   return 1
 }
 
+# Enable [multilib] in /etc/pacman.conf if it is commented out (required for
+# Steam, lib32-nvidia-utils, lib32-vulkan-icd-loader, and lib32-mangohud).
+packages_arch_ensure_multilib() {
+  if packages_arch_has_multilib; then
+    ARCH_MULTILIB_ENABLED=1
+    return 0
+  fi
+  [[ -f /etc/pacman.conf ]] || return 1
+  if ! grep -Eq '^[[:space:]]*#[[:space:]]*\[multilib\][[:space:]]*$' /etc/pacman.conf; then
+    warn "[multilib] stanza not found in /etc/pacman.conf; enable it manually for Steam/32-bit Proton"
+    return 1
+  fi
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    log "[dry-run] enable [multilib] in /etc/pacman.conf"
+    ARCH_MULTILIB_ENABLED=1
+    return 0
+  fi
+  log "enabling [multilib] repository in /etc/pacman.conf (for Steam & 32-bit NVIDIA Vulkan)"
+  backup_file /etc/pacman.conf
+  local tmp
+  tmp="$(mktemp /etc/pacman.conf.gwm.XXXXXX)"
+  awk '
+    /^[[:space:]]*#[[:space:]]*\[multilib\][[:space:]]*$/ {
+      print "[multilib]"
+      in_ml = 1
+      next
+    }
+    in_ml && /^[[:space:]]*#[[:space:]]*Include[[:space:]]*=/ {
+      sub(/^[[:space:]]*#[[:space:]]*/, "")
+      print
+      in_ml = 0
+      next
+    }
+    { in_ml = 0; print }
+  ' /etc/pacman.conf > "${tmp}"
+  chmod 0644 -- "${tmp}"
+  chown root:root -- "${tmp}" 2>/dev/null || true
+  mv -Tf -- "${tmp}" /etc/pacman.conf
+  ARCH_MULTILIB_ENABLED=1
+  return 0
+}
+
 ARCH_PACKAGES=(
   hyprland
   quickshell
@@ -86,7 +128,9 @@ ARCH_PACKAGES=(
   base-devel
   cmake
   ninja
+  meson
   pkgconf
+  qt6-tools
   ripgrep
   fd
   fzf
@@ -97,21 +141,25 @@ ARCH_PACKAGES=(
   docker
   docker-compose
   docker-buildx
+  openrazer-driver-dkms
+  openrazer-daemon
+  python-openrazer
   mpv
   gamescope
   mangohud
 )
 
+# Matching kernel headers are required by openrazer-driver-dkms (and nvidia-open-dkms).
+for _k in linux linux-cachyos linux-zen linux-lts linux-hardened linux-rt linux-rt-lts; do
+  if command -v pacman >/dev/null 2>&1 && pacman -Q -- "${_k}" >/dev/null 2>&1; then
+    ARCH_PACKAGES+=("${_k}-headers")
+  fi
+done
+unset _k
+
 if ! packages_arch_has_nvidia_kernel_pkg; then
   if packages_arch_has_custom_kernel; then
     ARCH_PACKAGES+=(nvidia-open-dkms)
-    # DKMS requires matching kernel headers for every installed kernel.
-    for _k in linux linux-cachyos linux-zen linux-lts linux-hardened linux-rt linux-rt-lts; do
-      if command -v pacman >/dev/null 2>&1 && pacman -Q -- "${_k}" >/dev/null 2>&1; then
-        ARCH_PACKAGES+=("${_k}-headers")
-      fi
-    done
-    unset _k
   else
     ARCH_PACKAGES+=(nvidia-open)
   fi
@@ -210,6 +258,12 @@ aur_install() {
 packages_arch_install() {
   command -v pacman >/dev/null 2>&1 || die "pacman not found; this installer module is for Arch/CachyOS"
 
+  if [[ "${ARCH_MULTILIB_ENABLED:-0}" -ne 1 ]]; then
+    if packages_arch_ensure_multilib; then
+      ARCH_PACKAGES+=(lib32-nvidia-utils lib32-vulkan-icd-loader steam lib32-mangohud)
+    fi
+  fi
+
   local missing=()
   if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
     log "[dry-run] pacman -Syu --needed --noconfirm ${ARCH_PACKAGES[*]}"
@@ -274,6 +328,15 @@ packages_arch_install() {
   else
     log "--skip-devtools: skipping AUR google-chrome installation"
   fi
+  # Razer Viper V3 Pro native Qt6 GUI (AUR libopenrazer + razergenie).
+  if command -v pacman >/dev/null 2>&1 && pacman -Q -- razergenie >/dev/null 2>&1; then
+    log "AUR package razergenie already installed"
+  else
+    log "installing libopenrazer + razergenie from the AUR (Razer Viper V3 Pro DPI/8K polling/battery GUI)"
+    aur_install "libopenrazer" || warn "libopenrazer could not be installed automatically"
+    aur_install "razergenie" || warn "razergenie could not be installed automatically; openrazer-daemon still works via CLI/Python"
+  fi
+
   # 1Password desktop app (AUR 1password); opt out with --skip-1password.
   if [[ "${WITH_1PASSWORD:-1}" -eq 1 ]]; then
     if [[ -x /opt/1Password/1password ]] || (command -v pacman >/dev/null 2>&1 && pacman -Q -- 1password >/dev/null 2>&1); then

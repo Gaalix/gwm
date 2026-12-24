@@ -304,17 +304,22 @@ system_configure_kernel_cmdline() {
 }
 
 system_configure_groups() {
-  if ! getent group i2c >/dev/null 2>&1; then
-    log "creating i2c group"
-    run_cmd groupadd --system i2c
-  fi
-  if id -nG "${TARGET_USER}" 2>/dev/null | tr ' ' '\n' | grep -qx 'i2c'; then
-    log "user ${TARGET_USER} is already in group i2c"
-  else
-    log "adding ${TARGET_USER} to group i2c (DDC/CI brightness)"
-    run_cmd usermod -aG i2c "${TARGET_USER}"
-    ledger_add_group "${TARGET_USER}:i2c"
-  fi
+  local grp desc
+  for grp in i2c plugdev; do
+    desc="DDC/CI brightness"
+    [[ "${grp}" == "plugdev" ]] && desc="OpenRazer (Razer Viper V3 Pro)"
+    if ! getent group "${grp}" >/dev/null 2>&1; then
+      log "creating ${grp} group"
+      run_cmd groupadd --system "${grp}"
+    fi
+    if id -nG "${TARGET_USER}" 2>/dev/null | tr ' ' '\n' | grep -qx "${grp}"; then
+      log "user ${TARGET_USER} is already in group ${grp}"
+    else
+      log "adding ${TARGET_USER} to group ${grp} (${desc})"
+      run_cmd usermod -aG "${grp}" "${TARGET_USER}"
+      ledger_add_group "${TARGET_USER}:${grp}"
+    fi
+  done
 }
 
 system_device_is_nvme() {

@@ -237,6 +237,9 @@ desktop_enable_user_units() {
   if [[ -e /usr/lib/systemd/user/hyprpolkitagent.service || -e /etc/systemd/user/hyprpolkitagent.service ]]; then
     units+=(hyprpolkitagent.service)
   fi
+  if [[ -e /usr/lib/systemd/user/openrazer-daemon.service || -e /etc/systemd/user/openrazer-daemon.service ]]; then
+    units+=(openrazer-daemon.service)
+  fi
 
   local unit
   for unit in "${units[@]}"; do

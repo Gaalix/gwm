@@ -7,6 +7,12 @@ ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=
 # Keychron Q1 Ultra 8K keyboard (3434:1210)
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", ATTR{idProduct}=="1210", TEST=="power/control", ATTR{power/control}="on"
 
+# Razer Viper V3 Pro (wired 1532:00c0, 8K HyperPolling wireless 1532:00c1, SE 00de/00df)
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1532", ATTR{idProduct}=="00c0", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1532", ATTR{idProduct}=="00c1", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1532", ATTR{idProduct}=="00de", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1532", ATTR{idProduct}=="00df", TEST=="power/control", ATTR{power/control}="on"
+
 # All USB HID devices (mice, keyboards, 8K receivers; bInterfaceClass 03)
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="03", TEST=="power/control", ATTR{power/control}="on"
 

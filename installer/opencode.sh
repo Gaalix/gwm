@@ -256,9 +256,14 @@ PY
 }
 
 opencode_status() {
-  local bin="missing" ver="" skills_count=0 agents_state="missing"
+  local bin="missing" ver="" desktop="missing" skills_count=0 agents_state="missing"
   if bin="$(opencode_find_bin)"; then
     ver="$("${bin}" --version 2>/dev/null | head -n1 || echo installed)"
+  fi
+  if command -v opencode-desktop >/dev/null 2>&1 || [[ -f /usr/share/applications/opencode-desktop.desktop || -f /usr/share/applications/OpenCode.desktop ]]; then
+    desktop="installed"
+  elif command -v pacman >/dev/null 2>&1 && (pacman -Q -- opencode-desktop-bin >/dev/null 2>&1 || pacman -Q -- opencode-desktop >/dev/null 2>&1); then
+    desktop="installed"
   fi
   if [[ -d "${TARGET_HOME}/.agents/skills" ]]; then
     local sk
@@ -271,7 +276,7 @@ opencode_status() {
   if [[ -f "${TARGET_HOME}/.config/opencode/AGENTS.md" ]]; then
     agents_state="ok"
   fi
-  printf '%s (%s); skills=%d/9; AGENTS.md=%s\n' "${bin}" "${ver:-none}" "${skills_count}" "${agents_state}"
+  printf 'cli=%s (%s); desktop=%s; skills=%d/9; AGENTS.md=%s\n' "${bin}" "${ver:-none}" "${desktop}" "${skills_count}" "${agents_state}"
 }
 
 opencode_apply() {

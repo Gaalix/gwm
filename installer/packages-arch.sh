@@ -81,6 +81,7 @@ ARCH_PACKAGES=(
   clang
   curl
   git
+  ripgrep
 )
 
 if ! packages_arch_has_nvidia_kernel_pkg; then
@@ -230,6 +231,18 @@ packages_arch_install() {
     fi
   else
     log "--skip-hex: skipping AUR hex-bin installation"
+  fi
+
+  # OpenCode Desktop client (AUR opencode-desktop-bin); opt out with --skip-opencode.
+  if [[ "${SKIP_OPENCODE:-0}" -ne 1 ]]; then
+    if command -v pacman >/dev/null 2>&1 && (pacman -Q -- opencode-desktop-bin >/dev/null 2>&1 || pacman -Q -- opencode-desktop >/dev/null 2>&1); then
+      log "AUR package opencode-desktop already installed"
+    else
+      log "installing opencode-desktop-bin from the AUR (OpenCode Desktop)"
+      aur_install "opencode-desktop-bin" || warn "opencode-desktop-bin could not be installed automatically; install it from the AUR later"
+    fi
+  else
+    log "--skip-opencode: skipping AUR opencode-desktop-bin installation"
   fi
   if [[ "${WITH_1PASSWORD:-0}" -eq 1 ]]; then
     log "--with-1password requested: attempting AUR install '1password'"
